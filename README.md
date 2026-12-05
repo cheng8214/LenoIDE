@@ -85,8 +85,16 @@ TitleBar（菜单嵌入）
 创建后在父目录下生成 `<工程名>/` 文件夹，并把 main 文件作为新标签打开。
 生成工程已实测可编译运行（`leno main.leno` 输出正确）。
 
-⚠ 新建工程对话框状态存在 `app_actions.leno` 的模块级变量里，**不要**塞回 `IdeApp` struct：
-跨模块传递 struct 时新增字段会与别的编译单元字段表错位（实测读到 console 的数组）。
+⚠ **历史坑（2026-12-05 已在 Leno 框架层修掉，别把它当"不能改 struct"）**：给 `IdeApp`
+中间加字段后，ui 模块曾读到错位的字段（新增字段读出来是 `console` 的 `Edit`）。
+根因不是 struct 布局，而是 `.lenomc` / `.lenosymc` 的依赖失效判定有 TOCTOU：入口
+`ide.leno` 先 import `app_ctx`，它的缓存头在本轮先被刷新；轮到 ui 模块校验缓存时读到的
+已是新快照 ⇒ 旧字节码（旧字段索引）被判有效。修复后两份缓存头都记录「编译那一刻的
+源码闭包快照」并逐项与当前源码比对，与 import 顺序无关
+（回归用例：LenoLang `assert/test_module_cache_dep_invalidate.leno` 场景 4）。
+
+现在把对话框状态放回 `IdeApp` struct 也不会错位；当前仍放在 `app_actions.leno` 的模块级
+变量里，只是因为它是**单例**，并不是在规避这个坑。
 
 ## 依赖的框架能力（LenoSDL3）
 
