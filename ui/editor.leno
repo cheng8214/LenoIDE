@@ -70,19 +70,26 @@ export func build_editor(IdeApp app): TabControl {
             app.set_status("打开 " + app.activeFile)
         }
     })
-    app.tabs.on_close(func(int idx) {
-        if idx < 0 or idx >= app.tabNames.len() { return }
-        string name = app.tabNames[idx]
-        app.tabNames.remove(idx)
-        if idx < app.editors.len() { app.editors.remove(idx) }
-        app.tabs.removePage(idx)
-        app.activeTab = app.tabs.get_active()
-        if app.activeTab >= 0 and app.activeTab < app.editors.len() {
-            app.editor = app.editors[app.activeTab]
-        }
-        app.set_status("已关闭 " + name)
-    })
+    app.tabs.on_close(func(int idx) { close_tab(app, idx) })
     return app.tabs
+}
+
+// 关闭第 idx 个标签（on_close 与程序化调用共用同一入口）
+export func close_tab(IdeApp app, int idx) {
+    if idx < 0 or idx >= app.tabNames.len() { return }
+    string name = app.tabNames[idx]
+    app.tabNames.remove(idx)
+    if idx < app.editors.len() { app.editors.remove(idx) }
+    app.tabs.removePage(idx)
+    app.activeTab = app.tabs.get_active()
+    if app.activeTab >= 0 and app.activeTab < app.editors.len() {
+        app.editor = app.editors[app.activeTab]
+    }
+    if app.tabNames.len() == 0 {
+        // 全部关掉：没有"当前文件"了，别让状态栏/标题仍指向已删除的标签
+        app.activeFile = ""
+    }
+    app.set_status("已关闭 " + name)
 }
 
 // 打开一个磁盘文件为新标签（新建工程创建后调用）
