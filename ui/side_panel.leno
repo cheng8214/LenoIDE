@@ -1,28 +1,47 @@
-// ui/side_panel.leno —— 右侧预留面板（代码结构树 + 属性 / AI 预留位）
+// ui/side_panel.leno —— 右侧面板：属性 / AI 助手 两个等分页签
 //
-// 这一栏以后放可视化设计器的属性页与 AI 助手；现在是轻量的结构树 + 说明，
-// 不占用编辑器宽度（Splitter 可拖）。
+// 设计稿（2026-12-06）：顶部两个页签占满面板宽度（属性 / AI 助手，激活页蓝字 + 下划线），
+// 属性页里是「控件树」（空态显示"还没有工程"）。原来的 代码结构 / 属性 / AI 三段竖排已去掉。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, TreeView, Label)
+use SDL3.(VBox, HBox, TabControl, TreeView, Label)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "theme.leno" as th
 
-export func build_side(IdeApp app): VBox {
-    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
-
-    app.sideTitle = SDL3.createLabel({
-        text: "代码结构", font_size: th.FS_SMALL, text_color: th.MUTED
+export func build_side(IdeApp app): TabControl {
+    var tabs = SDL3.createTabControl({
+        tabs: ["属性", "AI 助手"],
+        active: 0,
+        font_size: 13.0,
+        tab_h: 34,
+        tab_fill: true,               // 两个页签各占一半宽度（设计稿）
+        underline: true,              // 激活页下方的蓝线
+        accent_color: th.ACCENT_SOLID,
+        bg_color: th.BG_PANEL,
+        bar_color: th.BG_PANEL,
+        tab_color: th.BG_TAB_OFF,
+        active_color: th.BG_TAB_ON,
+        text_color: th.TEXT,
+        active_text_color: th.ACCENT_SOLID,
+        border: false,
+        tab_radius: 0,
+        closable: false
     })
-    var head = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 6})
-    head.add(app.sideTitle, {grow: 1, shrink: 1, align: 3})
-    vb.add(head, {basis: 32, shrink: 0, align: 3})
 
-    var outline = SDL3.createTreeView({
-        font_size: 14.0,
-        item_h: 28,
+    // ==================== 页 0：属性 → 控件树 ====================
+    var propPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var head = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 6})
+    app.sideTitle = SDL3.createLabel({
+        text: "控件树", font_size: th.FS_SMALL, text_color: th.MUTED
+    })
+    head.add(app.sideTitle, {grow: 1, shrink: 1, align: 3})
+    propPage.add(head, {basis: 32, shrink: 0, align: 3})
+
+    app.sideTree = SDL3.createTreeView({
+        font_size: 13.0,
+        item_h: 26,
         indent: 14,
-        image_size: 20,
+        image_size: 18,
         image_gap: 6,
         show_lines: false,
         bg_color: th.BG_PANEL,
@@ -30,32 +49,16 @@ export func build_side(IdeApp app): VBox {
         sel_color: th.ACCENT_SOFT,
         hover_color: th.BG_PANEL2,
         arrow_color: th.MUTED,
-        placeholder: "打开文件后显示结构"
+        placeholder: "还没有工程"
     })
-    outline.set_items([])   // 结构性大纲后续接解析器；启动时不再塞演示数据
-    outline.on_change(func(Array[int] ids) {
-        if ids.len() > 0 {
-            var n = outline.get_node(ids[0])
-            if n.id >= 0 { app.set_status("大纲：" + n.text) }
-        }
-    })
-    vb.add(outline, {grow: 2, shrink: 1, align: 3})
+    propPage.add(app.sideTree, {grow: 1, shrink: 1, align: 3})
+    tabs.setPageLayout(0, propPage)
 
-    var propHead = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 0})
-    propHead.add(SDL3.createLabel({text: "属性", font_size: th.FS_SMALL,
-                                   text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
-    vb.add(propHead, {basis: 32, shrink: 0, align: 3})
-    var pad1 = SDL3.createHBox({pad_x: 12, pad_y: 0, spacing: 0})
-    pad1.add(SDL3.createLabel({text: "（可视化设计器属性页预留）", font_size: 14,
-                               text_color: th.DIM}), {grow: 1, shrink: 1, align: 3})
-    vb.add(pad1, {basis: 24, shrink: 0, align: 3})
-    var aiHead = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 0})
-    aiHead.add(SDL3.createLabel({text: "AI 助手", font_size: th.FS_SMALL,
-                                 text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
-    vb.add(aiHead, {basis: 32, shrink: 0, align: 3})
-    var pad2 = SDL3.createHBox({pad_x: 12, pad_y: 0, spacing: 0})
-    pad2.add(SDL3.createLabel({text: "（后续接入）", font_size: 14,
-                               text_color: th.DIM}), {grow: 1, shrink: 1, align: 3})
-    vb.add(pad2, {basis: 24, shrink: 0, align: 3})
-    return vb
+    // ==================== 页 1：AI 助手（占位）====================
+    var aiPage = SDL3.createVBox({pad_x: 12, pad_y: 10, spacing: 6})
+    aiPage.add(SDL3.createLabel({text: "（AI 助手后续接入）", font_size: 13.0,
+                                 text_color: th.DIM}), {basis: 22, shrink: 0, align: 0})
+    tabs.setPageLayout(1, aiPage)
+
+    return tabs
 }

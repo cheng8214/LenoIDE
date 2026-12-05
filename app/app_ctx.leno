@@ -30,6 +30,7 @@ export struct IdeApp {
     Label statusLeft
     Label statusInfo
     Label sideTitle
+    TreeView sideTree               // 右侧「属性 → 控件树」
 
     bool wantQuit = false
     bool showExplorer = true         // 视图 → 工程资源管理器（左栏显隐）

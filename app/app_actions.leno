@@ -52,6 +52,8 @@ export func open_project_dir(IdeApp app, string dir) {
     app.projectName = dirs.basename(root)
     app.title.set_title(ctx.window_title(app))
     app.explorer.set_items(tree.dir_nodes(root))
+    // 右侧「属性 → 控件树」：还没接控件解析，先给个明确提示（原来空态写"还没有工程"）
+    app.sideTree.set_placeholder("控件树：下一阶段接入")
     app.set_status("已打开工程: " + root)
 
     var mainPath = dirs.join(root, "main.leno")

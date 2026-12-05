@@ -54,7 +54,7 @@ ui/
   editor.leno            多标签代码编辑区（行号 + 语法高亮）
   highlight.leno         语法着色：词表/扩展名全部从 assets/syntax/leno.json 读
   console.leno           底部终端（输出 + 命令输入）
-  side_panel.leno        右侧预留面板（代码结构 / 属性 / AI）
+  side_panel.leno        右侧面板：属性（控件树）/ AI 助手 两个等分页签
   status_bar.leno        状态栏
 data/
   tree.leno             资源树（从真实目录生成；深度 4 层 / 最多 600 项）
@@ -153,6 +153,8 @@ TitleBar（菜单嵌入）
 - `TreeView.on_click`：每次点中节点都回调（`on_change` 只在选中项变化时触发，重开同一文件会没反应）
 - `ImageView(upscale: false)`：小图按原始尺寸居中显示（图片预览用，不放大糊图）
 - `Splitter.set_first_visible / set_second_visible`：单侧隐藏（另一侧占满、分割条不画不拖，ratio 保留）
+- `TabControl(tab_fill: true)`：页签等分铺满面板宽度（右侧 属性/AI 助手）
+- `TreeView.set_placeholder`：运行时改空态提示（还没有工程 → 控件树：下一阶段接入）
 - `TitleBar(title_align: "center")`：标题按**整个窗口**居中（有嵌入式菜单时不再偏右）
 - `TitleBar` 无边框窗口自动补 **DWM 阴影**（Windows；和系统里其它窗口一样有黑色投影）
 - Splitter 比例按当前尺寸夹取（修复被占位尺寸钳位的问题）
