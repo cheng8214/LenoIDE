@@ -116,8 +116,8 @@ TitleBar（菜单嵌入）
   `运行 → 停止` 可随时中止
 - 底部面板是真正的页签：**终端**（欢迎语 + 命令输入）/ **输出**（运行、构建日志）/
   **问题**（编译错误汇总）。运行开始自动切到「输出」，失败自动切到「问题」
-- `视图 → 颜色色块`（**IDE 默认开启**，可随时关）：`#RRGGBB` / `#RRGGBBAA` 后面显示小色块，
-  点色块 → 弹出 SV + 色相拾色器，拖动即时写回代码（半透明色保留原 alpha）
+- `视图 → 颜色色块`（**IDE 默认开启**，可随时关）：`#RRGGBB` / `#RRGGBBAA` 字面量加**彩色底**
+  （不占位、不压后面的字），点字面量 → 弹出 SV + 色相拾色器，拖动即时写回代码
 - 终端/输出页追加内容后自动滚到底（`Edit.scroll_to_bottom`，新增的框架能力）
 - 点图片（png/jpg/gif/bmp/ico/webp）在标签里**预览**（小图按原始尺寸居中，不放大糊图）；
   其它二进制（exe/dll/zip/pdf/字体/音视频…）显示「二进制文件」说明页，不再把乱码塞进编辑器；
@@ -157,7 +157,7 @@ TitleBar（菜单嵌入）
 - `Splitter.set_first_visible / set_second_visible`：单侧隐藏（另一侧占满、分割条不画不拖，ratio 保留）
 - `TabControl(tab_fill: true)`：页签等分铺满面板宽度（右侧 属性/AI 助手）
 - `TreeView.set_placeholder`：运行时改空态提示（还没有工程 → 控件树：下一阶段接入）
-- `Edit(color_swatches: true)`：行内颜色色块 + 点击弹 SV/色相拾色器，拖动写回十六进制
+- `Edit(color_swatches: true)`：颜色字面量彩色底 + 点击弹 SV/色相拾色器，拖动写回十六进制
   （默认关；`set_color_swatches(bool)` 可运行时开关）
 - `TitleBar(title_align: "center")`：标题按**整个窗口**居中（有嵌入式菜单时不再偏右）
 - `TitleBar` 无边框窗口自动补 **DWM 阴影**（Windows；和系统里其它窗口一样有黑色投影）
