@@ -130,7 +130,7 @@ TitleBar（菜单嵌入）
 - `TreeView.image`：树节点图标
 - `TabControl.addPage / setPageLayout / on_change`：多标签页
 - `TabControl.closable / on_close / removePage`：可关闭标签（点标签右侧 ×）
-- `TabControl` 标签溢出横向滚动（滚动条 / 滚轮 / 切页自动滚入）
+- `TabControl` 标签溢出横向滚动（滚动条在标签栏**顶边**，底边留给激活下划线；支持滚轮 / 切页自动滚入）
 - `OverlayDialog`：新建工程、关于 LenoIDE 两个窗口内模态浮层（不建 OS 窗口）
 - `TitleBar(title_align: "center")`：标题按**整个窗口**居中（有嵌入式菜单时不再偏右）
 - `TitleBar` 无边框窗口自动补 **DWM 阴影**（Windows；和系统里其它窗口一样有黑色投影）
