@@ -11,6 +11,7 @@ use SDL3.(Event, Renderer, WindowFlag, Scancode)
 import "app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "app/app_layout.leno" as layout
+import "app/app_actions.leno" as act
 import "ui/theme.leno" as th
 
 main() {
@@ -31,6 +32,12 @@ main() {
     }
     app.win.setMinSize(1000, 640)
     layout.build(app)
+
+    // 全局快捷键（菜单里显示的组合键在这里真正生效）
+    app.win.addShortcut("Ctrl+N", func() { act.new_project(app) })
+    app.win.addShortcut("Ctrl+O", func() { act.open_project(app) })
+    app.win.addShortcut("Ctrl+S", func() { act.save(app) })
+    app.win.addShortcut("F5", func() { act.run(app) })
 
     var shot = _env("IDE_SHOT")
     if shot == null { shot = "" }

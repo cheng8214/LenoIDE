@@ -6,10 +6,12 @@ use ctx.IdeApp
 import "new_project.leno" as newproj
 use newproj.NewProjectDialog
 import "about.leno" as about
+import "project_props.leno" as props
 import "../ui/editor.leno" as editor
 import "../data/tree.leno" as tree
 import dirs
 import files
+import strings
 
 export NewProjectDialog? g_newDialog = null       // 模块级单例（不放 IdeApp struct，避免跨模块字段错位）
 string g_projectRoot = "D:\\CLeno"                // 最近一次使用的工程父目录 / 已打开工程
@@ -83,20 +85,59 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "new_project" { new_project(app); return }
     if id == "open_project" { open_project(app); return }
     if id == "about" { about.show_about(app); return }
+    if id == "project_props" { props.show_props(app, g_projectRoot); return }
+    if id == "project_clean" { clean_cache(app); return }
     if id == "reset_layout" { reset_layout(app); return }
     app.set_status("菜单：" + menuName + " / " + id)
 }
 
+// 运行：真的用当前编译器跑当前文件，输出进终端（30s 上限，避免卡死界面）
 export func run(IdeApp app) {
-    if app.activeFile == "" { app.set_status("没有打开的文件"); return }
-    console_write(app, "$ leno run " + app.activeFile)
-    console_write(app, "进程已退出，代码 0")
-    app.set_status("运行完成 · " + app.activeFile)
+    string path = editor.active_path(app)
+    if path == "" { app.set_status("没有打开的文件"); return }
+    console_write(app, "$ " + dirs.basename(path))
+    var r = _exec("\"" + _executable() + "\" \"" + path + "\"", 30000)
+    if r == null {
+        console_write(app, "[运行失败] 无法启动编译器")
+        app.set_status("运行失败")
+        return
+    }
+    string out = strings.trim_end(_str(r.output))
+    if out != "" { console_write(app, out) }
+    console_write(app, "进程已退出，代码 " + _str(r.code))
+    if _int(r.code) == 0 {
+        app.set_status("运行完成 · " + dirs.basename(path))
+    } else {
+        app.set_status("运行失败（代码 " + _str(r.code) + "）· " + dirs.basename(path))
+    }
 }
 
+// 保存：把当前标签的文本写回磁盘（真实写盘；失败抛异常 ⇒ 这里兜住并报状态）
 export func save(IdeApp app) {
-    if app.activeFile == "" { app.set_status("没有打开的文件"); return }
-    app.set_status("已保存 " + app.activeFile)
+    string path = editor.active_path(app)
+    if path == "" { app.set_status("没有打开的文件"); return }
+    try {
+        files.write(path, app.editor.get_text())
+        editor.mark_saved(app, app.activeTab)
+        app.set_status("已保存 " + path)
+    } catch e {
+        app.set_status("保存失败: " + path)
+    }
+}
+
+// 清理工程缓存（.lenocache / .lenocache_lsp 都是按目录生成的，删掉即强制全量重编）
+export func clean_cache(IdeApp app) {
+    if g_projectRoot == "" { app.set_status("没有打开工程"); return }
+    int removed = 0
+    string mc = dirs.join(g_projectRoot, ".lenocache")
+    if dirs.exists(mc) and dirs.delete(mc) { removed = removed + 1 }
+    string sc = dirs.join(g_projectRoot, ".lenocache_lsp")
+    if dirs.exists(sc) and dirs.delete(sc) { removed = removed + 1 }
+    if removed > 0 {
+        app.set_status("已清理缓存（" + _str(removed) + " 个目录）")
+    } else {
+        app.set_status("没有缓存需要清理")
+    }
 }
 
 export func console_write(IdeApp app, string msg) {

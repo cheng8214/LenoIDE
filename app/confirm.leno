@@ -1,0 +1,67 @@
+// app/confirm.leno —— 通用确认浮层（窗口内模态卡片）
+//
+// 目前用于「关闭未保存的标签」：文案 + 取消 / 关闭 两个按钮。
+// 单例复用：每次 ask 只换文案和回调，不重复建控件。
+import "SDL3" as SDL3
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../ui/theme.leno" as th
+
+export struct ConfirmDialog {
+    OverlayDialog dlg
+    Label msgLbl
+    func():void onOk
+}
+
+export ConfirmDialog? g_confirm = null
+
+// 打开确认框；用户点「关闭」才执行 onOk（「取消」/✕/遮罩都不回调）
+export func ask(IdeApp app, string msg, func():void onOk) {
+    if g_confirm == null {
+        var d = SDL3.createOverlayDialog({
+            w: 440, h: 210, title: "确认",
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 15.0,
+            close_hover_color: th.RED
+        })
+
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 440, h: 170,
+                                  pad_x: 24, pad_y: 12, spacing: 6})
+        var msgLbl = SDL3.createLabel({text: "", font_size: 14.0, text_color: th.TEXT})
+        vb.add(msgLbl, {basis: 56, shrink: 1, align: 0})
+
+        var row = SDL3.createHBox({pad_x: 0, pad_y: 10, spacing: 10, justify: 1})
+        var cancel = SDL3.createButton({text: "取消", w: 90, h: 34, font_size: 14,
+                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                        border: false, radius: 4})
+        cancel.on_click(func() { d.hide() })
+        row.add(cancel, {basis: 90, shrink: 0})
+
+        var ok = SDL3.createButton({text: "关闭", w: 96, h: 34, font_size: 14,
+                                    bg_color: th.RED, text_color: #FFFFFFFF,
+                                    border: false, radius: 4})
+        ok.on_click(func() {
+            d.hide()
+            if g_confirm is ConfirmDialog => p {
+                var cb = p.onOk
+                p.onOk = null          // 每次确认只回调一次
+                if cb != null { cb() }
+            }
+        })
+        row.add(ok, {basis: 96, shrink: 0})
+        vb.add(row, {basis: 50, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        var p = new ConfirmDialog()
+        p.dlg = d
+        p.msgLbl = msgLbl
+        g_confirm = p
+        app.win.addOverlayDialog(d)
+    }
+    if g_confirm is ConfirmDialog => p {
+        p.msgLbl.set_text(msg)
+        p.onOk = onOk
+        p.dlg.show()
+    }
+}

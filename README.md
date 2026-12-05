@@ -40,8 +40,11 @@ leno.toml                包元数据（依赖 LenoSDL3）
 app/
   app_ctx.leno           IdeApp：控件引用 + 状态
   app_layout.leno        VSCode 式三栏布局（Splitter 嵌套）
-  app_actions.leno       菜单 / 工具栏 / 树节点的动作
+  app_actions.leno       菜单 / 工具栏 / 树节点的动作（保存 / 运行 / 清理缓存）
   new_project.leno       新建工程浮层对话框 + 三种模板
+  about.leno             关于 LenoIDE 浮层
+  project_props.leno     工程属性浮层
+  confirm.leno           通用确认浮层（关闭未保存标签）
 ui/
   theme.leno             浅色主题、字号、图标路径（唯一事实来源）
   title_bar.leno         自绘标题栏 + 嵌入式菜单
@@ -103,6 +106,15 @@ TitleBar（菜单嵌入）
 
 现在把对话框状态放回 `IdeApp` struct 也不会错位；当前仍放在 `app_actions.leno` 的模块级
 变量里，只是因为它是**单例**，并不是在规避这个坑。
+
+## 编辑与运行
+
+- 标签标题带 `•` 表示有未保存修改；关闭这种标签会弹确认（取消则不动）
+- `Ctrl+S`（或工具栏磁盘按钮）：把当前标签真实写回磁盘；保存后 `•` 消失
+- `F5`（或工具栏 ▶）：用当前 `leno.exe` 运行当前文件，输出进底部终端（30 秒上限）
+- `Ctrl+N` / `Ctrl+O`：新建 / 打开工程（与菜单一致）
+- `文件 → 清理缓存`：删掉工程下 `.lenocache` / `.lenocache_lsp`
+- `文件 → 工程属性`：工程名 / 工程路径 / 运行环境
 
 ## 依赖的框架能力（LenoSDL3）
 

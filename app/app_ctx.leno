@@ -20,6 +20,8 @@ export struct IdeApp {
     Edit editor
     Array[Edit] editors
     Array[string] tabNames          // 与 TabControl 的页一一对应，关闭时同步删除
+    Array[string] tabPaths          // 与 tabNames 平行的磁盘路径（"保存/运行"要用；新建的标签为真实路径）
+    Array[bool] tabDirty            // 与 tabNames 平行：有未保存修改（标签标题带 •，关闭时确认）
     Edit console
     Label statusLeft
     Label statusInfo

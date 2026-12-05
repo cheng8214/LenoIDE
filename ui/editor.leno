@@ -8,6 +8,7 @@ import "SDL3" as SDL3
 use SDL3.(TabControl, VBox, Edit)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
+import "../app/confirm.leno" as confirm
 import "syntax.leno" as syntax
 import "theme.leno" as th
 
@@ -34,6 +35,7 @@ export func build_editor(IdeApp app): TabControl {
 
     app.editors = []
     app.tabNames = []
+    app.tabDirty = []
 
     app.tabs.on_change(func(int idx) {
         app.activeTab = idx
@@ -48,10 +50,24 @@ export func build_editor(IdeApp app): TabControl {
 }
 
 // 关闭第 idx 个标签（on_close 与程序化调用共用同一入口）
+// 有未保存修改时先弹确认（取消就什么都不做），确认后才真正移除
 export func close_tab(IdeApp app, int idx) {
+    if idx < 0 or idx >= app.tabNames.len() { return }
+    if idx < app.tabDirty.len() and app.tabDirty[idx] {
+        string name = app.tabNames[idx]
+        confirm.ask(app, "「" + name + "」未保存，确定关闭？", func() { close_tab_now(app, idx) })
+        return
+    }
+    close_tab_now(app, idx)
+}
+
+// 无条件关闭（确认后 / 切换工程时用）
+export func close_tab_now(IdeApp app, int idx) {
     if idx < 0 or idx >= app.tabNames.len() { return }
     string name = app.tabNames[idx]
     app.tabNames.remove(idx)
+    if idx < app.tabPaths.len() { app.tabPaths.remove(idx) }
+    if idx < app.tabDirty.len() { app.tabDirty.remove(idx) }
     if idx < app.editors.len() { app.editors.remove(idx) }
     app.tabs.removePage(idx)
     app.activeTab = app.tabs.get_active()
@@ -68,11 +84,19 @@ export func close_tab(IdeApp app, int idx) {
     app.set_status("已关闭 " + name)
 }
 
-// 关闭所有标签（切换工程时用；保留框架的逐页清理逻辑）
+// 关闭所有标签（切换工程时用；有未保存修改也直接关，不弹确认）
 export func close_all(IdeApp app) {
     while app.tabNames.len() > 0 {
-        close_tab(app, 0)
+        close_tab_now(app, 0)
     }
+}
+
+// 当前标签对应的磁盘路径（没有标签 / 是虚拟标签时返回 ""）
+export func active_path(IdeApp app): string {
+    if app.activeTab >= 0 and app.activeTab < app.tabPaths.len() {
+        return app.tabPaths[app.activeTab]
+    }
+    return ""
 }
 
 // 打开一个磁盘文件为新标签（新建工程创建后调用）
@@ -92,6 +116,10 @@ export func open_file(IdeApp app, string path, string title) {
     })
     app.editors.add(e)
     app.tabNames.add(title)
+    app.tabPaths.add(path)
+    app.tabDirty.add(false)
+    // 编辑后打脏标记（标签标题带 •，关闭时确认）
+    e.on_change(func() { mark_dirty(app, e) })
 
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     page.add(e, {grow: 1, shrink: 1, align: 3})
@@ -103,4 +131,25 @@ export func open_file(IdeApp app, string path, string title) {
     app.editor = e
     app.statusLeft.set_text(title + "   行 1，列 1")
     app.set_status("打开 " + path)
+}
+
+// 编辑器内容变化：按对象身份找到对应标签，打脏标记 + 标题加 •（保存后由 mark_saved 清掉）
+export func mark_dirty(IdeApp app, Edit ed) {
+    for app.editors.len() to i {
+        if app.editors[i] == ed {
+            if i < app.tabDirty.len() and not app.tabDirty[i] {
+                app.tabDirty[i] = true
+                app.tabs.set_title(i, app.tabNames[i] + " •")
+            }
+            if i < app.tabNames.len() { app.set_status("已修改 · " + app.tabNames[i]) }
+            return
+        }
+    }
+}
+
+// 保存成功后：清脏标记 + 标题去掉 •
+export func mark_saved(IdeApp app, int idx) {
+    if idx < 0 or idx >= app.tabDirty.len() { return }
+    app.tabDirty[idx] = false
+    app.tabs.set_title(idx, app.tabNames[idx])
 }

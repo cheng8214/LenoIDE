@@ -1,0 +1,64 @@
+// app/project_props.leno —— 「工程属性」浮层（窗口内模态卡片）
+//
+// 只读信息：工程名 / 工程路径 / 运行环境。真正的工程配置（leno.toml 的可编辑项）
+// 等有配置页再接；现在先把菜单项做成真的，不再是一行"下一阶段接入"。
+import "SDL3" as SDL3
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../ui/theme.leno" as th
+
+export struct ProjectPropsDialog {
+    OverlayDialog dlg
+    Label nameVal
+    Label pathVal
+}
+
+export ProjectPropsDialog? g_props = null   // 模块级单例（与新建工程/关于同款）
+
+func put_row(VBox vb, string caption, Label value) {
+    vb.add(SDL3.createLabel({text: caption, font_size: 12.0,
+                             text_color: th.MUTED}), {basis: 18, shrink: 0, align: 0})
+    vb.add(value, {basis: 22, shrink: 0, align: 0})
+}
+
+export func show_props(IdeApp app, string root) {
+    if g_props == null {
+        var d = SDL3.createOverlayDialog({
+            w: 460, h: 280, title: "工程属性",
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 15.0,
+            close_hover_color: th.RED
+        })
+
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 460, h: 240,
+                                  pad_x: 24, pad_y: 12, spacing: 4})
+        var nameVal = SDL3.createLabel({text: "", font_size: 14.0, text_color: th.TEXT})
+        var pathVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.TEXT})
+        put_row(vb, "工程名称", nameVal)
+        put_row(vb, "工程路径", pathVal)
+        put_row(vb, "运行环境", SDL3.createLabel({text: ctx.IDE_TARGET, font_size: 13.0,
+                                                   text_color: th.MUTED}))
+
+        var row = SDL3.createHBox({pad_x: 0, pad_y: 10, spacing: 10, justify: 1})
+        var ok = SDL3.createButton({text: "关闭", w: 96, h: 34, font_size: 14,
+                                    bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                    border: false, radius: 4})
+        ok.on_click(func() { d.hide() })
+        row.add(ok, {basis: 96, shrink: 0})
+        vb.add(row, {basis: 50, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        var p = new ProjectPropsDialog()
+        p.dlg = d
+        p.nameVal = nameVal
+        p.pathVal = pathVal
+        g_props = p
+        app.win.addOverlayDialog(d)
+    }
+    if g_props is ProjectPropsDialog => p {
+        p.nameVal.set_text(if app.projectName == "" then "（未打开工程）" else app.projectName)
+        p.pathVal.set_text(if root == "" then "—" else root)
+        p.dlg.show()
+    }
+}
