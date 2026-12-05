@@ -1,4 +1,4 @@
-// tools/verify_ui.leno —— 无头验证：切标签 + 控制台写入 + 截图
+// tools/verify_ui.leno —— 无头验证：打开真实文件 + 控制台写入 + 截图
 // 用法：IDE_SHOT=<path> IDE_SHOT_AT=12 build/leno.exe tools/verify_ui.leno
 import "SDL3" as SDL3
 use SDL3.(Event, Renderer, WindowFlag, Scancode)
@@ -17,15 +17,15 @@ main() {
     app.win.setMinSize(1000, 640)
     layout.build(app)
 
-    // 验证动作：切到第 2 个标签、写控制台
-    app.tabs.set_active(2)
-    app.activeTab = 2
-    app.editor = app.editors[2]
-    act.console_write(app, "[verify] tab switch + console write OK")
+    // 启动是空工作台 ⇒ 先打开一个真实文件（不再有预置标签可切）
+    act.open_path(app, "README.md")
+    act.console_write(app, "[verify] open file + console write OK")
 
     var shot = _env("IDE_SHOT")
     if shot == null { shot = "" }
-    int target = 12
+    int target = 6
+    var sa = _env("IDE_SHOT_AT")
+    if sa != null { target = _int(sa) }
     int frames = 0
     app.win.setOverlay(func(Renderer r) {
         frames += 1
@@ -35,6 +35,8 @@ main() {
             if s != null { SDL3.saveImagePNG(s, shot) }
             _exit(0)
         }
+        // 静态页面空闲时不再出帧 ⇒ 主动请求，保证跑到 target
+        if shot != "" { SDL3.requestRedraw() }
     })
     app.win.run(
         func(Event e): bool {

@@ -45,7 +45,7 @@ export func build_toolbar(IdeApp app): HBox {
     bar.add(icon_btn("build", "打包 / 发布", func() { act.menu(app, "构建", "build") }), {basis: 34, shrink: 0})
 
     bar.add(SDL3.createLabel({text: "", font_size: 12}), {grow: 1, shrink: 1})
-    bar.add(SDL3.createLabel({text: "Leno 0.4.0 · Windows x64", font_size: 13,
+    bar.add(SDL3.createLabel({text: ctx.IDE_TARGET, font_size: 13,
                               text_color: th.MUTED}), {basis: 170, shrink: 0, align: 2})
     return bar
 }

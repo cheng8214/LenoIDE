@@ -4,6 +4,9 @@
 左侧活动栏 + 资源管理器、中间多标签代码编辑器（行号 + 语法着色）、
 底部终端、右侧预留面板（代码结构 / 属性 / AI）。
 
+启动时是**空工作台**（不预置演示工程）：标题只显示 `LenoIDE`，资源管理器提示
+「没有打开的工程」。用 `文件 → 新建工程` / `打开工程…` 装载真实目录后才会有标签与树。
+
 ## 运行
 
 需要 Leno 工具链的 `build\leno.exe` 与 LenoSDL3 模块（见 `leno.toml`）：
@@ -21,7 +24,7 @@ set IDE_SHOT_AT=12
 D:\CLeno\Leno\build\leno.exe ide.leno
 ```
 
-交互自检（切到 README.md 标签 + 写控制台 + 截图）：
+交互自检（打开 README.md + 写控制台 + 截图）：
 
 ```bat
 set IDE_SHOT=%TEMP%\verify.png
@@ -51,7 +54,7 @@ ui/
   side_panel.leno        右侧预留面板（代码结构 / 属性 / AI）
   status_bar.leno        状态栏
 data/
-  sample.leno            示例工程树 / 大纲 / 多标签代码
+  tree.leno             资源树（从真实目录生成；深度 4 层 / 最多 600 项）
 assets/icons/            工程自带图标（tools/gen_icons.py 生成）
 tools/
   gen_icons.py           图标生成脚本（纯标准库写 PNG）
@@ -82,8 +85,9 @@ TitleBar（菜单嵌入）
 - **窗口程序 (SDL3)**：`main.leno` + `leno.toml`（含 `[requires] LenoSDL3`），带 `createWindow` 主循环
 - **纯库 / 模块**：`lib/<工程名>.leno` + `leno.toml`，无窗口无控制台，导出 `add(a,b)` 示例
 
-创建后在父目录下生成 `<工程名>/` 文件夹，并把 main 文件作为新标签打开。
-生成工程已实测可编译运行（`leno main.leno` 输出正确）。
+创建后在父目录下生成 `<工程名>/` 文件夹，IDE **直接进入这个真实工程**：标题栏显示工程名、
+资源管理器按目录重建、自动打开生成的 `main.leno`（纯库模板打开 `lib/<工程名>.leno`）；
+切换工程时旧标签会关掉。生成工程已实测可编译运行（`leno main.leno` 输出正确）。
 
 `保存位置` 右侧的 **浏览…** 调系统目录选择框；底部 **打开已有工程** 选一个目录后：
 标题栏显示该工程名、左侧资源管理器按真实目录重建（隐藏项 / `node_modules` / `dist` 跳过，
@@ -110,6 +114,9 @@ TitleBar（菜单嵌入）
 - `TreeView.image`：树节点图标
 - `TabControl.addPage / setPageLayout / on_change`：多标签页
 - `TabControl.closable / on_close / removePage`：可关闭标签（点标签右侧 ×）
+- `TabControl` 标签溢出横向滚动（滚动条 / 滚轮 / 切页自动滚入）
+- `OverlayDialog`：新建工程、关于 LenoIDE 两个窗口内模态浮层（不建 OS 窗口）
+- `TitleBar(title_align: "center")`：标题按**整个窗口**居中（有嵌入式菜单时不再偏右）
 - Splitter 比例按当前尺寸夹取（修复被占位尺寸钳位的问题）
 
 代码字体用 `msyh.ttc`（微软雅黑）：中英文同一字体、基线一致、ClearType 不虚。

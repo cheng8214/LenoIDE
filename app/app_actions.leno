@@ -5,8 +5,9 @@ import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "new_project.leno" as newproj
 use newproj.NewProjectDialog
+import "about.leno" as about
 import "../ui/editor.leno" as editor
-import "../data/sample.leno" as sample
+import "../data/tree.leno" as tree
 import dirs
 import files
 
@@ -16,10 +17,11 @@ string g_projectRoot = "D:\\CLeno"                // 最近一次使用的工程
 export func new_project(IdeApp app) {
     if g_newDialog == null {
         var d = newproj.create_dialog(app.win, g_projectRoot,
-            func(string path, int tmpl) {
-                string title = dirs.basename(path)
-                editor.open_file(app, path, title)
-                app.set_status("已新建工程: " + path)
+            // 创建成功后进入**真实工程**：标题/资源树/打开生成的文件（不再只是开个标签）
+            func(string projDir, string filePath, int tmpl) {
+                open_project_dir(app, projDir)
+                open_path(app, filePath)
+                app.set_status("已新建工程: " + projDir)
             },
             func(string dir) { open_project_dir(app, dir) })
         g_newDialog = d
@@ -35,7 +37,7 @@ export func open_project(IdeApp app) {
     }, {default_location: g_projectRoot})
 }
 
-// 载入工程：刷资源树 + 工程名/标题，有 main.leno 就顺手打开
+// 载入工程：关掉旧标签，刷资源树 + 工程名/标题，有 main.leno 就顺手打开
 export func open_project_dir(IdeApp app, string dir) {
     if dir == "" or not dirs.is_dir(dir) {
         app.set_status("打开工程失败: " + dir)
@@ -43,9 +45,10 @@ export func open_project_dir(IdeApp app, string dir) {
     }
     string root = dirs.abspath(dir)
     g_projectRoot = root
+    editor.close_all(app)             // 切换工程：旧工程的标签不再保留
     app.projectName = dirs.basename(root)
-    app.title.set_title("LenoIDE — " + app.projectName)
-    app.explorer.set_items(sample.dir_nodes(root))
+    app.title.set_title(ctx.window_title(app))
+    app.explorer.set_items(tree.dir_nodes(root))
     app.set_status("已打开工程: " + root)
 
     var mainPath = dirs.join(root, "main.leno")
@@ -79,17 +82,20 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "build" { app.set_status("打包：Windows / Linux 目标下一阶段接入"); return }
     if id == "new_project" { new_project(app); return }
     if id == "open_project" { open_project(app); return }
+    if id == "about" { about.show_about(app); return }
     if id == "reset_layout" { reset_layout(app); return }
     app.set_status("菜单：" + menuName + " / " + id)
 }
 
 export func run(IdeApp app) {
+    if app.activeFile == "" { app.set_status("没有打开的文件"); return }
     console_write(app, "$ leno run " + app.activeFile)
     console_write(app, "进程已退出，代码 0")
     app.set_status("运行完成 · " + app.activeFile)
 }
 
 export func save(IdeApp app) {
+    if app.activeFile == "" { app.set_status("没有打开的文件"); return }
     app.set_status("已保存 " + app.activeFile)
 }
 

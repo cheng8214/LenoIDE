@@ -9,7 +9,7 @@ export func build_status(IdeApp app): Panel {
     var h = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 10})
 
     app.statusLeft = SDL3.createLabel({
-        text: "main*   行 1，列 1", font_size: th.FS_SMALL, text_color: #FFFFFFFF
+        text: "", font_size: th.FS_SMALL, text_color: #FFFFFFFF
     })
     h.add(app.statusLeft, {grow: 1, shrink: 1})
 

@@ -2,17 +2,18 @@
 //
 // TabControl 原生支持 addPage/setPageLayout；每个页面挂一个独立 Edit，
 // 由 tabs.on_change 切换焦点。高亮走 Edit.set_highlighter（默认关的新能力）。
+// ★ 2026-12-06：启动时**不带任何演示标签**（以前预加载 ide.leno/app_ctx.leno/README.md
+//   这套假工程）—— 没有工程就没有标签，由「新建工程 / 打开工程」装载真实文件。
 import "SDL3" as SDL3
 use SDL3.(TabControl, VBox, Edit)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
-import "../data/sample.leno" as sample
 import "syntax.leno" as syntax
 import "theme.leno" as th
 
 export func build_editor(IdeApp app): TabControl {
     app.tabs = SDL3.createTabControl({
-        tabs: sample.tab_titles(),
+        tabs: [],
         active: 0,
         font_size: 14.0,
         tab_h: 32,
@@ -32,35 +33,7 @@ export func build_editor(IdeApp app): TabControl {
     })
 
     app.editors = []
-    app.tabNames = sample.tab_titles()
-    for app.tabNames.len() to i {
-        var e = SDL3.createEdit({
-            multiline: true,
-            font_size: 15.0,
-            font_path: th.CODE_FONT,
-            line_numbers: true,
-            gutter_text_color: th.DIM,
-            bg_color: th.BG_CODE,
-            text_color: th.TEXT,
-            border: false,
-            placeholder: "// 在这里写 Leno 代码"
-        })
-        e.set_text(sample.tab_code(i))
-        e.set_highlighter(func(string line, int li): Array[SDL3.HiSpan] {
-            return syntax.highlight(line, li)
-        })
-        e.on_change(func() {
-            if app.activeTab >= 0 and app.activeTab < app.tabNames.len() {
-                app.set_status("已修改 · " + app.tabNames[app.activeTab])
-            }
-        })
-        app.editors.add(e)
-
-        var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
-        page.add(e, {grow: 1, shrink: 1, align: 3})
-        app.tabs.setPageLayout(i, page)
-    }
-    app.editor = app.editors[0]
+    app.tabNames = []
 
     app.tabs.on_change(func(int idx) {
         app.activeTab = idx
@@ -88,8 +61,18 @@ export func close_tab(IdeApp app, int idx) {
     if app.tabNames.len() == 0 {
         // 全部关掉：没有"当前文件"了，别让状态栏/标题仍指向已删除的标签
         app.activeFile = ""
+        app.statusLeft.set_text("")
+    } else {
+        app.statusLeft.set_text(app.activeFile + "   行 1，列 1")
     }
     app.set_status("已关闭 " + name)
+}
+
+// 关闭所有标签（切换工程时用；保留框架的逐页清理逻辑）
+export func close_all(IdeApp app) {
+    while app.tabNames.len() > 0 {
+        close_tab(app, 0)
+    }
 }
 
 // 打开一个磁盘文件为新标签（新建工程创建后调用）
@@ -118,5 +101,6 @@ export func open_file(IdeApp app, string path, string title) {
     app.activeTab = idx
     app.activeFile = title
     app.editor = e
+    app.statusLeft.set_text(title + "   行 1，列 1")
     app.set_status("打开 " + path)
 }

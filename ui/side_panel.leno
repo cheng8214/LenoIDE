@@ -6,7 +6,6 @@ import "SDL3" as SDL3
 use SDL3.(VBox, HBox, TreeView, Label)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
-import "../data/sample.leno" as sample
 import "theme.leno" as th
 
 export func build_side(IdeApp app): VBox {
@@ -30,9 +29,10 @@ export func build_side(IdeApp app): VBox {
         text_color: th.TEXT,
         sel_color: th.ACCENT_SOFT,
         hover_color: th.BG_PANEL2,
-        arrow_color: th.MUTED
+        arrow_color: th.MUTED,
+        placeholder: "打开文件后显示结构"
     })
-    outline.set_items(sample.outline_nodes())
+    outline.set_items([])   // 结构性大纲后续接解析器；启动时不再塞演示数据
     outline.on_change(func(Array[int] ids) {
         if ids.len() > 0 {
             var n = outline.get_node(ids[0])

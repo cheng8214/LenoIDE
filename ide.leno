@@ -53,6 +53,8 @@ main() {
             }
             _exit(0)
         }
+        // 空工作台没有动画 ⇒ 空闲时一帧就停，overlay 跑不到 shotAt ⇒ 主动把帧跑满
+        if shot != "" { SDL3.requestRedraw() }
     })
 
     app.win.run(

@@ -105,7 +105,7 @@ export struct NewProjectDialog {
     Edit locEdit
     int selected = 0
     Array[RadioButton] radios
-    func(string, int):void onCreated
+    func(string, string, int):void onCreated   // (工程目录, 生成的文件, 模板)
     func(string):void onOpen          // 「打开已有工程」：选完目录回调
     bool demoMode = false        // 无头验证用：true 时跳过真实写盘
 }
@@ -123,7 +123,7 @@ func pick_into(Window win, Edit target, string initial) {
 }
 
 export func create_dialog(Window win, string defaultRoot,
-                          func(string, int):void onCreated,
+                          func(string, string, int):void onCreated,
                           func(string):void onOpen): NewProjectDialog {
     var np = new NewProjectDialog()
     np.onCreated = onCreated
@@ -218,7 +218,8 @@ export func submit(NewProjectDialog np): string {
     string path = create_project(root, n, np.selected)
     if path != "" {
         np.dlg.hide()
-        if np.onCreated != null { np.onCreated(path, np.selected) }
+        // 传**工程目录**而不是 main 文件路径：纯库模板的文件在 lib/ 下，dirname 取不到工程根
+        if np.onCreated != null { np.onCreated(dirs.join(root, n), path, np.selected) }
     }
     return path
 }

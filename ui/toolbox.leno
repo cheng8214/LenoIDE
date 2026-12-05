@@ -6,8 +6,12 @@ import "SDL3" as SDL3
 use SDL3.(GroupBox, VBox, GridLayout, Edit, Button)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
-import "../data/sample.leno" as sample
 import "theme.leno" as th
+
+// 控件目录（原先是 data/sample.leno 里的演示数据；示例工程删掉后收到这里）
+func toolbox_items(): Array[string] {
+    return ["按钮", "文本", "输入框", "复选框", "单选框", "下拉框", "滑块", "进度条", "图片"]
+}
 
 export func build_toolbox(IdeApp app): GroupBox {
     var box = SDL3.createGroupBox({title: "控件工具箱", font_size: th.FS_TITLE,
@@ -25,7 +29,7 @@ export func build_toolbox(IdeApp app): GroupBox {
 
     var grid = SDL3.createGridLayout({cols: 3, spacing: 6, pad_x: 0, pad_y: 0,
                                       col_spacing: 6, row_spacing: 6})
-    for sample.toolbox_items() to name {
+    for toolbox_items() to name {
         var b = SDL3.createButton({text: name, w: 76, h: 28, font_size: 12,
                                    bg_color: th.BG_PANEL2, text_color: th.TEXT,
                                    border_color: th.LINE})

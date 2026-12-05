@@ -1,10 +1,10 @@
 // ui/explorer.leno —— 工程资源管理器（左栏）
+// 启动时为空（没有假工程）；「新建 / 打开工程」后由 app_actions 灌入真实目录树。
 import "SDL3" as SDL3
 use SDL3.(VBox, HBox, TreeView, Label)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
-import "../data/sample.leno" as sample
 import "theme.leno" as th
 
 export func build_explorer(IdeApp app): VBox {
@@ -29,13 +29,11 @@ export func build_explorer(IdeApp app): VBox {
         arrow_color: th.MUTED,
         placeholder: "没有打开的工程"
     })
-    app.explorer.set_items(sample.project_nodes())
+    app.explorer.set_items([])   // 没有打开的工程 ⇒ 空（占位文案见 placeholder）
     app.explorer.on_change(func(Array[int] ids) {
         if ids.len() > 0 {
             var n = app.explorer.get_node(ids[0])
             if n.id < 0 { return }
-            // 从磁盘目录建出来的节点带 data.path（见 sample.dir_nodes）⇒ 直接按路径打开；
-            // 演示工程的节点没有路径，仍按名字匹配已开标签
             string p = n.data.get("path", "")
             if p != "" { act.open_path(app, p); return }
             act.open_node(app, n.text, n.children.len())

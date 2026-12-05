@@ -26,11 +26,21 @@ export struct IdeApp {
     Label sideTitle
 
     bool wantQuit = false
-    string projectName = "演示工程"
-    string activeFile = "main.leno"
+    string projectName = ""          // 没有打开工程时为空（标题只显示 LenoIDE）
+    string activeFile = ""
     int activeTab = 0
 
     func set_status(string msg) {
         statusInfo.set_text(msg)
     }
 }
+
+// 窗口/标题栏文字：没有工程时不带尾巴的破折号
+export func window_title(IdeApp app): string {
+    if app.projectName == "" { return "LenoIDE" }
+    return "LenoIDE — " + app.projectName
+}
+
+// 版本信息（工具栏与「关于」共用同一份，避免两处各写一个号）
+export const IDE_VERSION = "0.1.0"
+export const IDE_TARGET  = "Leno 0.4.0 · Windows x64"
