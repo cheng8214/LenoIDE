@@ -25,11 +25,15 @@ export func build_editor(IdeApp app): TabControl {
         accent_color: th.ACCENT_SOLID,
         border: false,
         underline: true,
-        tab_radius: 0
+        tab_radius: 0,
+        closable: true,
+        close_color: th.MUTED,
+        close_hover_color: th.RED
     })
 
     app.editors = []
-    for sample.tab_titles().len() to i {
+    app.tabNames = sample.tab_titles()
+    for app.tabNames.len() to i {
         var e = SDL3.createEdit({
             multiline: true,
             font_size: 15.0,
@@ -46,7 +50,9 @@ export func build_editor(IdeApp app): TabControl {
             return syntax.highlight(line, li)
         })
         e.on_change(func() {
-            app.set_status("已修改 · " + sample.tab_titles()[app.activeTab])
+            if app.activeTab >= 0 and app.activeTab < app.tabNames.len() {
+                app.set_status("已修改 · " + app.tabNames[app.activeTab])
+            }
         })
         app.editors.add(e)
 
@@ -58,9 +64,23 @@ export func build_editor(IdeApp app): TabControl {
 
     app.tabs.on_change(func(int idx) {
         app.activeTab = idx
-        app.activeFile = sample.tab_titles()[idx]
-        app.editor = app.editors[idx]
-        app.set_status("打开 " + app.activeFile)
+        if idx >= 0 and idx < app.tabNames.len() {
+            app.activeFile = app.tabNames[idx]
+            if idx < app.editors.len() { app.editor = app.editors[idx] }
+            app.set_status("打开 " + app.activeFile)
+        }
+    })
+    app.tabs.on_close(func(int idx) {
+        if idx < 0 or idx >= app.tabNames.len() { return }
+        string name = app.tabNames[idx]
+        app.tabNames.remove(idx)
+        if idx < app.editors.len() { app.editors.remove(idx) }
+        app.tabs.removePage(idx)
+        app.activeTab = app.tabs.get_active()
+        if app.activeTab >= 0 and app.activeTab < app.editors.len() {
+            app.editor = app.editors[app.activeTab]
+        }
+        app.set_status("已关闭 " + name)
     })
     return app.tabs
 }

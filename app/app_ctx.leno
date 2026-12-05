@@ -19,6 +19,7 @@ export struct IdeApp {
     TabControl tabs
     Edit editor
     Array[Edit] editors
+    Array[string] tabNames          // 与 TabControl 的页一一对应，关闭时同步删除
     Edit console
     Label statusLeft
     Label statusInfo

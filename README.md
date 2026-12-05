@@ -81,6 +81,7 @@ TitleBar（菜单嵌入）
 - `Button.image_path / image_tint / select_bar_w`：图标按钮与选中指示条
 - `TreeView.image`：树节点图标
 - `TabControl.addPage / setPageLayout / on_change`：多标签页
+- `TabControl.closable / on_close / removePage`：可关闭标签（点标签右侧 ×）
 - Splitter 比例按当前尺寸夹取（修复被占位尺寸钳位的问题）
 
 代码字体用 `msyh.ttc`（微软雅黑）：中英文同一字体、基线一致、ClearType 不虚。
