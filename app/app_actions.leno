@@ -89,6 +89,19 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "about" { about.show_about(app); return }
     if id == "project_props" { props.show_props(app, g_projectRoot); return }
     if id == "project_clean" { clean_cache(app); return }
+    if id == "panel_explorer" {
+        app.showExplorer = not app.showExplorer
+        app.outer.set_first_visible(app.showExplorer)
+        app.set_status(if app.showExplorer then "显示 工程资源管理器" else "隐藏 工程资源管理器")
+        return
+    }
+    if id == "panel_inspector" {
+        app.showInspector = not app.showInspector
+        app.inner.set_second_visible(app.showInspector)
+        app.set_status(if app.showInspector then "显示 属性面板" else "隐藏 属性面板")
+        return
+    }
+    if id == "panel_toolbox" { app.set_status("控件工具箱：左侧面板下一阶段接入"); return }
     if id == "reset_layout" { reset_layout(app); return }
     app.set_status("菜单：" + menuName + " / " + id)
 }
@@ -305,5 +318,8 @@ export func reset_layout(IdeApp app) {
     app.outer.set_ratio(0.20)
     app.inner.set_ratio(0.80)
     app.mid.set_ratio(0.78)
+    // 重置布局顺带把被隐藏的侧栏恢复（不然"重置"之后还是空的）
+    if not app.showExplorer { app.showExplorer = true; app.outer.set_first_visible(true) }
+    if not app.showInspector { app.showInspector = true; app.inner.set_second_visible(true) }
     app.set_status("布局已重置")
 }

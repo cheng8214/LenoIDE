@@ -32,6 +32,8 @@ export struct IdeApp {
     Label sideTitle
 
     bool wantQuit = false
+    bool showExplorer = true         // 视图 → 工程资源管理器（左栏显隐）
+    bool showInspector = true        // 视图 → 属性面板（右栏显隐）
     string projectName = ""          // 没有打开工程时为空（标题只显示 LenoIDE）
     string activeFile = ""
     int activeTab = 0
