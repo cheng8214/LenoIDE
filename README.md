@@ -123,12 +123,15 @@ TitleBar（菜单嵌入）
 
 ## 代码高亮
 
-词表在 `assets/syntax/leno.json`，改配置不用改代码（重启 IDE 生效）：
+词表和**配色**都在 `assets/syntax/leno.json`，改配置不用改代码（重启 IDE 生效）。
+词表直接对齐 `D:\CLeno\vscode-leno` 的 tmLanguage（关键字 / 类型 / 内置函数 / 内置模块），
+颜色按 VSCode Light+ 取值：
 
-- `extensions`：**哪些文件启用高亮**，目前只有 `[".leno"]`（`.md` / `.txt` 等一律纯文本）
-- `keywords` / `types` / `functions`：着色词表（关键字紫、类型青、函数名蓝）
+- `extensions`：**哪些文件启用高亮**，目前只有 `[".leno"]`（`.md` / `.txt` 等纯文本）
+- `keywords` / `constants` / `types` / `functions` / `modules`：各类着色词表
 - `line_comment` / `string_quotes`：行注释前缀、字符串引号
-- 颜色本身在 `ui/highlight.leno` 顶部（与浅色主题配套）
+- `colors`：`default` / `comment` / `string` / `number` / `keyword` / `constant` /
+  `type` / `function` / `module`，值写 `"#RRGGBB"` 或 `"#RRGGBBAA"`，缺省项回落到代码里的默认值
 
 ## 依赖的框架能力（LenoSDL3）
 
