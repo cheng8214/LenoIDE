@@ -55,7 +55,8 @@ export func build(IdeApp app) {
     app.outer.set_second(app.inner)
 
     var body = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0})
-    body.add(activity.build_activity(app), {basis: 52, shrink: 0, align: 2})
+    // 活动栏要撑满 body 高度（align:3），align:2 = 靠底部会把整条压下去 ✗
+    body.add(activity.build_activity(app), {basis: 52, shrink: 0, align: 3})
     body.add(app.outer, {grow: 1, shrink: 1, align: 3})
     root.add(body, {grow: 1, shrink: 1, align: 3})
     root.add(statusbar.build_status(app), {basis: 24, shrink: 0, align: 3})
