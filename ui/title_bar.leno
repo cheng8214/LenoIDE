@@ -67,6 +67,8 @@ export func build_title(IdeApp app) {
     mb.addItem(mView, {label: "控件工具箱", id: "panel_toolbox"})
     mb.addItem(mView, {label: "属性面板", id: "panel_inspector"})
     mb.addSeparator(mView)
+    mb.addItem(mView, {label: "颜色色块", id: "toggle_colors"})
+    mb.addSeparator(mView)
     mb.addItem(mView, {label: "重置布局", id: "reset_layout"})
 
     var mRun = mb.addMenu("运行")

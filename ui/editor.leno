@@ -190,7 +190,7 @@ export func open_file(IdeApp app, string path, string title) {
         multiline: true, font_size: 15.0, font_path: th.CODE_FONT,
         line_numbers: true, gutter_text_color: th.DIM,
         bg_color: th.BG_CODE, text_color: th.TEXT, border: false,
-        color_swatches: true      // #RRGGBB(AA) 后面画色块，点开拾色器
+        color_swatches: app.colorSwatches   // 默认关；视图 → 颜色色块 打开
     })
     e.set_text(content)
     // 只给配置里列出的扩展名开高亮（assets/syntax/leno.json → extensions = [".leno"]）

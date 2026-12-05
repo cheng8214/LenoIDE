@@ -104,6 +104,12 @@ export func menu(IdeApp app, string menuName, string id) {
         return
     }
     if id == "panel_toolbox" { app.set_status("控件工具箱：左侧面板下一阶段接入"); return }
+    if id == "toggle_colors" {
+        app.colorSwatches = not app.colorSwatches
+        for app.editors to ed { ed.set_color_swatches(app.colorSwatches) }
+        app.set_status(if app.colorSwatches then "颜色色块已开启" else "颜色色块已关闭")
+        return
+    }
     if id == "reset_layout" { reset_layout(app); return }
     app.set_status("菜单：" + menuName + " / " + id)
 }
