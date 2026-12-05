@@ -38,6 +38,7 @@ app/
   app_ctx.leno           IdeApp：控件引用 + 状态
   app_layout.leno        VSCode 式三栏布局（Splitter 嵌套）
   app_actions.leno       菜单 / 工具栏 / 树节点的动作
+  new_project.leno       新建工程浮层对话框 + 三种模板
 ui/
   theme.leno             浅色主题、字号、图标路径（唯一事实来源）
   title_bar.leno         自绘标题栏 + 嵌入式菜单
@@ -71,6 +72,21 @@ TitleBar（菜单嵌入）
 ```
 
 三条分割线都可拖；`视图 → 重置布局` 恢复默认比例。
+
+## 新建工程
+
+菜单 `文件 → 新建工程` 或工具栏第一个按钮，弹出浮层对话框（模态、不建 OS 窗口）：
+填工程名、父目录，选三种模板之一：
+
+- **控制台程序**：`main.leno` + `leno.toml`，用 `print` 输出
+- **窗口程序 (SDL3)**：`main.leno` + `leno.toml`（含 `[requires] LenoSDL3`），带 `createWindow` 主循环
+- **纯库 / 模块**：`lib/<工程名>.leno` + `leno.toml`，无窗口无控制台，导出 `add(a,b)` 示例
+
+创建后在父目录下生成 `<工程名>/` 文件夹，并把 main 文件作为新标签打开。
+生成工程已实测可编译运行（`leno main.leno` 输出正确）。
+
+⚠ 新建工程对话框状态存在 `app_actions.leno` 的模块级变量里，**不要**塞回 `IdeApp` struct：
+跨模块传递 struct 时新增字段会与别的编译单元字段表错位（实测读到 console 的数组）。
 
 ## 依赖的框架能力（LenoSDL3）
 

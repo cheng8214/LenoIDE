@@ -84,3 +84,32 @@ export func build_editor(IdeApp app): TabControl {
     })
     return app.tabs
 }
+
+// 打开一个磁盘文件为新标签（新建工程创建后调用）
+export func open_file(IdeApp app, string path, string title) {
+    import files
+    if not files.exists(path) { app.set_status("打不开文件: " + path); return }
+    string content = files.read(path).replace("\r", "")
+
+    var e = SDL3.createEdit({
+        multiline: true, font_size: 15.0, font_path: th.CODE_FONT,
+        line_numbers: true, gutter_text_color: th.DIM,
+        bg_color: th.BG_CODE, text_color: th.TEXT, border: false
+    })
+    e.set_text(content)
+    e.set_highlighter(func(string line, int li): Array[SDL3.HiSpan] {
+        return syntax.highlight(line, li)
+    })
+    app.editors.add(e)
+    app.tabNames.add(title)
+
+    var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    page.add(e, {grow: 1, shrink: 1, align: 3})
+    int idx = app.tabs.addPage(title)
+    app.tabs.setPageLayout(idx, page)
+    app.tabs.set_active(idx)
+    app.activeTab = idx
+    app.activeFile = title
+    app.editor = e
+    app.set_status("打开 " + path)
+}
