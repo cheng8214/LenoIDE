@@ -12,6 +12,7 @@ import "../data/tree.leno" as tree
 import dirs
 import files
 import strings
+import times
 
 export NewProjectDialog? g_newDialog = null       // 模块级单例（不放 IdeApp struct，避免跨模块字段错位）
 string g_projectRoot = "D:\\CLeno"                // 最近一次使用的工程父目录 / 已打开工程
@@ -79,6 +80,7 @@ export func open_path(IdeApp app, string path) {
 export func menu(IdeApp app, string menuName, string id) {
     if id == "exit" { app.wantQuit = true; return }
     if id == "run" { run(app); return }
+    if id == "stop" { stop(app); return }
     if id == "debug" { app.set_status("调试：DAP 下一阶段接入"); return }
     if id == "save" { save(app); return }
     if id == "build" { app.set_status("打包：Windows / Linux 目标下一阶段接入"); return }
@@ -91,25 +93,121 @@ export func menu(IdeApp app, string menuName, string id) {
     app.set_status("菜单：" + menuName + " / " + id)
 }
 
-// 运行：真的用当前编译器跑当前文件，输出进终端（30s 上限，避免卡死界面）
-export func run(IdeApp app) {
-    string path = editor.active_path(app)
-    if path == "" { app.set_status("没有打开的文件"); return }
-    console_write(app, "$ " + dirs.basename(path))
-    var r = _exec("\"" + _executable() + "\" \"" + path + "\"", 30000)
-    if r == null {
-        console_write(app, "[运行失败] 无法启动编译器")
-        app.set_status("运行失败")
+// ==================== 运行（异步，绝不阻塞主线程）====================
+// 2026-12-06：原来直接 `_exec(...)` 同步等结果 —— 点一次就把整个事件循环卡住最长 30 秒，
+//   连点几次就是"点几次卡几次"（用户实测：以为 IDE 死了）。
+// 现在：`_spawn` 拉起 `cmd /c run.bat`，输出重定向到临时文件，主线程每 150ms 轮询
+//   `.done` 文件（带退出码）。界面全程可交互；「运行 → 停止」用 `_kill` 收掉进程树。
+int g_runHandle = -1
+bool g_running = false
+float g_runStart = 0.0
+string g_runLog = ""
+string g_runDone = ""
+string g_runBat = ""
+int g_runSeq = 0
+const int RUN_TIMEOUT_MS = 30000
+
+func run_cleanup() {
+    if g_runBat != "" and files.exists(g_runBat) { files.delete(g_runBat) }
+    if g_runLog != "" and files.exists(g_runLog) { files.delete(g_runLog) }
+    if g_runDone != "" and files.exists(g_runDone) { files.delete(g_runDone) }
+}
+
+func run_poll(IdeApp app) {
+    if not g_running { return }
+
+    // ① 正常结束：cmd 写完 .done（内容 = 退出码）
+    if files.exists(g_runDone) {
+        int code = -1
+        try { code = _int(strings.trim(files.read(g_runDone))) } catch e { code = -1 }
+        if files.exists(g_runLog) {
+            string out = strings.trim_end(files.read(g_runLog))
+            if out != "" { console_write(app, out) }
+        }
+        if code == 0 {
+            console_write(app, "[完成] 进程已退出，代码 0")
+        } else {
+            console_write(app, "[失败] 进程已退出，代码 " + _str(code))
+        }
+        g_running = false
+        g_runHandle = -1
+        run_cleanup()
+        if code == 0 {
+            app.set_status("运行完成")
+        } else {
+            app.set_status("运行失败（代码 " + _str(code) + "）")
+        }
         return
     }
-    string out = strings.trim_end(_str(r.output))
-    if out != "" { console_write(app, out) }
-    console_write(app, "进程已退出，代码 " + _str(r.code))
-    if _int(r.code) == 0 {
-        app.set_status("运行完成 · " + dirs.basename(path))
-    } else {
-        app.set_status("运行失败（代码 " + _str(r.code) + "）· " + dirs.basename(path))
+
+    // ② 超时：收掉整棵进程树，把已产生的输出打出来
+    if _int(times.ms()) - g_runStart > RUN_TIMEOUT_MS {
+        _kill(g_runHandle)
+        if files.exists(g_runLog) {
+            string out = strings.trim_end(files.read(g_runLog))
+            if out != "" { console_write(app, out) }
+        }
+        console_write(app, "[运行超过 " + _str(RUN_TIMEOUT_MS / 1000) + " 秒，已终止]")
+        g_running = false
+        g_runHandle = -1
+        run_cleanup()
+        app.set_status("运行超时，已终止")
+        return
     }
+
+    app.win.addTimerOnce(150, func() { run_poll(app) })
+}
+
+export func run(IdeApp app) {
+    if g_running {
+        app.set_status("已有程序在运行（运行 → 停止 可中止）")
+        return
+    }
+    string path = editor.active_path(app)
+    if path == "" { app.set_status("没有打开的文件"); return }
+
+    g_runSeq = g_runSeq + 1
+    string tag = "lenoide_run_" + _str(_pid()) + "_" + _str(g_runSeq)
+    string tmp = _tmpdir()
+    g_runLog = dirs.join(tmp, tag + ".log")
+    g_runDone = dirs.join(tmp, tag + ".done")
+    g_runBat = dirs.join(tmp, tag + ".bat")
+
+    // .bat 里做重定向 + 落退出码：主线程只轮询文件，不等子进程
+    string bat = "@echo off\r\n"
+               + "\"" + _executable() + "\" \"" + path + "\" > \"" + g_runLog + "\" 2>&1\r\n"
+               + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
+    files.write(g_runBat, bat)
+
+    int h = _spawn("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    if h <= 0 {
+        console_write(app, "[运行失败] 无法启动进程")
+        app.set_status("运行失败")
+        run_cleanup()
+        return
+    }
+    g_runHandle = h
+    g_running = true
+    g_runStart = times.ms()
+    console_write(app, "$ leno " + dirs.basename(path))
+    console_write(app, "[运行中] 正在编译并运行…")
+    app.set_status("运行中…（运行 → 停止 可中止）")
+    app.win.addTimerOnce(150, func() { run_poll(app) })
+}
+
+// 停止当前运行（收掉整棵进程树，含 cmd + leno + 被运行的程序）
+export func stop(IdeApp app) {
+    if not g_running { app.set_status("没有正在运行的程序"); return }
+    _kill(g_runHandle)
+    if files.exists(g_runLog) {
+        string out = strings.trim_end(files.read(g_runLog))
+        if out != "" { console_write(app, out) }
+    }
+    console_write(app, "[已停止]")
+    g_running = false
+    g_runHandle = -1
+    run_cleanup()
+    app.set_status("已停止运行")
 }
 
 // 保存：把当前标签的文本写回磁盘（真实写盘；失败抛异常 ⇒ 这里兜住并报状态）
@@ -144,6 +242,8 @@ export func console_write(IdeApp app, string msg) {
     var old = app.console.get_text()
     if old.len() > 12000 { old = old.slice(old.len() - 8000, old.len() - 1) }
     app.console.set_text(old + msg + "\n")
+    // set_text 会把光标/视图复位到开头 ⇒ 追加的日志看不见；显式滚到底
+    app.console.scroll_to_bottom()
 }
 
 // children = 该节点的子节点数；0 视为文件
