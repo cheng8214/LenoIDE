@@ -129,6 +129,9 @@ func run_poll(IdeApp app) {
         } else {
             console_write(app, "[失败] 进程已退出，代码 " + _str(code))
         }
+        // 子进程已自然结束，_kill 只做句柄/槽位回收（不回收的话每跑一次漏一个 spawn 槽位，
+        // 256 次之后 _spawn 会一直失败）
+        _kill(g_runHandle)
         g_running = false
         g_runHandle = -1
         run_cleanup()
