@@ -30,8 +30,10 @@ export const FS          = 15.0
 export const FS_SMALL    = 13.5
 export const FS_TITLE    = 14.0
 
-// 代码字体：用 Noto Sans SC（中英文同一字体、基线一致；Consolas 挂 fallback 会让汉字下沉）
-export const CODE_FONT   = "C:\\Windows\\Fonts\\NotoSansSC-VF.ttf"
+// 代码字体：整行用同一个字体，避免中英混排基线错乱。
+// Consolas 无中文字形，挂 fallback 后中文按 fallback 行盒绘制会下沉且发虚；
+// 微软雅黑中英文齐全、基线一致、ClearType 清晰，视觉上最接近 VSCode 中文注释。
+export const CODE_FONT   = "C:\\Windows\\Fonts\\msyh.ttc"
 
 // 图标资源：全部用 LenoIDE 自己的图标（tools/gen_icons.py 生成），不依赖任何其它工程
 const ICON_DIR = "D:\\CLeno\\LenoIDE\\assets\\icons\\"

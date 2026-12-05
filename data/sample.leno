@@ -1,93 +1,70 @@
-// data/sample.leno —— 界面壳用到的示例数据
+// data/sample.leno —— 示例数据
 // 树节点 image 用 LenoIDE 自己的图标（assets/icons，Button/TreeView 原生支持）。
+// 标签页内容直接读本工程的真实文件，不用自造代码。
 import "../ui/theme.leno" as th
+import files
 
 func node(string name, string icon): Dict {
     return {text: name, image: th.icon_path(icon)}
 }
 
+func proj_path(string name): string {
+    return "D:\\CLeno\\LenoIDE\\" + name
+}
+
+// 左侧资源管理器：显示本工程的真实文件结构
 export func project_nodes(): Array[Dict] {
-    Array[Dict] src = []
-    src.add(node("main.leno", "file"))
-    src.add(node("editor.leno", "file"))
-    src.add(node("theme.leno", "file"))
+    Array[Dict] rootFiles = []
+    rootFiles.add(node("ide.leno", "file"))
+    rootFiles.add(node("leno.toml", "file"))
+    rootFiles.add(node("README.md", "file"))
 
-    Array[Dict] docs = []
-    docs.add(node("README.md", "file"))
+    Array[Dict] appFiles = []
+    appFiles.add(node("app_ctx.leno", "file"))
+    appFiles.add(node("app_layout.leno", "file"))
+    appFiles.add(node("app_actions.leno", "file"))
 
-    Array[Dict] imm = []
-    imm.add(node("icons", "folder"))
+    Array[Dict] uiFiles = []
+    uiFiles.add(node("editor.leno", "file"))
+    uiFiles.add(node("theme.leno", "file"))
+    uiFiles.add(node("toolbar.leno", "file"))
 
     Array[Dict] roots = []
-    roots.add({text: "LENO-DEMO", image: th.icon_path("open"), expanded: true, children: [
-        {text: "src", image: th.icon_path("open"), expanded: true, children: src},
-        {text: "docs", image: th.icon_path("open"), expanded: true, children: docs},
-        {text: "assets", image: th.icon_path("open"), expanded: false, children: imm}
+    roots.add({text: "LENOIDE", image: th.icon_path("open"), expanded: true, children: [
+        {text: "app", image: th.icon_path("open"), expanded: false, children: appFiles},
+        {text: "ui", image: th.icon_path("open"), expanded: false, children: uiFiles},
+        {text: "data", image: th.icon_path("open"), expanded: false, children: []},
+        {text: "tools", image: th.icon_path("open"), expanded: false, children: []}
     ]})
+    for rootFiles to f { roots.add(f) }
     return roots
 }
 
+// 右侧代码结构：真实函数
 export func outline_nodes(): Array[Dict] {
     Array[Dict] roots = []
     roots.add(node("main()", "code"))
-    roots.add(node("spawn_firework()", "code"))
-    roots.add(node("update()", "code"))
-    roots.add(node("struct Particle", "grid"))
+    roots.add(node("build(IdeApp)", "code"))
+    roots.add(node("build_editor(IdeApp)", "code"))
+    roots.add(node("struct IdeApp", "code"))
     return roots
 }
 
-export func toolbox_items(): Array[string] {
-    return ["按钮", "文本", "编辑框", "列表框", "组合框", "表格", "树形框"]
-}
-
-// 多标签页：每个标签对应一份代码
+// 多标签页：标签名 = 文件名；点击树节点时按名字匹配
 export func tab_titles(): Array[string] {
-    return ["main.leno", "editor.leno", "README.md"]
+    return ["ide.leno", "app_ctx.leno", "README.md"]
 }
 
+// 标签 idx → 磁盘路径
+func tab_path(int idx): string {
+    if idx == 1 { return proj_path("app\\app_ctx.leno") }
+    eif idx == 2 { return proj_path("README.md") }
+    return proj_path("ide.leno")
+}
+
+// 读真实源码；去掉 CRLF 的 \r（files.read 原样读盘上的字节）
 export func tab_code(int idx): string {
-    if idx == 1 {
-        return "// editor.leno —— 代码编辑区\n"
-             + "import \"SDL3\" as SDL3\n"
-             + "\n"
-             + "main() {\n"
-             + "    var editor = SDL3.createEdit({\n"
-             + "        multiline: true,\n"
-             + "        line_numbers: true\n"
-             + "    })\n"
-             + "    return 0\n"
-             + "}\n"
-    }
-    if idx == 2 {
-        return "# LenoIDE\n\n"
-             + "用 Leno + LenoSDL3 写的可视化程序开发环境。\n\n"
-             + "## 快捷键\n\n"
-             + "- Ctrl+N  新建工程\n"
-             + "- Ctrl+S  保存\n"
-             + "- F5      运行\n"
-    }
-    return "// LenoC · 演示工程入口\n"
-         + "import \"SDL3\" as SDL3\n"
-         + "import \"std.io\" as io\n"
-         + "\n"
-         + "const GRAVITY = 9.8\n"
-         + "\n"
-         + "struct Particle {\n"
-         + "    x: f64,\n"
-         + "    y: f64,\n"
-         + "    life: f64\n"
-         + "}\n"
-         + "\n"
-         + "fn spawn(count: i32) -> None {\n"
-         + "    for i in 0..count {\n"
-         + "        // 这里生成粒子\n"
-         + "        io.println(\"spawn \" + _str(i))\n"
-         + "    }\n"
-         + "}\n"
-         + "\n"
-         + "fn main() -> i32 {\n"
-         + "    var p = Particle { x: 1.0, y: 2.0, life: 1.0 }\n"
-         + "    spawn(12)\n"
-         + "    return 0\n"
-         + "}\n"
+    string p = tab_path(idx)
+    if files.exists(p) { return files.read(p).replace("\r", "") }
+    return "// 找不到 " + p + "\n"
 }

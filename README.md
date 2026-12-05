@@ -83,8 +83,13 @@ TitleBar（菜单嵌入）
 - `TabControl.addPage / setPageLayout / on_change`：多标签页
 - Splitter 比例按当前尺寸夹取（修复被占位尺寸钳位的问题）
 
-代码字体用 `NotoSansSC-VF.ttf`：中英文同一字体，混排基线一致；
-Consolas + 雅黑 fallback 会让汉字下沉，勿换回。
+代码字体用 `msyh.ttc`（微软雅黑）：中英文同一字体、基线一致、ClearType 不虚。
+Consolas + 雅黑 fallback 会让汉字下沉且发虚，Noto Sans SC VF 也发虚，都勿换回。
+等宽中英字体（Sarasa Mono SC）网络下载太慢未内置；若以后要纯等宽，把字体放进
+`assets/fonts/` 并改 `ui/theme.leno` 的 `CODE_FONT` 即可。
+
+示例标签页直接读本工程真实文件（`ide.leno` / `app/app_ctx.leno` / `README.md`），
+不是自造代码；语法着色词表按真实 Leno 语法（`func` / `var` / `eif` / `use` 等）。
 
 ## 下一步
 
