@@ -120,14 +120,16 @@ func run_poll(IdeApp app) {
     if files.exists(g_runDone) {
         int code = -1
         try { code = _int(strings.trim(files.read(g_runDone))) } catch e { code = -1 }
-        if files.exists(g_runLog) {
-            string out = strings.trim_end(files.read(g_runLog))
-            if out != "" { console_write(app, out) }
-        }
+        string out = ""
+        if files.exists(g_runLog) { out = strings.trim_end(files.read(g_runLog)) }
+        if out != "" { output_write(app, out) }
         if code == 0 {
-            console_write(app, "[完成] 进程已退出，代码 0")
+            output_write(app, "[完成] 进程已退出，代码 0")
+            app.bottomTabs.set_active(1)     // 成功 ⇒ 停在「输出」
         } else {
-            console_write(app, "[失败] 进程已退出，代码 " + _str(code))
+            output_write(app, "[失败] 进程已退出，代码 " + _str(code))
+            problems_fill(app, out)          // 失败 ⇒ 错误行汇总到「问题」并切过去
+            app.bottomTabs.set_active(2)
         }
         // 子进程已自然结束，_kill 只做句柄/槽位回收（不回收的话每跑一次漏一个 spawn 槽位，
         // 256 次之后 _spawn 会一直失败）
@@ -148,9 +150,9 @@ func run_poll(IdeApp app) {
         _kill(g_runHandle)
         if files.exists(g_runLog) {
             string out = strings.trim_end(files.read(g_runLog))
-            if out != "" { console_write(app, out) }
+            if out != "" { output_write(app, out) }
         }
-        console_write(app, "[运行超过 " + _str(RUN_TIMEOUT_MS / 1000) + " 秒，已终止]")
+        output_write(app, "[运行超过 " + _str(RUN_TIMEOUT_MS / 1000) + " 秒，已终止]")
         g_running = false
         g_runHandle = -1
         run_cleanup()
@@ -192,8 +194,9 @@ export func run(IdeApp app) {
     g_runHandle = h
     g_running = true
     g_runStart = times.ms()
-    console_write(app, "$ leno " + dirs.basename(path))
-    console_write(app, "[运行中] 正在编译并运行…")
+    output_write(app, "$ leno " + dirs.basename(path))
+    output_write(app, "[运行中] 正在编译并运行…")
+    app.bottomTabs.set_active(1)      // 运行开始自动切到「输出」
     app.set_status("运行中…（运行 → 停止 可中止）")
     app.win.addTimerOnce(150, func() { run_poll(app) })
 }
@@ -204,9 +207,9 @@ export func stop(IdeApp app) {
     _kill(g_runHandle)
     if files.exists(g_runLog) {
         string out = strings.trim_end(files.read(g_runLog))
-        if out != "" { console_write(app, out) }
+        if out != "" { output_write(app, out) }
     }
-    console_write(app, "[已停止]")
+    output_write(app, "[已停止]")
     g_running = false
     g_runHandle = -1
     run_cleanup()
@@ -247,6 +250,34 @@ export func console_write(IdeApp app, string msg) {
     app.console.set_text(old + msg + "\n")
     // set_text 会把光标/视图复位到开头 ⇒ 追加的日志看不见；显式滚到底
     app.console.scroll_to_bottom()
+}
+
+// 输出页（运行 / 构建日志；运行开始会自动切到这一页）
+export func output_write(IdeApp app, string msg) {
+    var old = app.outputEdit.get_text()
+    if old.len() > 20000 { old = old.slice(old.len() - 15000, old.len() - 1) }
+    app.outputEdit.set_text(old + msg + "\n")
+    app.outputEdit.scroll_to_bottom()
+}
+
+// 问题页：从编译器输出里挑出错误行汇总（没有匹配行就退化为整段输出）
+export func problems_fill(IdeApp app, string log) {
+    Array[string] errs = []
+    var lines = log.lines()
+    for lines.len() to i {
+        string ln = lines[i]
+        if strings.has(ln, "[错误]") or strings.has(ln, "error:") or strings.has(ln, "错误：") {
+            errs.add(ln)
+        }
+    }
+    if errs.len() == 0 {
+        app.problemsEdit.set_text(if log == "" then "没有检测到问题" else log)
+    } else {
+        string text = "发现 " + _str(errs.len()) + " 条错误：\n"
+        for errs to e { text = text + e + "\n" }
+        app.problemsEdit.set_text(text)
+    }
+    app.problemsEdit.scroll_to_bottom()
 }
 
 // children = 该节点的子节点数；0 视为文件

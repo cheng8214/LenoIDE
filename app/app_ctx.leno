@@ -23,6 +23,9 @@ export struct IdeApp {
     Array[string] tabPaths          // 与 tabNames 平行的磁盘路径（"保存/运行"要用；新建的标签为真实路径）
     Array[bool] tabDirty            // 与 tabNames 平行：有未保存修改（标签标题带 •，关闭时确认）
     Edit console
+    TabControl bottomTabs           // 底部面板的页签：终端 / 输出 / 问题
+    Edit outputEdit                 // 运行、构建日志
+    Edit problemsEdit               // 编译错误汇总
     Label statusLeft
     Label statusInfo
     Label sideTitle

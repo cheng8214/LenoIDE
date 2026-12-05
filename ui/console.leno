@@ -1,30 +1,35 @@
-// ui/console.leno —— 底部面板（输出日志 + 命令输入）
+// ui/console.leno —— 底部面板：终端 / 输出 / 问题 三个可点击页签
+//
+// 原来是三个 Label 假页签（点了没反应），现在用 TabControl：
+//   终端 —— 欢迎语 + 命令输入（交互）
+//   输出 —— 运行 / 构建日志（app_actions 写入，运行开始自动切过来）
+//   问题 —— 编译错误汇总（运行失败自动切过来）
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, Edit, Label, Button)
+use SDL3.(VBox, HBox, Edit, Label, Button, TabControl)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
 import "theme.leno" as th
 
-export func build_console(IdeApp app): VBox {
-    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
-
-    var head = SDL3.createHBox({pad_x: 12, pad_y: 4, spacing: 10})
-    head.add(SDL3.createLabel({text: "终端", font_size: th.FS_SMALL,
-                               text_color: th.TEXT}), {basis: 56, shrink: 0, align: 3})
-    head.add(SDL3.createLabel({text: "输出", font_size: th.FS_SMALL,
-                               text_color: th.MUTED}), {basis: 56, shrink: 0, align: 3})
-    head.add(SDL3.createLabel({text: "问题", font_size: th.FS_SMALL,
-                               text_color: th.MUTED}), {basis: 56, shrink: 0, align: 3})
-    head.add(SDL3.createLabel({text: "", font_size: th.FS_SMALL}), {grow: 1, shrink: 1})
-    var clear = SDL3.createButton({
-        text: "清空", w: 46, h: 20, font_size: 15,
-        bg_color: th.BG_PANEL2, text_color: th.MUTED, border: false, shadow: false
+export func build_console(IdeApp app): TabControl {
+    app.bottomTabs = SDL3.createTabControl({
+        tabs: ["终端", "输出", "问题"], active: 0,
+        font_size: 13.0,
+        tab_h: 28,
+        bg_color: th.BG_INPUT,
+        bar_color: th.BG_PANEL,
+        tab_color: th.BG_PANEL,
+        active_color: th.BG_INPUT,
+        text_color: th.MUTED,
+        active_text_color: th.TEXT,
+        border: false,
+        underline: false,
+        tab_radius: 0,
+        closable: false
     })
-    clear.on_click(func() { app.console.set_text("") })
-    head.add(clear, {basis: 46, shrink: 0})
-    vb.add(head, {basis: 28, shrink: 0, align: 3})
 
+    // ==================== 页 0：终端 ====================
+    var term = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     app.console = SDL3.createEdit({
         multiline: true,
         font_size: 14.0,
@@ -35,7 +40,7 @@ export func build_console(IdeApp app): VBox {
         readonly: true
     })
     app.console.set_text("LenoIDE 0.1.0\n输入 help 查看命令。\n")
-    vb.add(app.console, {grow: 1, shrink: 1, align: 3})
+    term.add(app.console, {grow: 1, shrink: 1, align: 3})
 
     var inputRow = SDL3.createHBox({pad_x: 8, pad_y: 4, spacing: 6})
     inputRow.add(SDL3.createLabel({text: ">", font_size: 15,
@@ -56,6 +61,34 @@ export func build_console(IdeApp app): VBox {
         input.set_text("")
     })
     inputRow.add(input, {grow: 1, shrink: 1, align: 3})
-    vb.add(inputRow, {basis: 32, shrink: 0, align: 3})
-    return vb
+    var clear = SDL3.createButton({
+        text: "清空", w: 46, h: 24, font_size: 13,
+        bg_color: th.BG_PANEL2, text_color: th.MUTED, border: false, shadow: false, radius: 4
+    })
+    clear.on_click(func() { app.console.set_text("") })
+    inputRow.add(clear, {basis: 46, shrink: 0})
+    term.add(inputRow, {basis: 32, shrink: 0, align: 3})
+    app.bottomTabs.setPageLayout(0, term)
+
+    // ==================== 页 1：输出（运行 / 构建日志）====================
+    app.outputEdit = SDL3.createEdit({
+        multiline: true, font_size: 13.0, font_path: th.CODE_FONT,
+        bg_color: th.BG_INPUT, text_color: th.TEXT, border: false, readonly: true
+    })
+    app.outputEdit.set_text("")
+    var outPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    outPage.add(app.outputEdit, {grow: 1, shrink: 1, align: 3})
+    app.bottomTabs.setPageLayout(1, outPage)
+
+    // ==================== 页 2：问题（编译错误）====================
+    app.problemsEdit = SDL3.createEdit({
+        multiline: true, font_size: 13.0, font_path: th.CODE_FONT,
+        bg_color: th.BG_INPUT, text_color: th.TEXT, border: false, readonly: true
+    })
+    app.problemsEdit.set_text("没有检测到问题")
+    var prPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    prPage.add(app.problemsEdit, {grow: 1, shrink: 1, align: 3})
+    app.bottomTabs.setPageLayout(2, prPage)
+
+    return app.bottomTabs
 }
