@@ -35,7 +35,7 @@ export struct IdeApp {
     bool wantQuit = false
     bool showExplorer = true         // 视图 → 工程资源管理器（左栏显隐）
     bool showInspector = true        // 视图 → 属性面板（右栏显隐）
-    bool colorSwatches = false       // 视图 → 颜色色块（默认关；开了才画 #RRGGBB 色块 + 拾色器）
+    bool colorSwatches = true        // 视图 → 颜色色块（IDE 里默认开启；框架默认关）
     string projectName = ""          // 没有打开工程时为空（标题只显示 LenoIDE）
     string activeFile = ""
     int activeTab = 0
