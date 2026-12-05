@@ -1,17 +1,23 @@
 // data/tree.leno —— 资源管理器的树数据（只从真实目录生成）
 //
-// 资源管理器不是文件浏览器：深度与节点数都要设上限，否则打开一个含 node_modules /
-// 构建产物的目录会把界面卡住（每项还要 stat 一次判目录）。隐藏项（.git / .lenocache…）
-// 直接跳过，`node_modules` / `dist` 这类产物目录也跳过。
+// 上限策略（2026-12-06 修）：**同层条目一定要列全**，预算只用来限制"往下展开"。
+//   旧实现把预算当成"循环总闸"：`cache` 排在字母序前面、里面又有几百个文件 ⇒ 递归把
+//   预算吃光 ⇒ 回到本层直接 `break` ⇒ docs/icons/lib/test/tools 和后面几个文件全没了
+//   （用户实测：打开 Aria 只看到 cache + 半截文件列表）。
+// 现在的规则：
+//   · 每个目录最多列 TREE_MAX_PER_DIR 项（超了才截断，并在文案上不假装完整）
+//   · 全树最多展开 TREE_MAX_NODES 项；预算用完 ⇒ 子目录**仍然列出来**，只是不再递归
+//   · 隐藏项（.git / .lenocache…）与 node_modules 跳过；dist 是普通产物目录，照常显示
 import "../ui/theme.leno" as th
 import dirs
 
 const TREE_MAX_DEPTH = 4
-const TREE_MAX_NODES = 600
+const TREE_MAX_NODES = 1200
+const TREE_MAX_PER_DIR = 300
 
 func dir_kids(string path, int depth, Array[int] budget): Array[Dict] {
     Array[Dict] out = []
-    if depth > TREE_MAX_DEPTH or budget[0] <= 0 { return out }
+    if depth > TREE_MAX_DEPTH { return out }
     var names = dirs.listdir(path)
     if names == null { return out }
     names.sort(func(string a, string b) {
@@ -22,16 +28,27 @@ func dir_kids(string path, int depth, Array[int] budget): Array[Dict] {
 
     Array[Dict] dirsOnly = []
     Array[Dict] filesOnly = []
+    int listed = 0
     for names.len() to i {
+        if listed >= TREE_MAX_PER_DIR { break }
         string n = names[i]
         if n.starts_with(".") { continue }
-        if n == "node_modules" or n == "dist" { continue }
-        if budget[0] <= 0 { break }
+        if n == "node_modules" { continue }
         string full = dirs.join(path, n)
-        budget[0] = budget[0] - 1
+        listed = listed + 1
+        if budget[0] > 0 { budget[0] = budget[0] - 1 }
+
         if dirs.is_dir(full) {
-            dirsOnly.add({text: n, image: th.icon_path("open"), expanded: depth == 0,
-                          children: dir_kids(full, depth + 1, budget)})
+            // 预算用完 / 到深度上限 ⇒ 目录照样列出来（有箭头就能点），只是这次不展开
+            Array[Dict] kids = []
+            if depth < TREE_MAX_DEPTH and budget[0] > 0 {
+                kids = dir_kids(full, depth + 1, budget)
+            }
+            // 一律默认收起（2026-12-06 用户实测）：之前"内容少的一级目录自动展开"会让
+            // dist/docs/images/test 开着、cache/lib/tools 关着，看着毫无规律。
+            dirsOnly.add({text: n, image: th.icon_path("open"),
+                          expanded: false,
+                          children: kids})
         } else {
             // 文件节点带 data.path：点一下按真实路径打开（ui/explorer.leno 用）
             filesOnly.add({text: n, image: th.icon_path("file"), data: {path: full}})
