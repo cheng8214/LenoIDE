@@ -1,4 +1,4 @@
-"""生成 LenoIDE 缺失的图标资源（纯标准库写 PNG）。
+"""生成 LenoIDE 自己的图标资源（纯标准库写 PNG，不依赖任何第三方库）。
 用法: python tools/gen_icons.py
 输出: assets/icons/<name>.png  48x48 RGBA 深色线条，供 Button/TreeView 直接用。
 """
@@ -7,19 +7,17 @@ import os, math, struct, zlib
 OUT = os.path.join(os.path.dirname(__file__), '..', 'assets', 'icons')
 os.makedirs(OUT, exist_ok=True)
 S = 48
-COLOR = (75, 85, 99, 255)  # #4B5563
+INK = (60, 70, 86, 255)
+ACC = (47, 111, 237, 255)
 
 def blank():
     return [[(0, 0, 0, 0) for _ in range(S)] for _ in range(S)]
 
-def put(buf, x, y, c=COLOR, a=None):
-    if 0 <= x < S and 0 <= y < S:
-        px = c if a is None else (c[0], c[1], c[2], a)
-        if px[3] > buf[y][x][3]:
-            buf[y][x] = px
+def put(buf, x, y, c, a):
+    if 0 <= x < S and 0 <= y < S and a > buf[y][x][3]:
+        buf[y][x] = (c[0], c[1], c[2], a)
 
-def line(buf, x0, y0, x1, y1, w=2.4, c=COLOR):
-    # 暴力：逐像素算到线段距离，抗锯齿用 alpha 近似
+def line(buf, x0, y0, x1, y1, w=2.6, c=INK):
     r = w / 2.0
     minx = max(0, int(min(x0, x1) - r - 1)); maxx = min(S - 1, int(max(x0, x1) + r + 1))
     miny = max(0, int(min(y0, y1) - r - 1)); maxy = min(S - 1, int(max(y0, y1) + r + 1))
@@ -31,19 +29,31 @@ def line(buf, x0, y0, x1, y1, w=2.4, c=COLOR):
             px, py = x0 + t * dx, y0 + t * dy
             d = math.hypot(x - px, y - py)
             if d <= r:
-                alpha = int(255 * min(1.0, (r - d) / max(0.5, r * 0.5)))
-                put(buf, x, y, c, alpha)
+                put(buf, x, y, c, int(255 * min(1.0, (r - d) / max(0.5, r * 0.5))))
 
-def rect(buf, x, y, w, h, lw=2.4, c=COLOR):
-    line(buf, x, y, x + w, y, lw, c)
-    line(buf, x + w, y, x + w, y + h, lw, c)
-    line(buf, x + w, y + h, x, y + h, lw, c)
-    line(buf, x, y + h, x, y, lw, c)
+def rect(buf, x, y, w, h, lw=2.6, c=INK):
+    line(buf, x, y, x + w, y, lw, c); line(buf, x + w, y, x + w, y + h, lw, c)
+    line(buf, x + w, y + h, x, y + h, lw, c); line(buf, x, y + h, x, y, lw, c)
+
+def circle(buf, cx, cy, rad, lw=2.6, c=INK):
+    n = 64
+    for i in range(n):
+        a0 = 2 * math.pi * i / n; a1 = 2 * math.pi * (i + 1) / n
+        line(buf, cx + rad * math.cos(a0), cy + rad * math.sin(a0),
+             cx + rad * math.cos(a1), cy + rad * math.sin(a1), lw, c)
+
+def tri(buf, ax, ay, bx, by, cx, cy, c=ACC):
+    pts = sorted([(ay, ax), (by, bx), (cy, cx)])
+    (y0, x0), (y1, x1), (y2, x2) = pts
+    for y in range(max(0, int(y0)), min(S - 1, int(y2)) + 1):
+        xa = x0 + (x1 - x0) * (y - y0) / (y1 - y0) if y1 > y0 else x0
+        xb = x1 + (x2 - x1) * (y - y1) / (y2 - y1) if y2 > y1 else x2
+        lo, hi = (min(x0, xa), max(x0, xa)) if y < y1 else (min(x1, xb), max(x1, xb))
+        for x in range(max(0, int(lo)), min(S - 1, int(hi)) + 1):
+            put(buf, x, y, c, 255)
 
 def save(buf, name):
-    raw = b''
-    for row in buf:
-        raw += b'\x00' + bytes(v for px in row for v in px)
+    raw = b''.join(b'\x00' + bytes(v for px in row for v in px) for row in buf)
     def chunk(t, d):
         return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
     png = b'\x89PNG\r\n\x1a\n'
@@ -52,53 +62,104 @@ def save(buf, name):
     png += chunk(b'IEND', b'')
     with open(os.path.join(OUT, name + '.png'), 'wb') as f:
         f.write(png)
-    print('  ', name + '.png')
+    print(' ', name + '.png')
 
-def icon_file():
+def i_new():
     b = blank()
-    line(b, 12, 7, 30, 7); line(b, 30, 7, 36, 13)
-    line(b, 36, 13, 36, 41); line(b, 36, 41, 12, 41); line(b, 12, 41, 12, 7)
+    line(b, 10, 8, 27, 8); line(b, 27, 8, 33, 14); line(b, 33, 14, 33, 26)
+    line(b, 33, 26, 10, 26); line(b, 10, 26, 10, 8)
+    line(b, 27, 8, 27, 14); line(b, 27, 14, 33, 14)
+    line(b, 21, 32, 21, 42, 2.4, ACC); line(b, 16, 37, 26, 37, 2.4, ACC)
+    return b
+
+def i_open():
+    b = blank()
+    line(b, 7, 14, 7, 38); line(b, 7, 14, 20, 14); line(b, 20, 14, 25, 9)
+    line(b, 25, 9, 41, 9); line(b, 41, 9, 41, 38); line(b, 41, 38, 7, 38)
+    return b
+
+def i_save():
+    b = blank(); rect(b, 9, 9, 30, 30); rect(b, 17, 9, 14, 13); rect(b, 15, 28, 18, 11)
+    return b
+
+def i_undo():
+    b = blank()
+    line(b, 17, 16, 9, 24); line(b, 9, 24, 17, 32)
+    line(b, 9, 24, 27, 24); circle(b, 31, 24, 8, 2.4)
+    return b
+
+def i_run():
+    b = blank(); tri(b, 16, 11, 38, 24, 16, 37)
+    return b
+
+def i_build():
+    b = blank()
+    line(b, 24, 7, 41, 15); line(b, 41, 15, 41, 33); line(b, 41, 33, 24, 41)
+    line(b, 24, 41, 7, 33); line(b, 7, 33, 7, 15); line(b, 7, 15, 24, 7)
+    line(b, 7, 15, 24, 24); line(b, 24, 24, 41, 15); line(b, 24, 24, 24, 41)
+    return b
+
+def i_search():
+    b = blank(); circle(b, 21, 21, 11); line(b, 29, 29, 40, 40)
+    return b
+
+def i_git():
+    b = blank()
+    circle(b, 14, 11, 4, 2.4); circle(b, 14, 37, 4, 2.4); circle(b, 34, 14, 4, 2.4)
+    line(b, 14, 15, 14, 33); line(b, 17, 24, 30, 24); line(b, 30, 24, 30, 18)
+    return b
+
+def i_ext():
+    b = blank()
+    rect(b, 8, 8, 13, 13); rect(b, 27, 8, 13, 13)
+    rect(b, 8, 27, 13, 13, 2.6, ACC); rect(b, 27, 27, 13, 13)
+    return b
+
+def i_ai():
+    b = blank()
+    line(b, 24, 7, 24, 41, 2.4, ACC); line(b, 7, 24, 41, 24, 2.4, ACC)
+    line(b, 12, 12, 36, 36, 2.2, ACC); line(b, 36, 12, 12, 36, 2.2, ACC)
+    circle(b, 24, 24, 6, 2.4, ACC)
+    return b
+
+def i_file():
+    b = blank()
+    line(b, 12, 7, 30, 7); line(b, 30, 7, 36, 13); line(b, 36, 13, 36, 41)
+    line(b, 36, 41, 12, 41); line(b, 12, 41, 12, 7)
     line(b, 30, 7, 30, 13); line(b, 30, 13, 36, 13)
-    line(b, 18, 21, 30, 21); line(b, 18, 27, 30, 27); line(b, 18, 33, 26, 33)
+    line(b, 18, 22, 30, 22); line(b, 18, 28, 30, 28); line(b, 18, 34, 26, 34)
     return b
 
-def icon_home():
+def i_home():
     b = blank()
-    line(b, 8, 24, 24, 10); line(b, 24, 10, 40, 24)
-    line(b, 13, 20, 13, 39); line(b, 13, 39, 35, 39); line(b, 35, 39, 35, 20)
-    rect(b, 20, 29, 8, 10, 2.0)
+    line(b, 7, 23, 24, 9); line(b, 24, 9, 41, 23)
+    line(b, 12, 20, 12, 39); line(b, 12, 39, 36, 39); line(b, 36, 39, 36, 20)
+    rect(b, 20, 29, 8, 10, 2.2)
     return b
 
-def icon_code():
+def i_code():
     b = blank()
     line(b, 18, 12, 8, 24); line(b, 8, 24, 18, 36)
     line(b, 30, 12, 40, 24); line(b, 40, 24, 30, 36)
-    line(b, 27, 9, 21, 39)
+    line(b, 27, 9, 21, 39, 2.2, ACC)
     return b
 
-def icon_pkg():
+def i_terminal():
+    b = blank(); rect(b, 7, 10, 34, 28)
+    line(b, 13, 19, 19, 24); line(b, 19, 24, 13, 29); line(b, 24, 29, 33, 29)
+    return b
+
+def i_debug():
     b = blank()
-    line(b, 24, 7, 39, 15); line(b, 39, 15, 39, 33); line(b, 39, 33, 24, 41)
-    line(b, 24, 41, 9, 33); line(b, 9, 33, 9, 15); line(b, 9, 15, 24, 7)
-    line(b, 9, 15, 24, 24); line(b, 24, 24, 39, 15); line(b, 24, 24, 24, 41)
+    circle(b, 24, 26, 12); line(b, 24, 14, 24, 38)
+    line(b, 12, 20, 7, 14); line(b, 36, 20, 41, 14)
+    line(b, 12, 32, 7, 38); line(b, 36, 32, 41, 38)
     return b
 
-def icon_terminal():
-    b = blank()
-    rect(b, 7, 10, 34, 28)
-    line(b, 13, 19, 19, 24); line(b, 19, 24, 13, 29)
-    line(b, 24, 29, 33, 29)
-    return b
-
-def icon_db():
-    b = blank()
-    line(b, 9, 12, 39, 12)
-    line(b, 9, 12, 9, 36); line(b, 39, 12, 39, 36)
-    line(b, 9, 36, 39, 36)
-    line(b, 9, 20, 39, 20); line(b, 9, 28, 39, 28)
-    return b
-
-print('生成图标到', os.path.abspath(OUT))
-for name, fn in [('file', icon_file), ('home', icon_home), ('code', icon_code),
-                 ('package', icon_pkg), ('terminal', icon_terminal), ('database', icon_db)]:
+print('生成 LenoIDE 图标到', os.path.abspath(OUT))
+icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
+         ('run', i_run), ('build', i_build), ('search', i_search), ('git', i_git),
+         ('ext', i_ext), ('ai', i_ai), ('file', i_file), ('home', i_home),
+         ('code', i_code), ('terminal', i_terminal), ('debug', i_debug)]
+for name, fn in icons:
     save(fn(), name)

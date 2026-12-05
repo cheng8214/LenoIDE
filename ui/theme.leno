@@ -26,23 +26,16 @@ export const RED         = #DC2626FF
 export const CYAN        = #0891B2FF
 export const PURPLE      = #7C3AEDFF
 
-export const FS          = 13.0
-export const FS_SMALL    = 11.5
-export const FS_TITLE    = 12.0
+export const FS          = 15.0
+export const FS_SMALL    = 13.5
+export const FS_TITLE    = 14.0
 
 // 代码字体：用 Noto Sans SC（中英文同一字体、基线一致；Consolas 挂 fallback 会让汉字下沉）
 export const CODE_FONT   = "C:\\Windows\\Fonts\\NotoSansSC-VF.ttf"
 
-// 图标资源：优先工程自带图标，缺失时回退到 Aria 的 d_ 系列深色图标
-const LOCAL_ICON_DIR = "D:\\CLeno\\LenoIDE\\assets\\icons\\"
-const ARIA_ICON_DIR  = "D:\\CLeno\\Aria\\images\\icons\\d_"
-export func icon_path(string name): string {
-    if name == "file" or name == "home" or name == "code" or name == "package"
-       or name == "terminal" or name == "database" {
-        return LOCAL_ICON_DIR + name + ".png"
-    }
-    return ARIA_ICON_DIR + name + ".png"
-}
+// 图标资源：全部用 LenoIDE 自己的图标（tools/gen_icons.py 生成），不依赖任何其它工程
+const ICON_DIR = "D:\\CLeno\\LenoIDE\\assets\\icons\\"
+export func icon_path(string name): string { return ICON_DIR + name + ".png" }
 
 export const ICON_FG     = #4B5563FF      // 常规图标
 export const ICON_MUTED  = #9CA3AFFF      // 次要图标

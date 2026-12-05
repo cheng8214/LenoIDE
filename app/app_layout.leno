@@ -25,7 +25,7 @@ export func build(IdeApp app) {
     float titleH = app.title.get_h()
 
     var root = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
-    root.add(toolbar.build_toolbar(app), {basis: 38, shrink: 0, align: 3})
+    root.add(toolbar.build_toolbar(app), {basis: 44, shrink: 0, align: 3})
 
     // 中间：编辑区 / 底部控制台（纵向 splitter，默认编辑区占 0.78）
     app.mid = SDL3.createSplitter({
@@ -55,7 +55,7 @@ export func build(IdeApp app) {
     app.outer.set_second(app.inner)
 
     var body = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0})
-    body.add(activity.build_activity(app), {basis: 48, shrink: 0, align: 2})
+    body.add(activity.build_activity(app), {basis: 52, shrink: 0, align: 2})
     body.add(app.outer, {grow: 1, shrink: 1, align: 3})
     root.add(body, {grow: 1, shrink: 1, align: 3})
     root.add(statusbar.build_status(app), {basis: 24, shrink: 0, align: 3})

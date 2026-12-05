@@ -1,14 +1,9 @@
 // data/sample.leno —— 界面壳用到的示例数据
-// 树节点 image 用 Aria 的 d_ 系列深色图标（Button/TreeView 原生支持）。
+// 树节点 image 用 LenoIDE 自己的图标（assets/icons，Button/TreeView 原生支持）。
 import "../ui/theme.leno" as th
 
-// 树节点图标用 Aria 已验证可加载的 d_ 图标（本地生成的 PNG 暂不能被 loadTexture 识别）
 func node(string name, string icon): Dict {
-    string real = icon
-    if icon == "file" { real = "list" }
-    eif icon == "home" { real = "folder" }
-    eif icon == "code" { real = "grid" }
-    return {text: name, image: th.icon_path(real)}
+    return {text: name, image: th.icon_path(icon)}
 }
 
 export func project_nodes(): Array[Dict] {
@@ -24,10 +19,10 @@ export func project_nodes(): Array[Dict] {
     imm.add(node("icons", "folder"))
 
     Array[Dict] roots = []
-    roots.add({text: "LENO-DEMO", image: th.icon_path("folder"), expanded: true, children: [
-        {text: "src", image: th.icon_path("folder"), expanded: true, children: src},
-        {text: "docs", image: th.icon_path("folder"), expanded: true, children: docs},
-        {text: "assets", image: th.icon_path("folder"), expanded: false, children: imm}
+    roots.add({text: "LENO-DEMO", image: th.icon_path("open"), expanded: true, children: [
+        {text: "src", image: th.icon_path("open"), expanded: true, children: src},
+        {text: "docs", image: th.icon_path("open"), expanded: true, children: docs},
+        {text: "assets", image: th.icon_path("open"), expanded: false, children: imm}
     ]})
     return roots
 }

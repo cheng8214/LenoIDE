@@ -17,13 +17,13 @@ export func build_side(IdeApp app): VBox {
     })
     var head = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 6})
     head.add(app.sideTitle, {grow: 1, shrink: 1, align: 3})
-    vb.add(head, {basis: 28, shrink: 0, align: 3})
+    vb.add(head, {basis: 32, shrink: 0, align: 3})
 
     var outline = SDL3.createTreeView({
-        font_size: 12.0,
-        item_h: 24,
+        font_size: 14.0,
+        item_h: 28,
         indent: 14,
-        image_size: 16,
+        image_size: 20,
         image_gap: 6,
         show_lines: false,
         bg_color: th.BG_PANEL,
@@ -44,17 +44,17 @@ export func build_side(IdeApp app): VBox {
     var propHead = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 0})
     propHead.add(SDL3.createLabel({text: "属性", font_size: th.FS_SMALL,
                                    text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
-    vb.add(propHead, {basis: 28, shrink: 0, align: 3})
+    vb.add(propHead, {basis: 32, shrink: 0, align: 3})
     var pad1 = SDL3.createHBox({pad_x: 12, pad_y: 0, spacing: 0})
-    pad1.add(SDL3.createLabel({text: "（可视化设计器属性页预留）", font_size: 12,
+    pad1.add(SDL3.createLabel({text: "（可视化设计器属性页预留）", font_size: 14,
                                text_color: th.DIM}), {grow: 1, shrink: 1, align: 3})
     vb.add(pad1, {basis: 24, shrink: 0, align: 3})
     var aiHead = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 0})
     aiHead.add(SDL3.createLabel({text: "AI 助手", font_size: th.FS_SMALL,
                                  text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
-    vb.add(aiHead, {basis: 28, shrink: 0, align: 3})
+    vb.add(aiHead, {basis: 32, shrink: 0, align: 3})
     var pad2 = SDL3.createHBox({pad_x: 12, pad_y: 0, spacing: 0})
-    pad2.add(SDL3.createLabel({text: "（后续接入）", font_size: 12,
+    pad2.add(SDL3.createLabel({text: "（后续接入）", font_size: 14,
                                text_color: th.DIM}), {grow: 1, shrink: 1, align: 3})
     vb.add(pad2, {basis: 24, shrink: 0, align: 3})
     return vb

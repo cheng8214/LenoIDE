@@ -14,7 +14,7 @@ export func build_title(IdeApp app) {
     app.title = SDL3.createTitleBar({
         title: "LenoIDE — " + app.projectName,
         h: 38,
-        font_size: 12,
+        font_size: 14,
         title_align: "center",
         bg_color: th.BG_TITLE,
         text_color: th.TEXT,
@@ -28,7 +28,7 @@ export func build_title(IdeApp app) {
 
     var mb = menuLib.createMenuBar({
         x: 0, y: 0, w: 0, h: titleH - 8,
-        font_size: 12,
+        font_size: 14,
         transparent: true,
         auto_width: true
     })

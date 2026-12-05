@@ -14,7 +14,7 @@ export func build_editor(IdeApp app): TabControl {
     app.tabs = SDL3.createTabControl({
         tabs: sample.tab_titles(),
         active: 0,
-        font_size: 12.0,
+        font_size: 14.0,
         tab_h: 32,
         bg_color: th.BG_TAB_OFF,
         bar_color: th.BG_PANEL,
@@ -32,7 +32,7 @@ export func build_editor(IdeApp app): TabControl {
     for sample.tab_titles().len() to i {
         var e = SDL3.createEdit({
             multiline: true,
-            font_size: 13.0,
+            font_size: 15.0,
             font_path: th.CODE_FONT,
             line_numbers: true,
             gutter_text_color: th.DIM,

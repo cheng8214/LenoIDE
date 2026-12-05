@@ -8,7 +8,7 @@ import "theme.leno" as th
 
 func icon_btn(string ico, string tip, func():void cb): Button {
     var b = SDL3.createButton({
-        text: "", w: 30, h: 26,
+        text: "", w: 34, h: 32,
         image_path: th.icon_path(ico), image_size: 17,
         image_tint: th.ICON_FG,
         bg_color: th.BG_PANEL, hover_color: th.BG_PANEL2,
@@ -26,26 +26,26 @@ func sep(): Label {
 export func build_toolbar(IdeApp app): HBox {
     var bar = SDL3.createHBox({pad_x: 10, pad_y: 5, spacing: 4})
 
-    bar.add(icon_btn("add", "新建工程", func() { act.menu(app, "文件", "new_project") }), {basis: 30, shrink: 0})
-    bar.add(icon_btn("folder", "打开工程", func() { act.menu(app, "文件", "open_project") }), {basis: 30, shrink: 0})
-    bar.add(icon_btn("save", "保存", func() { act.save(app) }), {basis: 30, shrink: 0})
+    bar.add(icon_btn("new", "新建工程", func() { act.menu(app, "文件", "new_project") }), {basis: 34, shrink: 0})
+    bar.add(icon_btn("open", "打开工程", func() { act.menu(app, "文件", "open_project") }), {basis: 34, shrink: 0})
+    bar.add(icon_btn("save", "保存", func() { act.save(app) }), {basis: 34, shrink: 0})
     bar.add(sep(), {basis: 8, shrink: 0})
 
-    bar.add(icon_btn("reply", "撤销", func() { act.menu(app, "编辑", "undo") }), {basis: 30, shrink: 0})
+    bar.add(icon_btn("undo", "撤销", func() { act.menu(app, "编辑", "undo") }), {basis: 34, shrink: 0})
     bar.add(sep(), {basis: 8, shrink: 0})
 
     var run = SDL3.createButton({
-        text: "运行", w: 62, h: 26, font_size: 12,
-        image_path: th.icon_path("play"), image_size: 15,
+        text: "运行", w: 70, h: 32, font_size: 14,
+        image_path: th.icon_path("run"), image_size: 15,
         bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
         border: false, radius: 4
     })
     run.on_click(func() { act.run(app) })
-    bar.add(run, {basis: 62, shrink: 0})
-    bar.add(icon_btn("settings", "打包 / 发布", func() { act.menu(app, "构建", "build") }), {basis: 30, shrink: 0})
+    bar.add(run, {basis: 70, shrink: 0})
+    bar.add(icon_btn("build", "打包 / 发布", func() { act.menu(app, "构建", "build") }), {basis: 34, shrink: 0})
 
     bar.add(SDL3.createLabel({text: "", font_size: 12}), {grow: 1, shrink: 1})
-    bar.add(SDL3.createLabel({text: "Leno 0.4.0 · Windows x64", font_size: 11,
+    bar.add(SDL3.createLabel({text: "Leno 0.4.0 · Windows x64", font_size: 13,
                               text_color: th.MUTED}), {basis: 170, shrink: 0, align: 2})
     return bar
 }

@@ -18,7 +18,7 @@ export func build_console(IdeApp app): VBox {
                                text_color: th.MUTED}), {basis: 56, shrink: 0, align: 3})
     head.add(SDL3.createLabel({text: "", font_size: th.FS_SMALL}), {grow: 1, shrink: 1})
     var clear = SDL3.createButton({
-        text: "清空", w: 46, h: 20, font_size: 11,
+        text: "清空", w: 46, h: 20, font_size: 15,
         bg_color: th.BG_PANEL2, text_color: th.MUTED, border: false, shadow: false
     })
     clear.on_click(func() { app.console.set_text("") })
@@ -27,7 +27,7 @@ export func build_console(IdeApp app): VBox {
 
     app.console = SDL3.createEdit({
         multiline: true,
-        font_size: 12.0,
+        font_size: 14.0,
         font_path: th.CODE_FONT,
         bg_color: th.BG_INPUT,
         text_color: th.TEXT,
@@ -38,10 +38,10 @@ export func build_console(IdeApp app): VBox {
     vb.add(app.console, {grow: 1, shrink: 1, align: 3})
 
     var inputRow = SDL3.createHBox({pad_x: 8, pad_y: 4, spacing: 6})
-    inputRow.add(SDL3.createLabel({text: ">", font_size: 13,
+    inputRow.add(SDL3.createLabel({text: ">", font_size: 15,
                                    text_color: th.ACCENT_SOLID}), {basis: 12, shrink: 0})
     var input = SDL3.createEdit({
-        h: 24, font_size: 12.0, font_path: th.CODE_FONT,
+        h: 24, font_size: 14.0, font_path: th.CODE_FONT,
         bg_color: th.BG_INPUT, text_color: th.TEXT, border: false,
         placeholder: "输入命令…"
     })
