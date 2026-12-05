@@ -189,7 +189,8 @@ export func open_file(IdeApp app, string path, string title) {
     var e = SDL3.createEdit({
         multiline: true, font_size: 15.0, font_path: th.CODE_FONT,
         line_numbers: true, gutter_text_color: th.DIM,
-        bg_color: th.BG_CODE, text_color: th.TEXT, border: false
+        bg_color: th.BG_CODE, text_color: th.TEXT, border: false,
+        color_swatches: true      // #RRGGBB(AA) 后面画色块，点开拾色器
     })
     e.set_text(content)
     // 只给配置里列出的扩展名开高亮（assets/syntax/leno.json → extensions = [".leno"]）
