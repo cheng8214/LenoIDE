@@ -12,6 +12,7 @@ import "app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "app/app_layout.leno" as layout
 import "app/app_actions.leno" as act
+import "app/find.leno" as find
 import "ui/theme.leno" as th
 
 main() {
@@ -37,6 +38,10 @@ main() {
     app.win.addShortcut("Ctrl+N", func() { act.new_project(app) })
     app.win.addShortcut("Ctrl+O", func() { act.open_project(app) })
     app.win.addShortcut("Ctrl+S", func() { act.save(app) })
+    app.win.addShortcut("Ctrl+F", func() { find.show_find(app) })
+    app.win.addShortcut("Ctrl+H", func() { find.show_find(app) })
+    app.win.addShortcut("Ctrl+G", func() { find.show_goto(app) })
+    app.win.addShortcut("F3", func() { find.do_find_next(app) })
     app.win.addShortcut("F5", func() { act.run(app) })
 
     var shot = _env("IDE_SHOT")
@@ -72,7 +77,9 @@ main() {
                 app.title.clear_close_request()
                 return false
             }
-            if e.isKeyDown() and e.scancode() == Scancode.ESCAPE { return false }
+            // ★ 2026-12-06：**ESC 不再直接退出程序**。这个回调在控件派发**之前**执行，
+            //   原来 `ESC ⇒ return false` 会让浮层对话框永远收不到 ESC（刚按就整个程序关了），
+            //   颜色拾色器里的 ESC 取消也一样。ESC 的语义交给最上层控件（浮层自己 close）。
             return true
         },
         func(Renderer r) { r.clearColor(th.BG) }

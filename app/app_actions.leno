@@ -9,6 +9,7 @@ import "about.leno" as about
 import "project_props.leno" as props
 import "../ui/editor.leno" as editor
 import "../data/tree.leno" as tree
+import "find.leno" as find
 import dirs
 import files
 import strings
@@ -85,6 +86,9 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "stop" { stop(app); return }
     if id == "debug" { app.set_status("调试：DAP 下一阶段接入"); return }
     if id == "save" { save(app); return }
+    if id == "find" { find.show_find(app); return }
+    if id == "find_next" { find.do_find_next(app); return }
+    if id == "goto_line" { find.show_goto(app); return }
     if id == "build" { app.set_status("打包：Windows / Linux 目标下一阶段接入"); return }
     if id == "new_project" { new_project(app); return }
     if id == "open_project" { open_project(app); return }
@@ -108,6 +112,24 @@ export func menu(IdeApp app, string menuName, string id) {
         app.colorSwatches = not app.colorSwatches
         for app.editors to ed { ed.set_color_swatches(app.colorSwatches) }
         app.set_status(if app.colorSwatches then "颜色色块已开启" else "颜色色块已关闭")
+        return
+    }
+    if id == "toggle_wrap" {
+        app.wordWrap = not app.wordWrap
+        for app.editors to ed { ed.set_word_wrap(app.wordWrap) }
+        app.set_status(if app.wordWrap then "自动换行已开启" else "自动换行已关闭")
+        return
+    }
+    if id == "toggle_guides" {
+        app.indentGuides = not app.indentGuides
+        for app.editors to ed { ed.set_indent_guides(app.indentGuides) }
+        app.set_status(if app.indentGuides then "缩进参考线已开启" else "缩进参考线已关闭")
+        return
+    }
+    if id == "toggle_curline" {
+        app.curLine = not app.curLine
+        for app.editors to ed { ed.set_current_line(app.curLine) }
+        app.set_status(if app.curLine then "当前行高亮已开启" else "当前行高亮已关闭")
         return
     }
     if id == "reset_layout" { reset_layout(app); return }
@@ -244,7 +266,13 @@ export func save(IdeApp app) {
     string path = editor.active_path(app)
     if path == "" { app.set_status("没有打开的文件"); return }
     try {
-        files.write(path, app.editor.get_text())
+        // ★ 2026-12-06：按原文件行尾写回（CRLF 的文件不会被悄悄改成 LF）。
+        //   Edit.get_text() 统一用 \n 连接行，所以这里只需把 \n 换成 \r\n。
+        string body = app.editor.get_text()
+        if app.activeTab >= 0 and app.activeTab < app.tabCrlf.len() and app.tabCrlf[app.activeTab] {
+            body = body.replace("\n", "\r\n")
+        }
+        files.write(path, body)
         editor.mark_saved(app, app.activeTab)
         app.set_status("已保存 " + path)
     } catch e {

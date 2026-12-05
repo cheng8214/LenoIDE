@@ -12,6 +12,7 @@ import "../app/confirm.leno" as confirm
 import "highlight.leno" as hl
 import "theme.leno" as th
 import dirs
+import strings
 
 export func build_editor(IdeApp app): TabControl {
     app.tabs = SDL3.createTabControl({
@@ -38,6 +39,7 @@ export func build_editor(IdeApp app): TabControl {
     app.tabNames = []
     app.tabDirty = []
     app.tabText = []
+    app.tabCrlf = []
 
     app.tabs.on_change(func(int idx) {
         app.activeTab = idx
@@ -71,6 +73,7 @@ export func close_tab_now(IdeApp app, int idx) {
     if idx < app.tabPaths.len() { app.tabPaths.remove(idx) }
     if idx < app.tabDirty.len() { app.tabDirty.remove(idx) }
     if idx < app.tabText.len() { app.tabText.remove(idx) }
+    if idx < app.tabCrlf.len() { app.tabCrlf.remove(idx) }
     if idx < app.editors.len() { app.editors.remove(idx) }
     app.tabs.removePage(idx)
     app.activeTab = app.tabs.get_active()
@@ -139,6 +142,7 @@ func add_view_page(IdeApp app, string title, string path, VBox page) {
     app.tabPaths.add(path)
     app.tabDirty.add(false)
     app.tabText.add(false)
+    app.tabCrlf.add(false)
     int idx = app.tabs.addPage(title)
     app.tabs.setPageLayout(idx, page)
     app.tabs.set_active(idx)
@@ -184,13 +188,21 @@ export func open_file(IdeApp app, string path, string title) {
     // 图片 / 二进制先分流，绝不再把字节当文本塞进 Edit
     if is_image_ext(path) { open_image(app, path, title); return }
     if is_binary_ext(path) { open_binary_info(app, path, title); return }
-    string content = files.read(path).replace("\r", "")
+    // ★ 2026-12-06：记住原文件的换行风格，保存时按原样写回（不擅自把 LF 改成 CRLF）
+    string raw = files.read(path)
+    bool crlf = strings.has(raw, "\r\n")
+    string content = raw.replace("\r\n", "\n").replace("\r", "\n")
 
     var e = SDL3.createEdit({
         multiline: true, font_size: 15.0, font_path: th.CODE_FONT,
         line_numbers: true, gutter_text_color: th.DIM,
         bg_color: th.BG_CODE, text_color: th.TEXT, border: false,
-        color_swatches: app.colorSwatches   // 默认关；视图 → 颜色色块 打开
+        color_swatches: app.colorSwatches,  // 默认关；视图 → 颜色色块 打开
+        // ★ 2026-12-06：代码编辑器该有的一套（框架默认全关，避免影响普通输入框）
+        tab_size: 4, soft_tabs: true,
+        auto_indent: true, auto_pairs: true,
+        current_line: app.curLine, indent_guides: app.indentGuides,
+        wordWrap: app.wordWrap
     })
     e.set_text(content)
     // 只给配置里列出的扩展名开高亮（assets/syntax/leno.json → extensions = [".leno"]）
@@ -204,6 +216,7 @@ export func open_file(IdeApp app, string path, string title) {
     app.tabPaths.add(path)
     app.tabDirty.add(false)
     app.tabText.add(true)
+    app.tabCrlf.add(crlf)
     // 编辑后打脏标记（标签标题带 •，关闭时确认）
     e.on_change(func() { mark_dirty(app, e) })
 

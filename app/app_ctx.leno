@@ -23,6 +23,7 @@ export struct IdeApp {
     Array[string] tabPaths          // 与 tabNames 平行的磁盘路径（"保存/运行"要用；新建的标签为真实路径）
     Array[bool] tabDirty            // 与 tabNames 平行：有未保存修改（标签标题带 •，关闭时确认）
     Array[bool] tabText             // 与 tabNames 平行：true=文本（可保存/运行），false=图片/二进制预览页
+    Array[bool] tabCrlf             // 与 tabNames 平行：原文件是 CRLF 行尾（保存时写回 CRLF，不擅自改成 LF）
     Edit console
     TabControl bottomTabs           // 底部面板的页签：终端 / 输出 / 问题
     Edit outputEdit                 // 运行、构建日志
@@ -36,6 +37,9 @@ export struct IdeApp {
     bool showExplorer = true         // 视图 → 工程资源管理器（左栏显隐）
     bool showInspector = true        // 视图 → 属性面板（右栏显隐）
     bool colorSwatches = true        // 视图 → 颜色色块（IDE 里默认开启；框架默认关）
+    bool wordWrap = false            // 视图 → 自动换行（对已开标签即时生效）
+    bool indentGuides = true         // 视图 → 缩进参考线
+    bool curLine = true              // 视图 → 当前行高亮
     string projectName = ""          // 没有打开工程时为空（标题只显示 LenoIDE）
     string activeFile = ""
     int activeTab = 0

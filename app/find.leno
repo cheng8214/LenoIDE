@@ -1,0 +1,292 @@
+// app/find.leno —— 「查找 / 替换」与「跳转行」浮层（2026-12-06）
+//
+// 为什么用窗口内浮层而不是顶部嵌一条：布局容器里的隐藏子控件**仍占位**
+//   （VBox 没有"折叠"语义），嵌一条就得接受它的高度常驻；浮层则零占位。
+// 查找走 Edit 的新能力：set_search（实时高亮全部命中）+ find_next/find_prev（选中并滚动），
+// 所以这里只做"UI + 调用"，不碰文本。
+import "SDL3" as SDL3
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Edit)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../ui/editor.leno" as editor
+import "../ui/theme.leno" as th
+import strings
+
+// ==================== 查找 / 替换 ====================
+export struct FindDialog {
+    OverlayDialog dlg
+    Edit query
+    Edit repl
+    Label info
+}
+
+export FindDialog? g_find = null
+
+// 统计全文命中数（Find 的"共 N 处"；纯展示，不参与定位）
+func count_matches(string t, string q): int {
+    if q == "" or t == "" { return 0 }
+    int n = 0
+    int pos = 0
+    while true {
+        int i = strings.find(t, q, pos, true)
+        if i < 0 { break }
+        n = n + 1
+        if n >= 9999 { break }
+        pos = i + q.len()
+        if pos > t.len() { break }
+    }
+    return n
+}
+
+// 查询框内容变化：实时高亮 + 更新计数
+export func apply_search(IdeApp app) {
+    if g_find is FindDialog => p {
+        if not editor.is_text_tab(app) { return }
+        string q = p.query.get_text()
+        app.editor.set_search(q)
+        if q == "" { p.info.set_text("输入要找的文本") ; return }
+        int n = count_matches(app.editor.get_text(), q)
+        p.info.set_text(if n == 0 then "没有匹配" else "共 " + _str(n) + " 处")
+    }
+}
+
+export func do_find_next(IdeApp app) {
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+    if g_find is FindDialog => p {
+        string q = p.query.get_text()
+        if q == "" { app.set_status("查找内容为空"); return }
+        app.editor.set_search(q)
+        if app.editor.find_next(q) {
+            app.set_status("找到：" + q)
+        } else {
+            app.set_status("没有找到：" + q)
+        }
+    }
+}
+
+export func do_find_prev(IdeApp app) {
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+    if g_find is FindDialog => p {
+        string q = p.query.get_text()
+        if q == "" { app.set_status("查找内容为空"); return }
+        app.editor.set_search(q)
+        if app.editor.find_prev(q) {
+            app.set_status("向上找到：" + q)
+        } else {
+            app.set_status("没有找到：" + q)
+        }
+    }
+}
+
+// 替换当前：先确保选中的就是查询词（没有就先往后找一次），再整体替换
+export func do_replace(IdeApp app) {
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+    if g_find is FindDialog => p {
+        string q = p.query.get_text()
+        string r = p.repl.get_text()
+        if q == "" { app.set_status("查找内容为空"); return }
+        if app.editor.get_selected_text() != q {
+            if not app.editor.find_next(q) { app.set_status("没有找到：" + q); return }
+        }
+        app.editor.insert_text(r)
+        apply_search(app)          // 替换后计数/高亮要重算
+        app.set_status("已替换 1 处")
+    }
+}
+
+// 全部替换：走框架的 replace_all_text（按行 O(全文)，不在这里循环 find_next）
+export func do_replace_all(IdeApp app) {
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+    if g_find is FindDialog => p {
+        string q = p.query.get_text()
+        string r = p.repl.get_text()
+        if q == "" { app.set_status("查找内容为空"); return }
+        int n = app.editor.replace_all_text(q, r)
+        apply_search(app)
+        app.set_status("已替换 " + _str(n) + " 处")
+    }
+}
+
+// 关闭查找浮层并撤掉高亮（关闭按钮 / ✕ / ESC 走同一条路）
+export func close_find(IdeApp app) {
+    if g_find is FindDialog => p {
+        p.dlg.hide()
+        if editor.is_text_tab(app) { app.editor.set_search("") }
+    }
+}
+
+export func show_find(IdeApp app) {
+    if not editor.is_text_tab(app) {
+        app.set_status("当前标签不是文本文件，无法查找")
+        return
+    }
+    if g_find == null {
+        var d = SDL3.createOverlayDialog({
+            w: 560, h: 250, title: "查找 / 替换",
+            // scrim:0 ⇒ 后面代码不被压暗（不然实时高亮看不见）；点外部仍然关掉
+            scrim: 0, dismiss_on_scrim: true,
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 15.0,
+            close_hover_color: th.RED
+        })
+
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 560, h: 210,
+                                  pad_x: 18, pad_y: 8, spacing: 8})
+
+        var r1 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
+        r1.add(SDL3.createLabel({text: "查找", font_size: 13.5,
+                                 text_color: th.MUTED}), {basis: 44, shrink: 0, align: 1})
+        var q = SDL3.createEdit({w: 300, h: 30, font_size: 14.0, multiline: false,
+                                 placeholder: "输入要找的文本",
+                                 bg_color: th.BG_INPUT, text_color: th.TEXT,
+                                 border: true, border_color: th.LINE, pad_x: 8})
+        r1.add(q, {grow: 1, shrink: 1, align: 1})
+        vb.add(r1, {basis: 32, shrink: 0, align: 3})
+
+        var r2 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
+        r2.add(SDL3.createLabel({text: "替换", font_size: 13.5,
+                                 text_color: th.MUTED}), {basis: 44, shrink: 0, align: 1})
+        var rp = SDL3.createEdit({w: 300, h: 30, font_size: 14.0, multiline: false,
+                                  placeholder: "替换为（留空 = 删除）",
+                                  bg_color: th.BG_INPUT, text_color: th.TEXT,
+                                  border: true, border_color: th.LINE, pad_x: 8})
+        r2.add(rp, {grow: 1, shrink: 1, align: 1})
+        vb.add(r2, {basis: 32, shrink: 0, align: 3})
+
+        var r3 = SDL3.createHBox({pad_x: 0, pad_y: 4, spacing: 8})
+        var info = SDL3.createLabel({text: "输入要找的文本", font_size: 12.5,
+                                     text_color: th.MUTED})
+        r3.add(info, {grow: 1, shrink: 1, align: 1})
+
+        var btnPrev = SDL3.createButton({text: "上一个", w: 88, h: 32, font_size: 13.5,
+                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                        border: false, radius: 4})
+        var btnNext = SDL3.createButton({text: "下一个", w: 88, h: 32, font_size: 13.5,
+                                        bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                        border: false, radius: 4})
+        var btnRep = SDL3.createButton({text: "替换", w: 88, h: 32, font_size: 13.5,
+                                       bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                       border: false, radius: 4})
+        var btnAll = SDL3.createButton({text: "全部替换", w: 88, h: 32, font_size: 13.5,
+                                       bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                       border: false, radius: 4})
+        var btnClose = SDL3.createButton({text: "关闭", w: 88, h: 32, font_size: 13.5,
+                                         bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                         border: false, radius: 4})
+        r3.add(btnPrev, {basis: 88, shrink: 0})
+        r3.add(btnNext, {basis: 88, shrink: 0})
+        r3.add(btnRep, {basis: 88, shrink: 0})
+        r3.add(btnAll, {basis: 88, shrink: 0})
+        r3.add(btnClose, {basis: 88, shrink: 0})
+        vb.add(r3, {basis: 44, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        var p = new FindDialog()
+        p.dlg = d
+        p.query = q
+        p.repl = rp
+        p.info = info
+        g_find = p
+
+        q.on_change(func() { apply_search(app) })
+        q.on_enter(func() { do_find_next(app) })
+        rp.on_enter(func() { do_replace(app) })
+        btnPrev.on_click(func() { do_find_prev(app) })
+        btnNext.on_click(func() { do_find_next(app) })
+        btnRep.on_click(func() { do_replace(app) })
+        btnAll.on_click(func() { do_replace_all(app) })
+        btnClose.on_click(func() { close_find(app) })
+        d.on_close(func() {
+            if editor.is_text_tab(app) { app.editor.set_search("") }
+        })
+        app.win.addOverlayDialog(d)
+    }
+    if g_find is FindDialog => p {
+        // 预填：选中了单行文本就拿它当查询词（VSCode 同款习惯）
+        string sel = app.editor.get_selected_text()
+        if sel != "" and not strings.has(sel, "\n") and sel.len() <= 120 {
+            p.query.set_text(sel)
+        }
+        p.dlg.show()
+        p.query.focus()
+        apply_search(app)
+    }
+}
+
+// ==================== 跳转行 ====================
+export struct GotoDialog {
+    OverlayDialog dlg
+    Edit input
+    Label info
+}
+
+export GotoDialog? g_goto = null
+
+export func do_goto(IdeApp app) {
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+    if g_goto is GotoDialog => p {
+        int ln = 0
+        try { ln = _int(strings.trim(p.input.get_text())) } catch e { ln = 0 }
+        if ln <= 0 { p.info.set_text("请输入行号（1 起）"); return }
+        int total = app.editor.get_line_count()
+        if ln > total { ln = total }
+        app.editor.set_cursor(ln - 1, 0)
+        app.editor.scroll_to_line(ln - 1)
+        p.dlg.hide()
+        app.set_status("跳到第 " + _str(ln) + " 行（共 " + _str(total) + " 行）")
+    }
+}
+
+export func show_goto(IdeApp app) {
+    if not editor.is_text_tab(app) {
+        app.set_status("当前标签不是文本文件，无法跳转")
+        return
+    }
+    if g_goto == null {
+        var d = SDL3.createOverlayDialog({
+            w: 380, h: 176, title: "跳转行",
+            scrim: 0, dismiss_on_scrim: true,
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 15.0,
+            close_hover_color: th.RED
+        })
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 380, h: 136,
+                                  pad_x: 18, pad_y: 8, spacing: 8})
+        var input = SDL3.createEdit({w: 200, h: 32, font_size: 14.0, multiline: false,
+                                     placeholder: "行号",
+                                     bg_color: th.BG_INPUT, text_color: th.TEXT,
+                                     border: true, border_color: th.LINE, pad_x: 8})
+        vb.add(input, {basis: 34, shrink: 0, align: 3})
+        var info = SDL3.createLabel({text: "", font_size: 12.5, text_color: th.MUTED})
+        vb.add(info, {basis: 24, shrink: 0, align: 0})
+
+        var row = SDL3.createHBox({pad_x: 0, pad_y: 4, spacing: 10, justify: 2})
+        var ok = SDL3.createButton({text: "跳转", w: 88, h: 32, font_size: 13.5,
+                                    bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                    border: false, radius: 4})
+        var cancel = SDL3.createButton({text: "取消", w: 88, h: 32, font_size: 13.5,
+                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                        border: false, radius: 4})
+        row.add(cancel, {basis: 88, shrink: 0})
+        row.add(ok, {basis: 88, shrink: 0})
+        vb.add(row, {basis: 42, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        var p = new GotoDialog()
+        p.dlg = d
+        p.input = input
+        p.info = info
+        g_goto = p
+
+        ok.on_click(func() { do_goto(app) })
+        cancel.on_click(func() { d.hide() })
+        input.on_enter(func() { do_goto(app) })
+        app.win.addOverlayDialog(d)
+    }
+    if g_goto is GotoDialog => p {
+        p.input.set_text("")
+        p.info.set_text("范围 1 – " + _str(app.editor.get_line_count()))
+        p.dlg.show()
+        p.input.focus()
+    }
+}
