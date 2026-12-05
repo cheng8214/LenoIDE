@@ -1,0 +1,180 @@
+// ui/highlight.leno —— 从 assets/syntax/leno.json 读取高亮规则
+//
+// 2026-12-06：词表原来是硬编码在 ui/syntax.leno 里的（改个关键字要改代码）。现在全部走 JSON：
+//   { name, extensions, line_comment, string_quotes, keywords, types, functions }
+// · `extensions` 决定哪些文件启用高亮（当前只配置 [".leno"]）
+// · 颜色仍留在代码里（与浅色主题配套）；JSON 只配置"哪些词算关键字/类型/函数名"
+// · 配置读不到时：不高亮（is_highlighted 恒 false），不崩、不打印刷屏
+//
+// 词法层扫描，不解析语法树；每行的片段由 Edit 缓存，文本不变不重算。
+import "SDL3" as SDL3
+use SDL3.(HiSpan, Color)
+import dirs
+import files
+import jsons
+
+const DEFAULT_COLOR = #242A36FF
+const COMMENT_COLOR = #9AA4B2FF
+const STRING_COLOR  = #C2794AFF
+const NUMBER_COLOR  = #B07AD1FF
+const KEYWORD_COLOR = #A626A4FF
+const TYPE_COLOR    = #218C8DFF
+const FUNC_COLOR    = #2F6FEDFF
+
+var g_loaded = false
+Array[string] g_exts = []
+Array[string] g_comments = ["//"]
+Array[string] g_quotes = ["\""]
+Array[string] g_keywords = []
+Array[string] g_types = []
+Array[string] g_funcs = []
+
+// 配置文件位置：优先跟随入口脚本（ide.leno 所在目录），其次按当前工作目录
+func config_path(): string {
+    string base = dirs.dirname(_script())
+    string p = dirs.join(base, "assets/syntax/leno.json")
+    if files.exists(p) { return p }
+    return "assets/syntax/leno.json"
+}
+
+func take_strings(any v, Array[string] out) {
+    if v is Array {
+        for v to e {
+            if e is string { out.add(e) }
+        }
+    }
+}
+
+func ensure() {
+    if g_loaded { return }
+    g_loaded = true
+    string p = config_path()
+    if not files.exists(p) { return }
+    var d = null
+    try { d = jsons.decode(files.read(p)) } catch err { return }
+    if not (d is Dict) { return }
+    Dict cfg = d as Dict
+    take_strings(cfg.get("extensions", []), g_exts)
+    take_strings(cfg.get("string_quotes", []), g_quotes)
+    take_strings(cfg.get("keywords", []), g_keywords)
+    take_strings(cfg.get("types", []), g_types)
+    take_strings(cfg.get("functions", []), g_funcs)
+    var lc = cfg.get("line_comment", "")
+    if lc is string {
+        string s = lc as string
+        g_comments = []
+        if s != "" { g_comments.add(s) }
+    }
+    if g_quotes.len() == 0 { g_quotes.add("\"") }
+}
+
+// 这个文件要不要高亮（按 JSON 里的 extensions 后缀表，不区分大小写）
+export func is_highlighted(string path): bool {
+    ensure()
+    if g_exts.len() == 0 { return false }
+    string low = path.to_lower()
+    for g_exts to e {
+        if low.ends_with(e.to_lower()) { return true }
+    }
+    return false
+}
+
+func is_alpha(string c): bool {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
+}
+func is_digit(string c): bool { return c >= "0" and c <= "9" }
+func is_word(string c): bool  { return is_alpha(c) or is_digit(c) }
+
+func in_list(string w, Array[string] list): bool {
+    for list.len() to i { if w == list[i] { return true } }
+    return false
+}
+
+func add_span(Array[HiSpan] out, int a, int b, Color col) {
+    if b <= a { return }
+    var s = new HiSpan()
+    s.start = a; s.end = b; s.color = col
+    out.add(s)
+}
+
+// 当前位置是不是某条行注释前缀（返回前缀长度，0 = 不是）
+func comment_len_at(string line, int i): int {
+    for g_comments.len() to k {
+        string c = g_comments[k]
+        if c.len() > 0 and i + c.len() <= line.len() {
+            if line.slice(i, i + c.len() - 1) == c { return c.len() }
+        }
+    }
+    return 0
+}
+
+func is_quote(string c): string {
+    for g_quotes.len() to k {
+        string q = g_quotes[k]
+        if q.len() == 0 { continue }
+        if c == q[0] { return c }
+    }
+    return ""
+}
+
+export func spans(string line, int lineNo): Array[HiSpan] {
+    ensure()
+    Array[HiSpan] out = []
+    int n = line.len()
+    int i = 0
+    int plainStart = 0
+    while i < n {
+        string c = line[i]
+        // 行注释（前缀表来自 JSON，支持 "//"、"#" 之类）
+        int cl = comment_len_at(line, i)
+        if cl > 0 {
+            add_span(out, plainStart, i, DEFAULT_COLOR)
+            add_span(out, i, n, COMMENT_COLOR)
+            return out
+        }
+        // 字符串（引号表来自 JSON；跳过转义字符，避免 "\"" 提前截断）
+        string q = is_quote(c)
+        if q != "" {
+            add_span(out, plainStart, i, DEFAULT_COLOR)
+            int j = i + 1
+            while j < n {
+                if line[j] == "\\" and j + 1 < n { j = j + 2; continue }
+                if line[j] == q { j = j + 1; break }
+                j = j + 1
+            }
+            add_span(out, i, j, STRING_COLOR)
+            i = j; plainStart = i; continue
+        }
+        // 数字
+        if is_digit(c) {
+            add_span(out, plainStart, i, DEFAULT_COLOR)
+            int j = i + 1
+            while j < n and is_word(line[j]) { j = j + 1 }
+            add_span(out, i, j, NUMBER_COLOR)
+            i = j; plainStart = i; continue
+        }
+        // 标识符
+        if is_alpha(c) {
+            int j = i + 1
+            while j < n and is_word(line[j]) { j = j + 1 }
+            string w = line.slice(i, j - 1)
+            Color col = DEFAULT_COLOR
+            if in_list(w, g_keywords) {
+                col = KEYWORD_COLOR
+            } eif in_list(w, g_types) {
+                col = TYPE_COLOR
+            } eif in_list(w, g_funcs) {
+                col = FUNC_COLOR
+            }
+            if col != DEFAULT_COLOR {
+                add_span(out, plainStart, i, DEFAULT_COLOR)
+                add_span(out, i, j, col)
+                plainStart = j
+            }
+            i = j; continue
+        }
+        i += 1
+    }
+    add_span(out, plainStart, n, DEFAULT_COLOR)
+    return out
+}

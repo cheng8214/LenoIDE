@@ -52,13 +52,14 @@ ui/
   activity_bar.leno      最左活动栏（图标 + 选中指示条）
   explorer.leno          工程资源管理器（带图标树）
   editor.leno            多标签代码编辑区（行号 + 语法高亮）
-  syntax.leno            Leno 词法着色回调
+  highlight.leno         语法着色：词表/扩展名全部从 assets/syntax/leno.json 读
   console.leno           底部终端（输出 + 命令输入）
   side_panel.leno        右侧预留面板（代码结构 / 属性 / AI）
   status_bar.leno        状态栏
 data/
   tree.leno             资源树（从真实目录生成；深度 4 层 / 最多 600 项）
 assets/icons/            工程自带图标（tools/gen_icons.py 生成）
+assets/syntax/leno.json  高亮配置：extensions（哪些文件高亮）+ 关键字/类型/函数名/注释/引号
 tools/
   gen_icons.py           图标生成脚本（纯标准库写 PNG）
   verify_ui.leno         无头交互自检脚本
@@ -119,6 +120,15 @@ TitleBar（菜单嵌入）
 - `Ctrl+N` / `Ctrl+O`：新建 / 打开工程（与菜单一致）
 - `文件 → 清理缓存`：删掉工程下 `.lenocache` / `.lenocache_lsp`
 - `文件 → 工程属性`：工程名 / 工程路径 / 运行环境
+
+## 代码高亮
+
+词表在 `assets/syntax/leno.json`，改配置不用改代码（重启 IDE 生效）：
+
+- `extensions`：**哪些文件启用高亮**，目前只有 `[".leno"]`（`.md` / `.txt` 等一律纯文本）
+- `keywords` / `types` / `functions`：着色词表（关键字紫、类型青、函数名蓝）
+- `line_comment` / `string_quotes`：行注释前缀、字符串引号
+- 颜色本身在 `ui/highlight.leno` 顶部（与浅色主题配套）
 
 ## 依赖的框架能力（LenoSDL3）
 

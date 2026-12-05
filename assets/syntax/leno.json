@@ -1,0 +1,25 @@
+{
+  "name": "Leno",
+  "extensions": [".leno"],
+  "line_comment": "//",
+  "string_quotes": ["\"", "'"],
+  "keywords": [
+    "and", "as", "async", "await", "break", "case", "catch", "clib", "const",
+    "continue", "cstruct", "default", "eif", "else", "enum", "export", "face",
+    "false", "for", "func", "if", "impl", "import", "in", "is", "new", "not",
+    "null", "or", "pri", "return", "struct", "switch", "throw", "to", "true",
+    "try", "use", "var", "while"
+  ],
+  "types": [
+    "Array", "BigInt", "Color", "Dict", "Ptr", "bool", "char", "double",
+    "f32", "f64", "float", "i32", "i64", "int", "str", "string", "u8",
+    "u32", "u64", "void"
+  ],
+  "functions": [
+    "print", "println", "_str", "_int", "_float", "_bool", "_env", "_os",
+    "_exec", "_spawn", "_kill", "_exit", "createButton", "createEdit",
+    "createTreeView", "createTabControl", "createWindow", "createLabel",
+    "createVBox", "createHBox", "createPanel", "set_text", "on_click",
+    "on_change", "setTheme", "lightTheme"
+  ]
+}

@@ -9,7 +9,7 @@ use SDL3.(TabControl, VBox, Edit)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/confirm.leno" as confirm
-import "syntax.leno" as syntax
+import "highlight.leno" as hl
 import "theme.leno" as th
 
 export func build_editor(IdeApp app): TabControl {
@@ -111,9 +111,12 @@ export func open_file(IdeApp app, string path, string title) {
         bg_color: th.BG_CODE, text_color: th.TEXT, border: false
     })
     e.set_text(content)
-    e.set_highlighter(func(string line, int li): Array[SDL3.HiSpan] {
-        return syntax.highlight(line, li)
-    })
+    // 只给配置里列出的扩展名开高亮（assets/syntax/leno.json → extensions = [".leno"]）
+    if hl.is_highlighted(path) {
+        e.set_highlighter(func(string line, int li): Array[SDL3.HiSpan] {
+            return hl.spans(line, li)
+        })
+    }
     app.editors.add(e)
     app.tabNames.add(title)
     app.tabPaths.add(path)
