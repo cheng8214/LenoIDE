@@ -5,12 +5,13 @@
 // ★ 2026-12-06：启动时**不带任何演示标签**（以前预加载 ide.leno/app_ctx.leno/README.md
 //   这套假工程）—— 没有工程就没有标签，由「新建工程 / 打开工程」装载真实文件。
 import "SDL3" as SDL3
-use SDL3.(TabControl, VBox, Edit)
+use SDL3.(TabControl, VBox, Edit, Label)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/confirm.leno" as confirm
 import "highlight.leno" as hl
 import "theme.leno" as th
+import dirs
 
 export func build_editor(IdeApp app): TabControl {
     app.tabs = SDL3.createTabControl({
@@ -36,6 +37,7 @@ export func build_editor(IdeApp app): TabControl {
     app.editors = []
     app.tabNames = []
     app.tabDirty = []
+    app.tabText = []
 
     app.tabs.on_change(func(int idx) {
         app.activeTab = idx
@@ -68,6 +70,7 @@ export func close_tab_now(IdeApp app, int idx) {
     app.tabNames.remove(idx)
     if idx < app.tabPaths.len() { app.tabPaths.remove(idx) }
     if idx < app.tabDirty.len() { app.tabDirty.remove(idx) }
+    if idx < app.tabText.len() { app.tabText.remove(idx) }
     if idx < app.editors.len() { app.editors.remove(idx) }
     app.tabs.removePage(idx)
     app.activeTab = app.tabs.get_active()
@@ -99,10 +102,88 @@ export func active_path(IdeApp app): string {
     return ""
 }
 
+// ==================== 图片 / 二进制文件：不开文本编辑器 ====================
+// 2026-12-06：原来点 png 直接把字节塞进 Edit（显示 "�PNG" + 乱码）。
+// 现在：图片开预览页（ImageView），其它二进制开说明页；都只占一个标签、不参与保存/运行。
+// 扩展名（extname 带点，如 ".png"；这里统一去掉点、转小写）
+func ext_of(string p): string {
+    string e = dirs.extname(p).to_lower()
+    if e.len() > 1 and e.starts_with(".") { e = e.slice(1, e.len() - 1) }
+    return e
+}
+
+func is_image_ext(string p): bool {
+    string e = ext_of(p)
+    for ["png", "jpg", "jpeg", "gif", "bmp", "ico", "webp"] to x {
+        if e == x { return true }
+    }
+    return false
+}
+
+func is_binary_ext(string p): bool {
+    string e = ext_of(p)
+    for ["exe", "dll", "so", "dylib", "bin", "zip", "gz", "7z", "rar", "tar",
+         "pdf", "woff", "woff2", "ttf", "otf", "ttc", "mp3", "wav", "ogg",
+         "flac", "mp4", "mkv", "avi", "mov", "db", "sqlite", "sqlite3",
+         "class", "pyc", "o", "obj", "lib", "a", "pdb", "lenb", "lenomc", "lenosymc"] to x {
+        if e == x { return true }
+    }
+    return false
+}
+
+// 加一个「非文本」页：仍占标签位，editors 放一个不渲染的占位 Edit 保持数组索引对齐
+func add_view_page(IdeApp app, string title, string path, VBox page) {
+    var dummy = SDL3.createEdit({multiline: true})
+    app.editors.add(dummy)
+    app.tabNames.add(title)
+    app.tabPaths.add(path)
+    app.tabDirty.add(false)
+    app.tabText.add(false)
+    int idx = app.tabs.addPage(title)
+    app.tabs.setPageLayout(idx, page)
+    app.tabs.set_active(idx)
+    app.activeTab = idx
+    app.activeFile = title
+    app.statusLeft.set_text(title)
+}
+
+func open_image(IdeApp app, string path, string title) {
+    var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var iv = SDL3.createImageView({
+        image_path: path, image_mode: 0, bg_color: th.BG_CODE,
+        upscale: false          // 小图标别放大成 700px 糊图：按原始尺寸居中
+    })
+    page.add(iv, {grow: 1, shrink: 1, align: 3})
+    add_view_page(app, title, path, page)
+    app.set_status("预览图片: " + title)
+}
+
+func open_binary_info(IdeApp app, string path, string title) {
+    import files
+    var page = SDL3.createVBox({pad_x: 24, pad_y: 20, spacing: 8})
+    page.add(SDL3.createLabel({text: "二进制文件，不能以文本方式打开", font_size: 16.0,
+                               text_color: th.TEXT}), {basis: 26, shrink: 0, align: 0})
+    page.add(SDL3.createLabel({text: title + "    " + _str(files.size(path)) + " 字节",
+                               font_size: 13.0, text_color: th.MUTED}), {basis: 22, shrink: 0, align: 0})
+    page.add(SDL3.createLabel({text: "需要查看内容请用系统默认程序打开该文件。",
+                               font_size: 13.0, text_color: th.DIM}), {basis: 22, shrink: 0, align: 0})
+    add_view_page(app, title, path, page)
+    app.set_status("二进制文件: " + title)
+}
+
+// 当前标签是不是文本标签（图片/二进制预览页为 false ⇒ 不能保存/运行）
+export func is_text_tab(IdeApp app): bool {
+    if app.activeTab < 0 or app.activeTab >= app.tabText.len() { return false }
+    return app.tabText[app.activeTab]
+}
+
 // 打开一个磁盘文件为新标签（新建工程创建后调用）
 export func open_file(IdeApp app, string path, string title) {
     import files
     if not files.exists(path) { app.set_status("打不开文件: " + path); return }
+    // 图片 / 二进制先分流，绝不再把字节当文本塞进 Edit
+    if is_image_ext(path) { open_image(app, path, title); return }
+    if is_binary_ext(path) { open_binary_info(app, path, title); return }
     string content = files.read(path).replace("\r", "")
 
     var e = SDL3.createEdit({
@@ -121,6 +202,7 @@ export func open_file(IdeApp app, string path, string title) {
     app.tabNames.add(title)
     app.tabPaths.add(path)
     app.tabDirty.add(false)
+    app.tabText.add(true)
     // 编辑后打脏标记（标签标题带 •，关闭时确认）
     e.on_change(func() { mark_dirty(app, e) })
 

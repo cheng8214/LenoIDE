@@ -168,6 +168,7 @@ export func run(IdeApp app) {
         app.set_status("已有程序在运行（运行 → 停止 可中止）")
         return
     }
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件，无法运行"); return }
     string path = editor.active_path(app)
     if path == "" { app.set_status("没有打开的文件"); return }
 
@@ -218,6 +219,7 @@ export func stop(IdeApp app) {
 
 // 保存：把当前标签的文本写回磁盘（真实写盘；失败抛异常 ⇒ 这里兜住并报状态）
 export func save(IdeApp app) {
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件，无法保存"); return }
     string path = editor.active_path(app)
     if path == "" { app.set_status("没有打开的文件"); return }
     try {
