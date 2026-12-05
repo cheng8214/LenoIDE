@@ -3,6 +3,7 @@
 // 标签页内容直接读本工程的真实文件，不用自造代码。
 import "../ui/theme.leno" as th
 import files
+import dirs
 
 func node(string name, string icon): Dict {
     return {text: name, image: th.icon_path(icon)}
@@ -40,9 +41,52 @@ export func project_nodes(): Array[Dict] {
     return roots
 }
 
+// ==================== 从磁盘目录建树（「打开已有工程」用） ====================
+// 资源管理器不是文件浏览器：深度与节点数都要设上限，否则打开一个含 node_modules /
+// 构建产物的目录会把界面卡住（每项还要 stat 一次判目录）。隐藏项（.git / .lenocache…）
+// 直接跳过，`dist` 这类产物目录也跳过。
+const TREE_MAX_DEPTH = 4
+const TREE_MAX_NODES = 600
+
+func dir_kids(string path, int depth, Array[int] budget): Array[Dict] {
+    Array[Dict] out = []
+    if depth > TREE_MAX_DEPTH or budget[0] <= 0 { return out }
+    var names = dirs.listdir(path)
+    if names == null { return out }
+    names.sort(func(string a, string b) {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    })
+
+    Array[Dict] dirsOnly = []
+    Array[Dict] filesOnly = []
+    for names.len() to i {
+        string n = names[i]
+        if n.starts_with(".") { continue }
+        if n == "node_modules" or n == "dist" { continue }
+        if budget[0] <= 0 { break }
+        string full = dirs.join(path, n)
+        budget[0] = budget[0] - 1
+        if dirs.is_dir(full) {
+            dirsOnly.add({text: n, image: th.icon_path("open"), expanded: depth == 0,
+                          children: dir_kids(full, depth + 1, budget)})
+        } else {
+            filesOnly.add({text: n, image: th.icon_path("file"), data: {path: full}})
+        }
+    }
+    for dirsOnly to d { out.add(d) }
+    for filesOnly to f { out.add(f) }
+    return out
+}
+
+export func dir_nodes(string root): Array[Dict] {
+    Array[int] budget = [TREE_MAX_NODES]
+    return dir_kids(dirs.abspath(root), 0, budget)
+}
+
 // 右侧代码结构：真实函数
-export func outline_nodes(): Array[Dict] {
-    Array[Dict] roots = []
+export func outline_nodes(): Array[Dict] {    Array[Dict] roots = []
     roots.add(node("main()", "code"))
     roots.add(node("build(IdeApp)", "code"))
     roots.add(node("build_editor(IdeApp)", "code"))

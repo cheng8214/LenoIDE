@@ -1,25 +1,74 @@
 // app/app_actions.leno —— 菜单 / 工具栏 / 树节点的动作
 // 只改状态、不建控件。
+import "SDL3" as SDL3
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "new_project.leno" as newproj
 use newproj.NewProjectDialog
 import "../ui/editor.leno" as editor
+import "../data/sample.leno" as sample
 import dirs
+import files
 
 export NewProjectDialog? g_newDialog = null       // 模块级单例（不放 IdeApp struct，避免跨模块字段错位）
+string g_projectRoot = "D:\\CLeno"                // 最近一次使用的工程父目录 / 已打开工程
 
 export func new_project(IdeApp app) {
     if g_newDialog == null {
-        var d = newproj.create_dialog("D:\\CLeno", func(string path, int tmpl) {
-            string title = dirs.basename(path)
-            editor.open_file(app, path, title)
-            app.set_status("已新建工程: " + path)
-        })
+        var d = newproj.create_dialog(app.win, g_projectRoot,
+            func(string path, int tmpl) {
+                string title = dirs.basename(path)
+                editor.open_file(app, path, title)
+                app.set_status("已新建工程: " + path)
+            },
+            func(string dir) { open_project_dir(app, dir) })
         g_newDialog = d
         app.win.addOverlayDialog(d.dlg)
     }
     if g_newDialog is NewProjectDialog => dlg { newproj.show(dlg) }
+}
+
+// 「打开已有工程」——先选目录（菜单项与对话框里的按钮共用）
+export func open_project(IdeApp app) {
+    SDL3.showOpenFolderDialog(app.win, func(Array[string] paths, int filter) {
+        if paths.len() > 0 { open_project_dir(app, paths[0]) }
+    }, {default_location: g_projectRoot})
+}
+
+// 载入工程：刷资源树 + 工程名/标题，有 main.leno 就顺手打开
+export func open_project_dir(IdeApp app, string dir) {
+    if dir == "" or not dirs.is_dir(dir) {
+        app.set_status("打开工程失败: " + dir)
+        return
+    }
+    string root = dirs.abspath(dir)
+    g_projectRoot = root
+    app.projectName = dirs.basename(root)
+    app.title.set_title("LenoIDE — " + app.projectName)
+    app.explorer.set_items(sample.dir_nodes(root))
+    app.set_status("已打开工程: " + root)
+
+    var mainPath = dirs.join(root, "main.leno")
+    if files.exists(mainPath) { open_path(app, mainPath) }
+}
+
+// 打开磁盘文件（资源树点文件时用）：同名标签已存在就切过去，不重复开
+export func open_path(IdeApp app, string path) {
+    if not files.exists(path) {
+        app.set_status("打不开文件: " + path)
+        return
+    }
+    string title = dirs.basename(path)
+    for app.tabNames.len() to i {
+        if app.tabNames[i] == title {
+            app.tabs.set_active(i)
+            app.activeTab = i
+            app.editor = app.editors[i]
+            app.set_status("打开 " + path)
+            return
+        }
+    }
+    editor.open_file(app, path, title)
 }
 
 export func menu(IdeApp app, string menuName, string id) {
@@ -29,7 +78,7 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "save" { save(app); return }
     if id == "build" { app.set_status("打包：Windows / Linux 目标下一阶段接入"); return }
     if id == "new_project" { new_project(app); return }
-    if id == "open_project" { app.set_status("打开工程：文件选择下一阶段接入"); return }
+    if id == "open_project" { open_project(app); return }
     if id == "reset_layout" { reset_layout(app); return }
     app.set_status("菜单：" + menuName + " / " + id)
 }

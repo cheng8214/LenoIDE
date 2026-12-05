@@ -8,7 +8,7 @@
 // 浮层对话框用框架的 OverlayDialog（模态、焦点链分层、不建 OS 窗口）。
 // 创建动作只写磁盘 + 回调通知，不碰编辑器控件（回调里由应用决定怎么打开）。
 import "SDL3" as SDL3
-use SDL3.(OverlayDialog, VBox, HBox, Edit, Button, Label, RadioButton)
+use SDL3.(OverlayDialog, VBox, HBox, Edit, Button, Label, RadioButton, Window)
 import files
 import dirs
 import "../ui/theme.leno" as th
@@ -106,6 +106,7 @@ export struct NewProjectDialog {
     int selected = 0
     Array[RadioButton] radios
     func(string, int):void onCreated
+    func(string):void onOpen          // 「打开已有工程」：选完目录回调
     bool demoMode = false        // 无头验证用：true 时跳过真实写盘
 }
 
@@ -114,9 +115,19 @@ export func build_new_project(OverlayDialog unused, string defaultRoot): NewProj
     return new NewProjectDialog()
 }
 
-export func create_dialog(string defaultRoot, func(string, int):void onCreated): NewProjectDialog {
+// 弹目录选择框：选中后写回 `target`（浏览按钮用）
+func pick_into(Window win, Edit target, string initial) {
+    SDL3.showOpenFolderDialog(win, func(Array[string] paths, int filter) {
+        if paths.len() > 0 { target.set_text(paths[0]) }
+    }, {default_location: initial})
+}
+
+export func create_dialog(Window win, string defaultRoot,
+                          func(string, int):void onCreated,
+                          func(string):void onOpen): NewProjectDialog {
     var np = new NewProjectDialog()
     np.onCreated = onCreated
+    np.onOpen = onOpen
 
     np.dlg = SDL3.createOverlayDialog({
         w: 480, h: 400, title: "新建 Leno 工程",
@@ -137,10 +148,18 @@ export func create_dialog(string defaultRoot, func(string, int):void onCreated):
 
     body.add(SDL3.createLabel({text: "保存位置", font_size: 13.0,
                                text_color: th.MUTED}), {basis: 22, shrink: 0, align: 0})
+    // 目录输入框 + 「浏览…」：只给输入框的话用户得手敲路径（Win 下还容易漏盘符）
+    var locRow = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
     np.locEdit = SDL3.createEdit({h: 32, font_size: 14.0, text: defaultRoot,
                                   bg_color: th.BG_INPUT, text_color: th.TEXT,
                                   border_color: th.LINE, placeholder: "父目录"})
-    body.add(np.locEdit, {basis: 32, shrink: 0, align: 3})
+    locRow.add(np.locEdit, {grow: 1, shrink: 1, align: 3})
+    var browse = SDL3.createButton({text: "浏览…", w: 76, h: 32, font_size: 13,
+                                    bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                    border: false, radius: 4})
+    browse.on_click(func() { pick_into(win, np.locEdit, np.locEdit.get_text()) })
+    locRow.add(browse, {basis: 76, shrink: 0, align: 3})
+    body.add(locRow, {basis: 32, shrink: 0, align: 3})
 
     body.add(SDL3.createLabel({text: "工程模板", font_size: 13.0,
                                text_color: th.MUTED}), {basis: 22, shrink: 0, align: 0})
@@ -159,7 +178,22 @@ export func create_dialog(string defaultRoot, func(string, int):void onCreated):
         body.add(rb, {basis: 28, shrink: 0, align: 0})
     }
 
-    var btnRow = SDL3.createHBox({pad_x: 0, pad_y: 6, spacing: 10})
+    // 底部按钮组：justify:1 ⇒ 无 grow 时整体居中（原来末尾塞了个 grow 标签，把组顶到左边）
+    var btnRow = SDL3.createHBox({pad_x: 0, pad_y: 6, spacing: 10, justify: 1})
+    var openBtn = SDL3.createButton({text: "打开已有工程", w: 128, h: 34, font_size: 14,
+                                     bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                     border: false, radius: 4})
+    openBtn.on_click(func() {
+        // 先选目录，再交给应用去加载工程（对话框自己不管工程内容）
+        SDL3.showOpenFolderDialog(win, func(Array[string] paths, int filter) {
+            if paths.len() > 0 {
+                np.dlg.hide()
+                if np.onOpen != null { np.onOpen(paths[0]) }
+            }
+        }, {default_location: np.locEdit.get_text()})
+    })
+    btnRow.add(openBtn, {basis: 128, shrink: 0})
+
     var cancel = SDL3.createButton({text: "取消", w: 90, h: 34, font_size: 14,
                                     bg_color: th.BG_PANEL2, text_color: th.TEXT,
                                     border: false, radius: 4})
@@ -171,7 +205,6 @@ export func create_dialog(string defaultRoot, func(string, int):void onCreated):
                                 border: false, radius: 4})
     ok.on_click(func() { submit(np) })
     btnRow.add(ok, {basis: 100, shrink: 0})
-    btnRow.add(SDL3.createLabel({text: "", font_size: 12}), {grow: 1, shrink: 1})
     body.add(btnRow, {basis: 46, shrink: 0, align: 3})
 
     np.dlg.set_body(body)

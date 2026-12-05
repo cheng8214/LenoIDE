@@ -33,7 +33,12 @@ export func build_explorer(IdeApp app): VBox {
     app.explorer.on_change(func(Array[int] ids) {
         if ids.len() > 0 {
             var n = app.explorer.get_node(ids[0])
-            if n.id >= 0 { act.open_node(app, n.text, n.children.len()) }
+            if n.id < 0 { return }
+            // 从磁盘目录建出来的节点带 data.path（见 sample.dir_nodes）⇒ 直接按路径打开；
+            // 演示工程的节点没有路径，仍按名字匹配已开标签
+            string p = n.data.get("path", "")
+            if p != "" { act.open_path(app, p); return }
+            act.open_node(app, n.text, n.children.len())
         }
     })
     vb.add(app.explorer, {grow: 1, shrink: 1, align: 3})
