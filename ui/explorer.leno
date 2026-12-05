@@ -30,14 +30,14 @@ export func build_explorer(IdeApp app): VBox {
         placeholder: "没有打开的工程"
     })
     app.explorer.set_items([])   // 没有打开的工程 ⇒ 空（占位文案见 placeholder）
-    app.explorer.on_change(func(Array[int] ids) {
-        if ids.len() > 0 {
-            var n = app.explorer.get_node(ids[0])
-            if n.id < 0 { return }
-            string p = n.data.get("path", "")
-            if p != "" { act.open_path(app, p); return }
-            act.open_node(app, n.text, n.children.len())
-        }
+    // 用 on_click 而不是 on_change：后者只在"选中项变化"时回调 ⇒ 关掉标签后再点同一个文件
+    // 选中项没变、回调不触发，看起来就是"点了没反应"（用户实测）。on_click 每次点中都回调。
+    app.explorer.on_click(func(int id) {
+        var n = app.explorer.get_node(id)
+        if n.id < 0 { return }
+        string p = n.data.get("path", "")
+        if p != "" { act.open_path(app, p); return }
+        act.open_node(app, n.text, n.children.len())
     })
     vb.add(app.explorer, {grow: 1, shrink: 1, align: 3})
     return vb
