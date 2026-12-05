@@ -102,6 +102,26 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "find" { find.show_find(app); return }
     if id == "find_next" { find.do_find_next(app); return }
     if id == "goto_line" { find.show_goto(app); return }
+    if id == "fold" {
+        if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+        app.editor.fold_line(app.editor.get_cursor_line())
+        return
+    }
+    if id == "unfold" {
+        if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+        app.editor.unfold_line(app.editor.get_cursor_line())
+        return
+    }
+    if id == "fold_all" {
+        if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+        app.editor.fold_all()
+        return
+    }
+    if id == "unfold_all" {
+        if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+        app.editor.unfold_all()
+        return
+    }
     if id == "build" { app.set_status("打包：Windows / Linux 目标下一阶段接入"); return }
     if id == "new_project" { new_project(app); return }
     if id == "open_project" { open_project(app); return }

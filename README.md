@@ -132,6 +132,9 @@ TitleBar（菜单嵌入）
 - 保存时**按原文件行尾写回**：CRLF 的文件不会被悄悄改成 LF，反之亦然
 - `视图 → 自动换行 / 缩进参考线 / 当前行高亮` 都是运行时开关，立刻作用于已打开的标签；
   菜单项都带图标，`视图` 里的开关项会在左侧显示**对勾**（勾位整列预留，勾/不勾文字不跳）
+- **代码折叠**（照 Monaco/VS Code 的 indentation folding）：行号栏 `▾/▸` 点一下折叠/展开，
+  折叠行末尾显示 `…`；`Ctrl+Shift+[` 折叠当前行、`Ctrl+Shift+]` 展开；编辑 → 全部折叠 / 全部展开。
+  折叠只影响显示行表，因此滚动、光标上下移动、点击定位都会自动跳过被折掉的行
 
 > 这些能力都实现在框架 `LenoSDL3/lib/sdl_edit.leno`（`set_search` / `find_next` / `find_prev` /
 > `select_range` / `insert_text` / `set_decorations` …），IDE 只负责调；回归用例见

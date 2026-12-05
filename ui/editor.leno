@@ -202,7 +202,8 @@ export func open_file(IdeApp app, string path, string title) {
         tab_size: 4, soft_tabs: true,
         auto_indent: true, auto_pairs: true,
         current_line: app.curLine, indent_guides: app.indentGuides,
-        wordWrap: app.wordWrap
+        wordWrap: app.wordWrap,
+        fold_arrows: true          // 行号栏 ▾/▸（点一下折叠/展开）
     })
     e.set_text(content)
     // 只给配置里列出的扩展名开高亮（assets/syntax/leno.json → extensions = [".leno"]）
@@ -219,6 +220,14 @@ export func open_file(IdeApp app, string path, string title) {
     app.tabCrlf.add(crlf)
     // 编辑后打脏标记（标签标题带 •，关闭时确认）
     e.on_change(func() { mark_dirty(app, e) })
+    // 折叠状态变化 → 状态栏（键盘 Ctrl+Shift+[ / ] 也走这里，应用不用自己盯）
+    e.on_fold(func(int line, bool folded) {
+        if line < 0 {
+            app.set_status(if folded then "已全部折叠" else "已全部展开")
+        } else {
+            app.set_status((if folded then "已折叠第 " else "已展开第 ") + _str(line + 1) + " 行")
+        }
+    })
 
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     page.add(e, {grow: 1, shrink: 1, align: 3})

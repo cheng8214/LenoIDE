@@ -336,6 +336,21 @@ def i_about():
     line(b, 24, 22, 24, 33)
     return b
 
+def i_fold():
+    b = blank()
+    # 上下两个箭头指向中间的横线 = 折叠
+    line(b, 8, 24, 40, 24, 2.6)
+    line(b, 16, 9, 24, 18); line(b, 24, 18, 32, 9)
+    line(b, 16, 39, 24, 30); line(b, 24, 30, 32, 39)
+    return b
+
+def i_unfold():
+    b = blank()
+    # 上下两个箭头背离中间 = 展开
+    line(b, 16, 18, 24, 9); line(b, 24, 9, 32, 18)
+    line(b, 16, 30, 24, 39); line(b, 24, 39, 32, 30)
+    return b
+
 print('生成 LenoIDE 图标到', os.path.abspath(OUT))
 icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('run', i_run), ('build', i_build), ('search', i_search), ('git', i_git),
@@ -350,6 +365,7 @@ icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('wrap', i_wrap), ('guides', i_guides), ('curline', i_curline),
          ('palette', i_palette), ('layout', i_layout), ('props', i_props),
          ('settings', i_settings), ('clean', i_clean), ('exit', i_exit),
-         ('stop', i_stop), ('about', i_about)]
+         ('stop', i_stop), ('about', i_about),
+         ('fold', i_fold), ('unfold', i_unfold)]
 for name, fn in icons:
     save(fn(), name)
