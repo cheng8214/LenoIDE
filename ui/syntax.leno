@@ -1,0 +1,71 @@
+// ui/syntax.leno —— Leno 代码的轻量语法着色
+//
+// 用 Edit.set_highlighter 回调按行返回 HiSpan 片段：
+//   注释 / 字符串 / 数字 / 关键字 / 类型 / 函数名。
+// 只做词法层扫描，不解析语法树；每行的片段由 Edit 缓存，文本不变不重算。
+import "SDL3" as SDL3
+use SDL3.(HiSpan, Color)
+
+func is_alpha(string c): bool {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
+}
+func is_digit(string c): bool { return c >= "0" and c <= "9" }
+func is_word(string c): bool  { return is_alpha(c) or is_digit(c) }
+
+func in_list(string w, Array[string] list): bool {
+    for list.len() to i { if w == list[i] { return true } }
+    return false
+}
+
+// 按行生成着色片段（HiSpan 用字符下标，区间 [start,end)）。
+export func highlight(string line, int lineNo): Array[HiSpan] {
+    Array[HiSpan] out = []
+    int n = line.len()
+    int i = 0
+    while i < n {
+        string c = line[i]
+        // 行注释
+        if c == "/" and i + 1 < n and line[i + 1] == "/" {
+            var s = new HiSpan(); s.start = i; s.end = n; s.color = #9AA4B2FF
+            out.add(s); break
+        }
+        // 字符串
+        if c == "\"" {
+            int j = i + 1
+            while j < n and line[j] != "\"" { j += 1 }
+            if j < n { j += 1 }
+            var s = new HiSpan(); s.start = i; s.end = j; s.color = #C2794AFF
+            out.add(s); i = j; continue
+        }
+        // 数字
+        if is_digit(c) {
+            int j = i + 1
+            while j < n and is_word(line[j]) { j += 1 }
+            var s = new HiSpan(); s.start = i; s.end = j; s.color = #B07AD1FF
+            out.add(s); i = j; continue
+        }
+        // 标识符
+        if is_alpha(c) {
+            int j = i + 1
+            while j < n and is_word(line[j]) { j += 1 }
+            string w = line.slice(i, j - 1)
+            Color col = #242A36FF
+            if in_list(w, ["import", "use", "fn", "var", "const", "if", "else", "for", "while",
+                           "return", "struct", "export", "main", "true", "false", "null", "break", "continue"]) {
+                col = #A626A4FF
+            } eif in_list(w, ["int", "i32", "i64", "u8", "u32", "f64", "bool", "str", "char", "Color", "void"]) {
+                col = #218C8DFF
+            } eif in_list(w, ["createButton", "createEdit", "createTreeView", "createTabControl",
+                              "set_text", "on_click", "println", "print", "_str"]) {
+                col = #2F6FEDFF
+            }
+            if col != #242A36FF {
+                var s = new HiSpan(); s.start = i; s.end = j; s.color = col
+                out.add(s)
+            }
+            i = j; continue
+        }
+        i += 1
+    }
+    return out
+}

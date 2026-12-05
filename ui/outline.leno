@@ -1,0 +1,34 @@
+// ui/outline.leno —— 代码结构树（编辑区右侧的窄栏）
+import "SDL3" as SDL3
+use SDL3.(GroupBox, VBox, TreeView)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../data/sample.leno" as sample
+import "theme.leno" as th
+
+export func build_outline(IdeApp app): GroupBox {
+    var box = SDL3.createGroupBox({title: "代码结构树", font_size: th.FS_TITLE,
+                                  bg_color: th.BG_PANEL, title_color: th.MUTED,
+                                  border_color: th.LINE})
+    var vb = SDL3.createVBox({pad_x: 4, pad_y: 6, spacing: 4})
+
+    app.outline = SDL3.createTreeView({
+        font_size: 12,
+        item_h: 21,
+        indent: 12,
+        bg_color: th.BG_PANEL,
+        text_color: th.TEXT,
+        placeholder: "没有可解析的声明"
+    })
+    app.outline.set_items(sample.outline_nodes())
+    app.outline.on_change(func(Array[int] ids) {
+        if ids.len() > 0 {
+            var n = app.outline.get_node(ids[0])
+            if n.id >= 0 { app.set_status("大纲：" + n.text) }
+        }
+    })
+
+    vb.add(app.outline, {grow: 1, shrink: 1, align: 3})
+    box.setLayoutPadded(vb, 6)
+    return box
+}

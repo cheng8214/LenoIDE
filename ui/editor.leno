@@ -1,0 +1,66 @@
+// ui/editor.leno —— 中间代码编辑区（多标签页 + 行号 + 语法着色）
+//
+// TabControl 原生支持 addPage/setPageLayout；每个页面挂一个独立 Edit，
+// 由 tabs.on_change 切换焦点。高亮走 Edit.set_highlighter（默认关的新能力）。
+import "SDL3" as SDL3
+use SDL3.(TabControl, VBox, Edit)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../data/sample.leno" as sample
+import "syntax.leno" as syntax
+import "theme.leno" as th
+
+export func build_editor(IdeApp app): TabControl {
+    app.tabs = SDL3.createTabControl({
+        tabs: sample.tab_titles(),
+        active: 0,
+        font_size: 12.0,
+        tab_h: 32,
+        bg_color: th.BG_TAB_OFF,
+        bar_color: th.BG_PANEL,
+        tab_color: th.BG_TAB_OFF,
+        active_color: th.BG_TAB_ON,
+        text_color: th.MUTED,
+        active_text_color: th.TEXT_BRIGHT,
+        accent_color: th.ACCENT_SOLID,
+        border: false,
+        underline: true,
+        tab_radius: 0
+    })
+
+    app.editors = []
+    for sample.tab_titles().len() to i {
+        var e = SDL3.createEdit({
+            multiline: true,
+            font_size: 13.0,
+            font_path: th.CODE_FONT,
+            line_numbers: true,
+            gutter_text_color: th.DIM,
+            bg_color: th.BG_CODE,
+            text_color: th.TEXT,
+            border: false,
+            placeholder: "// 在这里写 Leno 代码"
+        })
+        e.set_text(sample.tab_code(i))
+        e.set_highlighter(func(string line, int li): Array[SDL3.HiSpan] {
+            return syntax.highlight(line, li)
+        })
+        e.on_change(func() {
+            app.set_status("已修改 · " + sample.tab_titles()[app.activeTab])
+        })
+        app.editors.add(e)
+
+        var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+        page.add(e, {grow: 1, shrink: 1, align: 3})
+        app.tabs.setPageLayout(i, page)
+    }
+    app.editor = app.editors[0]
+
+    app.tabs.on_change(func(int idx) {
+        app.activeTab = idx
+        app.activeFile = sample.tab_titles()[idx]
+        app.editor = app.editors[idx]
+        app.set_status("打开 " + app.activeFile)
+    })
+    return app.tabs
+}

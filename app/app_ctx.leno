@@ -1,0 +1,35 @@
+// app/app_ctx.leno —— 应用上下文（控件引用 + 少量状态）
+//
+// 约定：ui/*.leno 里的 build_xxx(app) 负责创建控件并写回这里；
+//       app/app_actions.leno 只通过这里的引用改状态，不创建控件。
+import "SDL3" as SDL3
+use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel)
+
+export struct IdeApp {
+    Window win
+    TitleBar title
+
+    // 布局：body = 活动栏 | (左栏 | (编辑区 / 底部面板) | 右栏)
+    Splitter outer      // 左栏 | 中+右
+    Splitter inner      // (编辑区/底部) | 右栏
+    Splitter mid        // 编辑区 | 底部面板
+
+    Array[Button] activity
+    TreeView explorer
+    TabControl tabs
+    Edit editor
+    Array[Edit] editors
+    Edit console
+    Label statusLeft
+    Label statusInfo
+    Label sideTitle
+
+    bool wantQuit = false
+    string projectName = "演示工程"
+    string activeFile = "main.leno"
+    int activeTab = 0
+
+    func set_status(string msg) {
+        statusInfo.set_text(msg)
+    }
+}

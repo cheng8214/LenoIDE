@@ -1,0 +1,41 @@
+// ui/explorer.leno —— 工程资源管理器（左栏）
+import "SDL3" as SDL3
+use SDL3.(VBox, HBox, TreeView, Label)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../app/app_actions.leno" as act
+import "../data/sample.leno" as sample
+import "theme.leno" as th
+
+export func build_explorer(IdeApp app): VBox {
+    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+
+    var head = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 6})
+    head.add(SDL3.createLabel({text: "资源管理器", font_size: th.FS_SMALL,
+                               text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
+    vb.add(head, {basis: 28, shrink: 0, align: 3})
+
+    app.explorer = SDL3.createTreeView({
+        font_size: 12.0,
+        item_h: 24,
+        indent: 14,
+        image_size: 16,
+        image_gap: 6,
+        show_lines: false,
+        bg_color: th.BG_PANEL,
+        text_color: th.TEXT,
+        sel_color: th.ACCENT_SOFT,
+        hover_color: th.BG_PANEL2,
+        arrow_color: th.MUTED,
+        placeholder: "没有打开的工程"
+    })
+    app.explorer.set_items(sample.project_nodes())
+    app.explorer.on_change(func(Array[int] ids) {
+        if ids.len() > 0 {
+            var n = app.explorer.get_node(ids[0])
+            if n.id >= 0 { act.open_node(app, n.text, n.children.len()) }
+        }
+    })
+    vb.add(app.explorer, {grow: 1, shrink: 1, align: 3})
+    return vb
+}

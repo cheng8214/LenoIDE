@@ -1,0 +1,9 @@
+[package]
+name = "LenoIDE"
+version = "0.1.0"
+description = "Leno IDE — visual workbench for Leno projects (UI shell)"
+authors = ""
+license = "Apache-2.0"
+
+[requires]
+LenoSDL3 = ">=0.1.0"

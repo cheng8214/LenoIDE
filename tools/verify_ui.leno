@@ -1,0 +1,47 @@
+// tools/verify_ui.leno —— 无头验证：切标签 + 控制台写入 + 截图
+// 用法：IDE_SHOT=<path> IDE_SHOT_AT=12 build/leno.exe tools/verify_ui.leno
+import "SDL3" as SDL3
+use SDL3.(Event, Renderer, WindowFlag, Scancode)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../app/app_layout.leno" as layout
+import "../app/app_actions.leno" as act
+import "../ui/theme.leno" as th
+
+main() {
+    SDL3.ttfInit()
+    SDL3.setTheme(SDL3.lightTheme())
+    var app = new IdeApp()
+    app.win = SDL3.createWindow({title: "LenoIDE verify", w: 1440, h: 900, flags: WindowFlag.RESIZABLE})
+    if not app.win.ok { print("窗口失败\n"); return }
+    app.win.setMinSize(1000, 640)
+    layout.build(app)
+
+    // 验证动作：切到第 2 个标签、写控制台
+    app.tabs.set_active(2)
+    app.activeTab = 2
+    app.editor = app.editors[2]
+    act.console_write(app, "[verify] tab switch + console write OK")
+
+    var shot = _env("IDE_SHOT")
+    if shot == null { shot = "" }
+    int target = 12
+    int frames = 0
+    app.win.setOverlay(func(Renderer r) {
+        frames += 1
+        if shot != "" and frames >= target {
+            var sz = app.win.getSize()
+            var s = r.readPixelsAt(0, 0, sz.w, sz.h)
+            if s != null { SDL3.saveImagePNG(s, shot) }
+            _exit(0)
+        }
+    })
+    app.win.run(
+        func(Event e): bool {
+            if e.isQuit() or e.isWindowClose() { return false }
+            return true
+        },
+        func(Renderer r) { r.clearColor(#FFFFFFFF) }
+    )
+    SDL3.ttfQuit()
+}

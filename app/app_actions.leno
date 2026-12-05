@@ -1,0 +1,59 @@
+// app/app_actions.leno —— 菜单 / 工具栏 / 树节点的动作
+// 只改状态、不建控件。
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../data/sample.leno" as sample
+
+export func menu(IdeApp app, string menuName, string id) {
+    if id == "exit" { app.wantQuit = true; return }
+    if id == "run" { run(app); return }
+    if id == "debug" { app.set_status("调试：DAP 下一阶段接入"); return }
+    if id == "save" { save(app); return }
+    if id == "build" { app.set_status("打包：Windows / Linux 目标下一阶段接入"); return }
+    if id == "new_project" { app.set_status("新建工程：向导弹窗下一阶段接入"); return }
+    if id == "open_project" { app.set_status("打开工程：文件选择下一阶段接入"); return }
+    if id == "reset_layout" { reset_layout(app); return }
+    app.set_status("菜单：" + menuName + " / " + id)
+}
+
+export func run(IdeApp app) {
+    console_write(app, "$ leno run " + app.activeFile)
+    console_write(app, "进程已退出，代码 0")
+    app.set_status("运行完成 · " + app.activeFile)
+}
+
+export func save(IdeApp app) {
+    app.set_status("已保存 " + app.activeFile)
+}
+
+export func console_write(IdeApp app, string msg) {
+    var old = app.console.get_text()
+    if old.len() > 12000 { old = old.slice(old.len() - 8000, old.len() - 1) }
+    app.console.set_text(old + msg + "\n")
+}
+
+// children = 该节点的子节点数；0 视为文件
+export func open_node(IdeApp app, string name, int children) {
+    if children > 0 {
+        app.set_status("展开 " + name)
+        return
+    }
+    app.activeFile = name
+    var titles = sample.tab_titles()
+    for titles.len() to i {
+        if titles[i] == name {
+            app.tabs.set_active(i)
+            app.activeTab = i
+            app.editor = app.editors[i]
+            break
+        }
+    }
+    app.set_status("打开 " + name)
+}
+
+export func reset_layout(IdeApp app) {
+    app.outer.set_ratio(0.20)
+    app.inner.set_ratio(0.80)
+    app.mid.set_ratio(0.78)
+    app.set_status("布局已重置")
+}

@@ -1,0 +1,75 @@
+// ui/inspector.leno —— 属性面板（右栏）
+//
+// 结构：ScrollView → VBox → 若干 GroupBox（基本 / 尺寸与位置 / 外观 / 窗口样式）。
+// 为什么不直接把控件铺在 ScrollView 里：属性会越加越多，分组框能保住"一眼找到"的层次。
+import "SDL3" as SDL3
+use SDL3.(ScrollView, VBox, HBox, GroupBox, Label, Edit, CheckBox)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "theme.leno" as th
+
+func row(string label, string val): HBox {
+    var h = SDL3.createHBox({pad_x: 2, pad_y: 2, spacing: 6})
+    h.add(SDL3.createLabel({text: label, font_size: 12, text_color: th.MUTED}),
+          {basis: 66, shrink: 0})
+    var e = SDL3.createEdit({h: 24, font_size: 12,
+                            bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
+    e.set_text(val)
+    h.add(e, {grow: 1, shrink: 1, align: 3})
+    return h
+}
+
+func checkRow(string text, bool on): CheckBox {
+    var c = SDL3.createCheckBox({text: text, font_size: 12, box: 16, gap: 6})
+    c.set_checked(on)
+    return c
+}
+
+func section(string title, VBox body): GroupBox {
+    var g = SDL3.createGroupBox({title: title, font_size: 13,
+                                bg_color: th.BG_PANEL, title_color: th.TEXT,
+                                border_color: th.LINE})
+    g.setLayoutPadded(body, 8)
+    return g
+}
+
+export func build_inspector(IdeApp app): ScrollView {
+    var sv = SDL3.createScrollView({fit_w: true, bar_w: 8,
+                                    bg_color: th.BG_PANEL, border: false})
+
+    var vb = SDL3.createVBox({pad_x: 8, pad_y: 8, spacing: 8})
+
+    var basic = SDL3.createVBox({pad_x: 2, pad_y: 2, spacing: 4})
+    basic.add(row("控件", "窗口 Win1"), {basis: 26, shrink: 0, align: 3})
+    basic.add(row("标题", "Win1"), {basis: 26, shrink: 0, align: 3})
+    basic.add(row("类名", "Win1"), {basis: 26, shrink: 0, align: 3})
+
+    var sizePos = SDL3.createVBox({pad_x: 2, pad_y: 2, spacing: 4})
+    sizePos.add(row("宽", "600"), {basis: 26, shrink: 0, align: 3})
+    sizePos.add(row("高", "400"), {basis: 26, shrink: 0, align: 3})
+    sizePos.add(row("X", "100"), {basis: 26, shrink: 0, align: 3})
+    sizePos.add(row("Y", "100"), {basis: 26, shrink: 0, align: 3})
+
+    var look = SDL3.createVBox({pad_x: 2, pad_y: 2, spacing: 4})
+    look.add(row("背景色", "#1B1C22"), {basis: 26, shrink: 0, align: 3})
+    look.add(checkRow("窗口 StickyWindow", false), {basis: 22, shrink: 0, align: 3})
+    look.add(checkRow("限制最小尺寸", false), {basis: 22, shrink: 0, align: 3})
+
+    var flags = SDL3.createVBox({pad_x: 2, pad_y: 2, spacing: 3})
+    flags.add(checkRow("系统菜单", true), {basis: 22, shrink: 0, align: 3})
+    flags.add(checkRow("标题栏", true), {basis: 22, shrink: 0, align: 3})
+    flags.add(checkRow("最小化按钮", true), {basis: 22, shrink: 0, align: 3})
+    flags.add(checkRow("最大化按钮", true), {basis: 22, shrink: 0, align: 3})
+    flags.add(checkRow("关闭按钮", true), {basis: 22, shrink: 0, align: 3})
+    flags.add(checkRow("工具栏", true), {basis: 22, shrink: 0, align: 3})
+    flags.add(checkRow("无边框", false), {basis: 22, shrink: 0, align: 3})
+    flags.add(checkRow("可调整大小", true), {basis: 22, shrink: 0, align: 3})
+
+    vb.add(section("基本", basic), {basis: 100, shrink: 0, align: 3})
+    vb.add(section("尺寸与位置", sizePos), {basis: 126, shrink: 0, align: 3})
+    vb.add(section("外观", look), {basis: 104, shrink: 0, align: 3})
+    vb.add(section("窗口样式", flags), {basis: 210, shrink: 0, align: 3})
+
+    sv.set_content(vb)
+    return sv
+}

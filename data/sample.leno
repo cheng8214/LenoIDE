@@ -1,0 +1,98 @@
+// data/sample.leno —— 界面壳用到的示例数据
+// 树节点 image 用 Aria 的 d_ 系列深色图标（Button/TreeView 原生支持）。
+import "../ui/theme.leno" as th
+
+// 树节点图标用 Aria 已验证可加载的 d_ 图标（本地生成的 PNG 暂不能被 loadTexture 识别）
+func node(string name, string icon): Dict {
+    string real = icon
+    if icon == "file" { real = "list" }
+    eif icon == "home" { real = "folder" }
+    eif icon == "code" { real = "grid" }
+    return {text: name, image: th.icon_path(real)}
+}
+
+export func project_nodes(): Array[Dict] {
+    Array[Dict] src = []
+    src.add(node("main.leno", "file"))
+    src.add(node("editor.leno", "file"))
+    src.add(node("theme.leno", "file"))
+
+    Array[Dict] docs = []
+    docs.add(node("README.md", "file"))
+
+    Array[Dict] imm = []
+    imm.add(node("icons", "folder"))
+
+    Array[Dict] roots = []
+    roots.add({text: "LENO-DEMO", image: th.icon_path("folder"), expanded: true, children: [
+        {text: "src", image: th.icon_path("folder"), expanded: true, children: src},
+        {text: "docs", image: th.icon_path("folder"), expanded: true, children: docs},
+        {text: "assets", image: th.icon_path("folder"), expanded: false, children: imm}
+    ]})
+    return roots
+}
+
+export func outline_nodes(): Array[Dict] {
+    Array[Dict] roots = []
+    roots.add(node("main()", "code"))
+    roots.add(node("spawn_firework()", "code"))
+    roots.add(node("update()", "code"))
+    roots.add(node("struct Particle", "grid"))
+    return roots
+}
+
+export func toolbox_items(): Array[string] {
+    return ["按钮", "文本", "编辑框", "列表框", "组合框", "表格", "树形框"]
+}
+
+// 多标签页：每个标签对应一份代码
+export func tab_titles(): Array[string] {
+    return ["main.leno", "editor.leno", "README.md"]
+}
+
+export func tab_code(int idx): string {
+    if idx == 1 {
+        return "// editor.leno —— 代码编辑区\n"
+             + "import \"SDL3\" as SDL3\n"
+             + "\n"
+             + "main() {\n"
+             + "    var editor = SDL3.createEdit({\n"
+             + "        multiline: true,\n"
+             + "        line_numbers: true\n"
+             + "    })\n"
+             + "    return 0\n"
+             + "}\n"
+    }
+    if idx == 2 {
+        return "# LenoIDE\n\n"
+             + "用 Leno + LenoSDL3 写的可视化程序开发环境。\n\n"
+             + "## 快捷键\n\n"
+             + "- Ctrl+N  新建工程\n"
+             + "- Ctrl+S  保存\n"
+             + "- F5      运行\n"
+    }
+    return "// LenoC · 演示工程入口\n"
+         + "import \"SDL3\" as SDL3\n"
+         + "import \"std.io\" as io\n"
+         + "\n"
+         + "const GRAVITY = 9.8\n"
+         + "\n"
+         + "struct Particle {\n"
+         + "    x: f64,\n"
+         + "    y: f64,\n"
+         + "    life: f64\n"
+         + "}\n"
+         + "\n"
+         + "fn spawn(count: i32) -> None {\n"
+         + "    for i in 0..count {\n"
+         + "        // 这里生成粒子\n"
+         + "        io.println(\"spawn \" + _str(i))\n"
+         + "    }\n"
+         + "}\n"
+         + "\n"
+         + "fn main() -> i32 {\n"
+         + "    var p = Particle { x: 1.0, y: 2.0, life: 1.0 }\n"
+         + "    spawn(12)\n"
+         + "    return 0\n"
+         + "}\n"
+}

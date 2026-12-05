@@ -1,0 +1,30 @@
+// ui/status_bar.leno —— 底部状态栏（整条实色 + 文字段，无按钮）
+import "SDL3" as SDL3
+use SDL3.(HBox, Label, Panel)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "theme.leno" as th
+
+export func build_status(IdeApp app): Panel {
+    var h = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 10})
+
+    app.statusLeft = SDL3.createLabel({
+        text: "main*   行 1，列 1", font_size: th.FS_SMALL, text_color: #FFFFFFFF
+    })
+    h.add(app.statusLeft, {grow: 1, shrink: 1})
+
+    h.add(SDL3.createLabel({text: "Leno", font_size: th.FS_SMALL,
+                            text_color: #FFFFFFFF}), {basis: 40, shrink: 0})
+    h.add(SDL3.createLabel({text: "UTF-8", font_size: th.FS_SMALL,
+                            text_color: #FFFFFFFF}), {basis: 48, shrink: 0})
+    h.add(SDL3.createLabel({text: "空格: 4", font_size: th.FS_SMALL,
+                            text_color: #FFFFFFFF}), {basis: 56, shrink: 0})
+    app.statusInfo = SDL3.createLabel({
+        text: "LenoIDE 0.1.0", font_size: th.FS_SMALL, text_color: #FFFFFFFF
+    })
+    h.add(app.statusInfo, {basis: 180, shrink: 0, align: 2})
+
+    var p = SDL3.createPanel({bg_color: th.ACCENT_SOLID, border: false, radius: 0})
+    p.setLayoutPadded(h, 0)
+    return p
+}

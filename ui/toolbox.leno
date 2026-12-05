@@ -1,0 +1,39 @@
+// ui/toolbox.leno —— 控件工具箱（左栏下）
+//
+// 参考界面是"搜索框 + 3 列图标格"；这里先用文字按钮，保证盲点也能用，
+// 图标（LenoImage / 内嵌资源）后续替换文字。
+import "SDL3" as SDL3
+use SDL3.(GroupBox, VBox, GridLayout, Edit, Button)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../data/sample.leno" as sample
+import "theme.leno" as th
+
+export func build_toolbox(IdeApp app): GroupBox {
+    var box = SDL3.createGroupBox({title: "控件工具箱", font_size: th.FS_TITLE,
+                                  bg_color: th.BG_PANEL, title_color: th.MUTED,
+                                  border_color: th.LINE})
+    var vb = SDL3.createVBox({pad_x: 4, pad_y: 6, spacing: 6})
+
+    var search = SDL3.createEdit({h: 26, font_size: 12, placeholder: "搜索控件（按钮 / 文本）",
+                                 bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
+    search.on_change(func() {
+        // v1：搜索只改提示，过滤逻辑随控件目录一起接
+        app.set_status("工具箱搜索：" + search.get_text())
+    })
+    vb.add(search, {basis: 26, shrink: 0, align: 3})
+
+    var grid = SDL3.createGridLayout({cols: 3, spacing: 6, pad_x: 0, pad_y: 0,
+                                      col_spacing: 6, row_spacing: 6})
+    for sample.toolbox_items() to name {
+        var b = SDL3.createButton({text: name, w: 76, h: 28, font_size: 12,
+                                   bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                   border_color: th.LINE})
+        b.on_click(func() { app.set_status("插入 " + name + "：可视化设计器下一阶段接入") })
+        grid.add(b, {})
+    }
+    vb.add(grid, {grow: 1, shrink: 1, align: 3})
+
+    box.setLayoutPadded(vb, 6)
+    return box
+}

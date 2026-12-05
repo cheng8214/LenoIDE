@@ -1,0 +1,61 @@
+// ui/console.leno —— 底部面板（输出日志 + 命令输入）
+import "SDL3" as SDL3
+use SDL3.(VBox, HBox, Edit, Label, Button)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../app/app_actions.leno" as act
+import "theme.leno" as th
+
+export func build_console(IdeApp app): VBox {
+    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+
+    var head = SDL3.createHBox({pad_x: 12, pad_y: 4, spacing: 10})
+    head.add(SDL3.createLabel({text: "终端", font_size: th.FS_SMALL,
+                               text_color: th.TEXT}), {basis: 56, shrink: 0, align: 3})
+    head.add(SDL3.createLabel({text: "输出", font_size: th.FS_SMALL,
+                               text_color: th.MUTED}), {basis: 56, shrink: 0, align: 3})
+    head.add(SDL3.createLabel({text: "问题", font_size: th.FS_SMALL,
+                               text_color: th.MUTED}), {basis: 56, shrink: 0, align: 3})
+    head.add(SDL3.createLabel({text: "", font_size: th.FS_SMALL}), {grow: 1, shrink: 1})
+    var clear = SDL3.createButton({
+        text: "清空", w: 46, h: 20, font_size: 11,
+        bg_color: th.BG_PANEL2, text_color: th.MUTED, border: false, shadow: false
+    })
+    clear.on_click(func() { app.console.set_text("") })
+    head.add(clear, {basis: 46, shrink: 0})
+    vb.add(head, {basis: 28, shrink: 0, align: 3})
+
+    app.console = SDL3.createEdit({
+        multiline: true,
+        font_size: 12.0,
+        font_path: th.CODE_FONT,
+        bg_color: th.BG_INPUT,
+        text_color: th.TEXT,
+        border: false,
+        readonly: true
+    })
+    app.console.set_text("LenoIDE 0.1.0\n输入 help 查看命令。\n")
+    vb.add(app.console, {grow: 1, shrink: 1, align: 3})
+
+    var inputRow = SDL3.createHBox({pad_x: 8, pad_y: 4, spacing: 6})
+    inputRow.add(SDL3.createLabel({text: ">", font_size: 13,
+                                   text_color: th.ACCENT_SOLID}), {basis: 12, shrink: 0})
+    var input = SDL3.createEdit({
+        h: 24, font_size: 12.0, font_path: th.CODE_FONT,
+        bg_color: th.BG_INPUT, text_color: th.TEXT, border: false,
+        placeholder: "输入命令…"
+    })
+    input.on_change(func() {
+        var t = input.get_text()
+        if t == "" { return }
+        if t == "help" {
+            act.console_write(app, "可用命令: help / clear / run / build")
+        } else {
+            act.console_write(app, "> " + t)
+        }
+        input.set_text("")
+    })
+    inputRow.add(input, {grow: 1, shrink: 1, align: 3})
+    vb.add(inputRow, {basis: 32, shrink: 0, align: 3})
+    return vb
+}

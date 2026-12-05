@@ -1,0 +1,73 @@
+// ide.leno —— LenoIDE 入口（窗口 + 主循环 + 无头截图自检）
+//
+// 跑法：
+//   build\leno.exe ide.leno
+//   无头自检（截图后退出）：
+//     set IDE_SHOT=%TEMP%\ide.png
+//     set IDE_SHOT_AT=20
+//     build\leno.exe ide.leno
+import "SDL3" as SDL3
+use SDL3.(Event, Renderer, WindowFlag, Scancode)
+import "app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "app/app_layout.leno" as layout
+import "ui/theme.leno" as th
+
+main() {
+    SDL3.ttfInit()
+    // 浅色主题必须在建控件之前设：菜单 / 标题栏 / 输入框都在构造时读主题
+    SDL3.setTheme(SDL3.lightTheme())
+
+    var app = new IdeApp()
+    app.win = SDL3.createWindow({
+        title: "LenoIDE",
+        w: 1440, h: 900,
+        flags: WindowFlag.RESIZABLE
+    })
+    if not app.win.ok {
+        print("创建窗口失败: " + SDL3.getError() + "\n")
+        SDL3.ttfQuit()
+        return
+    }
+    app.win.setMinSize(1000, 640)
+    layout.build(app)
+
+    var shot = _env("IDE_SHOT")
+    if shot == null { shot = "" }
+    int shotAt = 20
+    var sa = _env("IDE_SHOT_AT")
+    if sa != null { shotAt = _int(sa) }
+    int frames = 0
+
+    // 截图必须在叠加层：控件与弹层都画完之后、present 之前
+    app.win.setOverlay(func(Renderer r) {
+        frames = frames + 1
+        if shot != "" and frames >= shotAt {
+            var sz = app.win.getSize()
+            var s = r.readPixelsAt(0, 0, sz.w, sz.h)
+            if s != null {
+                bool ok = SDL3.saveImagePNG(s, shot)
+                print("[ide] 截图 " + shot + " ok=" + _str(ok) + "\n")
+            } else {
+                print("[ide] 读像素失败: " + SDL3.getError() + "\n")
+            }
+            _exit(0)
+        }
+    })
+
+    app.win.run(
+        func(Event e): bool {
+            if app.wantQuit { return false }
+            if e.isQuit() or e.isWindowClose() { return false }
+            if app.title.is_close_requested() {
+                app.title.clear_close_request()
+                return false
+            }
+            if e.isKeyDown() and e.scancode() == Scancode.ESCAPE { return false }
+            return true
+        },
+        func(Renderer r) { r.clearColor(th.BG) }
+    )
+
+    SDL3.ttfQuit()
+}

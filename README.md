@@ -1,0 +1,93 @@
+# LenoIDE
+
+用 Leno + LenoSDL3 写的 Leno 语言 IDE。当前是 VSCode 风格的界面壳：
+左侧活动栏 + 资源管理器、中间多标签代码编辑器（行号 + 语法着色）、
+底部终端、右侧预留面板（代码结构 / 属性 / AI）。
+
+## 运行
+
+需要 Leno 工具链的 `build\leno.exe` 与 LenoSDL3 模块（见 `leno.toml`）：
+
+```bat
+cd /d D:\CLeno\LenoIDE
+D:\CLeno\Leno\build\leno.exe ide.leno
+```
+
+无头自检（截图后退出，用于 CI / 对比）：
+
+```bat
+set IDE_SHOT=%TEMP%\ide.png
+set IDE_SHOT_AT=12
+D:\CLeno\Leno\build\leno.exe ide.leno
+```
+
+交互自检（切到 README.md 标签 + 写控制台 + 截图）：
+
+```bat
+set IDE_SHOT=%TEMP%\verify.png
+set IDE_SHOT_AT=12
+D:\CLeno\Leno\build\leno.exe tools\verify_ui.leno
+```
+
+## 文件结构
+
+```
+ide.leno                 入口：建窗 / 主循环 / 截图自检
+leno.toml                包元数据（依赖 LenoSDL3）
+app/
+  app_ctx.leno           IdeApp：控件引用 + 状态
+  app_layout.leno        VSCode 式三栏布局（Splitter 嵌套）
+  app_actions.leno       菜单 / 工具栏 / 树节点的动作
+ui/
+  theme.leno             浅色主题、字号、图标路径（唯一事实来源）
+  title_bar.leno         自绘标题栏 + 嵌入式菜单
+  toolbar.leno           图标工具栏
+  activity_bar.leno      最左活动栏（图标 + 选中指示条）
+  explorer.leno          工程资源管理器（带图标树）
+  editor.leno            多标签代码编辑区（行号 + 语法高亮）
+  syntax.leno            Leno 词法着色回调
+  console.leno           底部终端（输出 + 命令输入）
+  side_panel.leno        右侧预留面板（代码结构 / 属性 / AI）
+  status_bar.leno        状态栏
+data/
+  sample.leno            示例工程树 / 大纲 / 多标签代码
+assets/icons/            工程自带图标（tools/gen_icons.py 生成）
+tools/
+  gen_icons.py           图标生成脚本（纯标准库写 PNG）
+  verify_ui.leno         无头交互自检脚本
+final.png                最终界面截图
+```
+
+## 布局
+
+```
+TitleBar（菜单嵌入）
+├── Toolbar                                  (38px)
+├── body: 活动栏(48px) | outer
+│   ├── outer(H)   左栏(资源管理器) | inner
+│   │   ├── inner(H)   center | 右侧预留面板
+│   │   │   └── center(V)  多标签编辑区 | 底部终端
+└── 状态栏                                    (24px)
+```
+
+三条分割线都可拖；`视图 → 重置布局` 恢复默认比例。
+
+## 依赖的框架能力（LenoSDL3）
+
+本工程使用以下控件能力，均在 LenoLang 主仓 `build/leno_module/LenoSDL3/lib/`：
+
+- `Edit.line_numbers`：行号沟槽（默认关，新能力）
+- `Edit.set_highlighter(func(string,int):Array[HiSpan])`：按行语法着色（默认关，新能力）
+- `Button.image_path / image_tint / select_bar_w`：图标按钮与选中指示条
+- `TreeView.image`：树节点图标
+- `TabControl.addPage / setPageLayout / on_change`：多标签页
+- Splitter 比例按当前尺寸夹取（修复被占位尺寸钳位的问题）
+
+代码字体用 `NotoSansSC-VF.ttf`：中英文同一字体，混排基线一致；
+Consolas + 雅黑 fallback 会让汉字下沉，勿换回。
+
+## 下一步
+
+- 新建工程向导（Windows / Linux 目标、控制台 / 桌面模板）
+- 真实工程读写（`leno.toml` + 模块图）、运行 / 调试 / 打包接线
+- 右侧属性页接可视化设计器、AI 面板接入

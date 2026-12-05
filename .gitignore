@@ -1,0 +1,13 @@
+# Leno 编译缓存
+.lenocache/
+**/.lenocache/
+
+# 截图 / 临时产物
+*.tmp
+*.log
+verify.png
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store

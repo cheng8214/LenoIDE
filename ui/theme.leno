@@ -1,0 +1,50 @@
+// ui/theme.leno —— LenoIDE 浅色主题（唯一事实来源）
+//
+// 白底 + 极浅灰侧栏 + 低对比边框 + 蓝色强调，走 VSCode Light 的现代观感，
+// 不是旧式 Win32 灰控件。图标复用 Aria 的 d_ 系列（深色 48x48 PNG）：
+// Button.image_path + image_tint / TreeView.image 直接用，不需要新控件。
+export const BG          = #FFFFFFFF      // 窗口底 / 编辑区
+export const BG_PANEL    = #F7F8FAFF      // 侧栏 / 面板
+export const BG_PANEL2   = #EFF1F5FF      // 按钮底 / hover
+export const BG_INPUT    = #FFFFFFFF      // 输入框 / 控制台
+export const BG_CODE     = #FFFFFFFF      // 代码区
+export const BG_TITLE    = #F5F6F8FF      // 标题栏
+export const BG_ACTIVITY = #F3F4F7FF      // 活动栏
+export const BG_TAB_OFF  = #ECEEF2FF      // 非活动 Tab
+export const BG_TAB_ON   = #FFFFFFFF      // 活动 Tab
+export const LINE        = #DEE2E9FF      // 分隔线
+export const TEXT        = #242A36FF      // 正文
+export const TEXT_BRIGHT = #111827FF      // 强调文字
+export const MUTED       = #6B7280FF      // 次要文字
+export const DIM         = #9CA3B0FF      // 行号 / 更弱文字
+export const ACCENT      = #2F6FEDFF      // 主色
+export const ACCENT_SOLID= #2F6FEDFF      // 实色主色（状态栏 / 主按钮）
+export const ACCENT_SOFT = #E8F0FEFF      // 主色淡底
+export const GREEN       = #16A34AFF
+export const AMBER       = #B45309FF
+export const RED         = #DC2626FF
+export const CYAN        = #0891B2FF
+export const PURPLE      = #7C3AEDFF
+
+export const FS          = 13.0
+export const FS_SMALL    = 11.5
+export const FS_TITLE    = 12.0
+
+// 代码字体：用 Noto Sans SC（中英文同一字体、基线一致；Consolas 挂 fallback 会让汉字下沉）
+export const CODE_FONT   = "C:\\Windows\\Fonts\\NotoSansSC-VF.ttf"
+
+// 图标资源：优先工程自带图标，缺失时回退到 Aria 的 d_ 系列深色图标
+const LOCAL_ICON_DIR = "D:\\CLeno\\LenoIDE\\assets\\icons\\"
+const ARIA_ICON_DIR  = "D:\\CLeno\\Aria\\images\\icons\\d_"
+export func icon_path(string name): string {
+    if name == "file" or name == "home" or name == "code" or name == "package"
+       or name == "terminal" or name == "database" {
+        return LOCAL_ICON_DIR + name + ".png"
+    }
+    return ARIA_ICON_DIR + name + ".png"
+}
+
+export const ICON_FG     = #4B5563FF      // 常规图标
+export const ICON_MUTED  = #9CA3AFFF      // 次要图标
+export const ICON_ACTIVE = #1F2937FF      // 选中图标
+export const ICON_ACCENT = #2F6FEDFF      // 强调图标

@@ -1,0 +1,86 @@
+// ui/title_bar.leno —— 自绘标题栏 + 嵌入式菜单（VSCode 风格，参考 ide_layout 原型）
+//
+// 为什么把菜单放进标题栏：IDE 的纵向空间很贵，菜单独占一行等于白白占掉 24px；
+//   TitleBar.set_center_menu 已经支持嵌入（下拉弹层定位也在框架里处理）。
+import "SDL3" as SDL3
+use SDL3.(Window, TitleBar)
+import "sdl_menu" as menuLib
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../app/app_actions.leno" as act
+import "theme.leno" as th
+
+export func build_title(IdeApp app) {
+    app.title = SDL3.createTitleBar({
+        title: "LenoIDE — " + app.projectName,
+        h: 38,
+        font_size: 12,
+        title_align: "center",
+        bg_color: th.BG_TITLE,
+        text_color: th.TEXT,
+        icon_color: th.TEXT,
+        hover_color: #E5E5E5FF,
+        close_hover_color: #E81123FF,
+        sep_color: th.LINE
+    })
+    app.win.add(app.title)
+    float titleH = app.title.get_h()
+
+    var mb = menuLib.createMenuBar({
+        x: 0, y: 0, w: 0, h: titleH - 8,
+        font_size: 12,
+        transparent: true,
+        auto_width: true
+    })
+    mb.setWindowHandle(app.win.handle)
+
+    var mFile = mb.addMenu("文件")
+    mb.addItem(mFile, {label: "新建工程", id: "new_project", shortcut: "Ctrl+N"})
+    mb.addItem(mFile, {label: "打开工程...", id: "open_project", shortcut: "Ctrl+O"})
+    mb.addSeparator(mFile)
+    mb.addItem(mFile, {label: "保存", id: "save", shortcut: "Ctrl+S"})
+    mb.addSeparator(mFile)
+    mb.addItem(mFile, {label: "退出", id: "exit", shortcut: "Alt+F4"})
+
+    var mEdit = mb.addMenu("编辑")
+    mb.addItem(mEdit, {label: "撤销", id: "undo", shortcut: "Ctrl+Z"})
+    mb.addItem(mEdit, {label: "重做", id: "redo", shortcut: "Ctrl+Y"})
+    mb.addSeparator(mEdit)
+    mb.addItem(mEdit, {label: "复制", id: "copy", shortcut: "Ctrl+C"})
+    mb.addItem(mEdit, {label: "粘贴", id: "paste", shortcut: "Ctrl+V"})
+
+    var mView = mb.addMenu("视图")
+    mb.addItem(mView, {label: "工程资源管理器", id: "panel_explorer"})
+    mb.addItem(mView, {label: "控件工具箱", id: "panel_toolbox"})
+    mb.addItem(mView, {label: "属性面板", id: "panel_inspector"})
+    mb.addSeparator(mView)
+    mb.addItem(mView, {label: "重置布局", id: "reset_layout"})
+
+    var mInsert = mb.addMenu("插入")
+    mb.addItem(mInsert, {label: "窗口", id: "insert_window"})
+    mb.addItem(mInsert, {label: "按钮", id: "insert_button"})
+    mb.addItem(mInsert, {label: "文本", id: "insert_label"})
+
+    var mFormat = mb.addMenu("格式")
+    mb.addItem(mFormat, {label: "缩进", id: "fmt_indent"})
+    mb.addItem(mFormat, {label: "对齐", id: "fmt_align"})
+
+    var mProj = mb.addMenu("工程")
+    mb.addItem(mProj, {label: "工程属性", id: "project_props"})
+    mb.addItem(mProj, {label: "清理缓存", id: "project_clean"})
+
+    var mRun = mb.addMenu("运行")
+    mb.addItem(mRun, {label: "运行", id: "run", shortcut: "F5"})
+    mb.addItem(mRun, {label: "调试", id: "debug", shortcut: "F9"})
+    mb.addSeparator(mRun)
+    mb.addItem(mRun, {label: "停止", id: "stop"})
+
+    var mTool = mb.addMenu("工具")
+    mb.addItem(mTool, {label: "选项", id: "options"})
+
+    var mHelp = mb.addMenu("帮助")
+    mb.addItem(mHelp, {label: "关于 LenoIDE", id: "about"})
+
+    mb.on_select(func(string menuName, string id) { act.menu(app, menuName, id) })
+    app.title.set_center_menu(mb)
+}

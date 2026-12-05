@@ -1,0 +1,64 @@
+// app/app_layout.leno —— VSCode 式三栏布局
+//
+// root(VBox)
+// ├── toolbar
+// ├── body(HBox): 活动栏(48) | outer
+// │     outer(H Splitter): 左栏(explorer) | inner
+// │           inner(H Splitter): center | 右栏(预留)
+// │                 center(V Splitter): 编辑区 | 底部控制台
+// └── statusBar
+import "SDL3" as SDL3
+use SDL3.(VBox, Splitter)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../ui/title_bar.leno" as titlebar
+import "../ui/toolbar.leno" as toolbar
+import "../ui/activity_bar.leno" as activity
+import "../ui/explorer.leno" as explorer
+import "../ui/editor.leno" as editor
+import "../ui/console.leno" as console
+import "../ui/side_panel.leno" as side
+import "../ui/status_bar.leno" as statusbar
+
+export func build(IdeApp app) {
+    titlebar.build_title(app)
+    float titleH = app.title.get_h()
+
+    var root = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    root.add(toolbar.build_toolbar(app), {basis: 38, shrink: 0, align: 3})
+
+    // 中间：编辑区 / 底部控制台（纵向 splitter，默认编辑区占 0.78）
+    app.mid = SDL3.createSplitter({
+        orientation: 1, ratio: 0.78,
+        min_first: 240, min_second: 120,
+        sep_width: 2, hit_pad: 3
+    })
+    app.mid.set_first(editor.build_editor(app))
+    app.mid.set_second(console.build_console(app))
+
+    // 内栏：中间 | 右侧预留
+    app.inner = SDL3.createSplitter({
+        orientation: 0, ratio: 0.80,
+        min_first: 480, min_second: 200,
+        sep_width: 2, hit_pad: 3
+    })
+    app.inner.set_first(app.mid)
+    app.inner.set_second(side.build_side(app))
+
+    // 外栏：左侧资源管理器 | 内栏
+    app.outer = SDL3.createSplitter({
+        orientation: 0, ratio: 0.20,
+        min_first: 180, min_second: 420,
+        sep_width: 2, hit_pad: 3
+    })
+    app.outer.set_first(explorer.build_explorer(app))
+    app.outer.set_second(app.inner)
+
+    var body = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0})
+    body.add(activity.build_activity(app), {basis: 48, shrink: 0, align: 2})
+    body.add(app.outer, {grow: 1, shrink: 1, align: 3})
+    root.add(body, {grow: 1, shrink: 1, align: 3})
+    root.add(statusbar.build_status(app), {basis: 24, shrink: 0, align: 3})
+
+    app.win.setRootAt(root, 0, titleH)
+}
