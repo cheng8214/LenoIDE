@@ -24,7 +24,7 @@ export func build_editor(IdeApp app): TabControl {
         active_text_color: th.TEXT_BRIGHT,
         accent_color: th.ACCENT_SOLID,
         border: false,
-        underline: true,
+        underline: false,        // 不要激活标签下方的蓝线（活动页靠白底与内容区连成一片区分）
         tab_radius: 0,
         closable: true,
         close_color: th.MUTED,
