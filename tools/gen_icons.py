@@ -169,10 +169,187 @@ def i_debug():
     line(b, 12, 32, 7, 38); line(b, 36, 32, 41, 38)
     return b
 
+def fill_rect(buf, x, y, w, h, c=INK):
+    """实心矩形（停止键/圆点这类小块需要）。边缘 1px 做柔化，缩到 17px 时不锯齿。"""
+    for yy in range(y, y + h):
+        for xx in range(x, x + w):
+            edge = min(xx - x, x + w - 1 - xx, yy - y, y + h - 1 - yy)
+            a = 255 if edge >= 1 else 150
+            put(buf, xx, yy, c, a)
+
+def i_redo():
+    b = blank()
+    line(b, 31, 16, 39, 24); line(b, 39, 24, 31, 32)
+    line(b, 21, 24, 39, 24); circle(b, 17, 24, 8, 2.4)
+    return b
+
+def i_copy():
+    b = blank()
+    rect(b, 8, 8, 20, 24)
+    rect(b, 20, 16, 20, 24)
+    return b
+
+def i_paste():
+    b = blank()
+    rect(b, 11, 10, 26, 30)
+    rect(b, 18, 6, 12, 8)
+    line(b, 17, 22, 31, 22); line(b, 17, 29, 31, 29)
+    return b
+
+def i_search_next():
+    b = blank()
+    circle(b, 20, 20, 11)
+    line(b, 28, 28, 38, 38)
+    # 放大镜里一个向下箭头 = 找下一个
+    line(b, 20, 14, 20, 25); line(b, 16, 21, 20, 26); line(b, 24, 21, 20, 26)
+    return b
+
+def i_goto():
+    b = blank()
+    line(b, 8, 9, 8, 39)
+    line(b, 15, 18, 33, 18); line(b, 27, 12, 33, 18); line(b, 27, 24, 33, 18)
+    line(b, 15, 30, 25, 30)
+    return b
+
+def i_indent():
+    b = blank()
+    line(b, 10, 9, 10, 39)
+    line(b, 18, 24, 37, 24); line(b, 31, 18, 37, 24); line(b, 31, 30, 37, 24)
+    line(b, 18, 12, 30, 12); line(b, 18, 36, 30, 36)
+    return b
+
+def i_align():
+    b = blank()
+    line(b, 9, 13, 39, 13); line(b, 9, 24, 29, 24); line(b, 9, 35, 35, 35)
+    return b
+
+def i_insert_window():
+    b = blank()
+    rect(b, 7, 9, 34, 30)
+    line(b, 7, 17, 41, 17)
+    line(b, 24, 22, 24, 34); line(b, 18, 28, 30, 28)
+    return b
+
+def i_insert_button():
+    b = blank()
+    rect(b, 8, 21, 32, 13)
+    line(b, 24, 8, 24, 16); line(b, 20, 12, 28, 12)
+    return b
+
+def i_insert_label():
+    b = blank()
+    line(b, 12, 12, 36, 12); line(b, 24, 12, 24, 33)
+    line(b, 14, 38, 34, 38)
+    return b
+
+def i_panel_left():
+    b = blank()
+    rect(b, 7, 9, 34, 30)
+    line(b, 17, 9, 17, 39)
+    line(b, 10, 16, 14, 16); line(b, 10, 22, 14, 22); line(b, 10, 28, 14, 28)
+    return b
+
+def i_panel_right():
+    b = blank()
+    rect(b, 7, 9, 34, 30)
+    line(b, 31, 9, 31, 39)
+    line(b, 34, 16, 38, 16); line(b, 34, 22, 38, 22); line(b, 34, 28, 38, 28)
+    return b
+
+def i_toolbox():
+    b = blank()
+    rect(b, 7, 7, 15, 15); rect(b, 26, 7, 15, 15)
+    rect(b, 7, 26, 15, 15); rect(b, 26, 26, 15, 15)
+    return b
+
+def i_wrap():
+    b = blank()
+    line(b, 8, 14, 40, 14)
+    line(b, 40, 14, 40, 30); line(b, 40, 30, 16, 30)
+    line(b, 22, 24, 16, 30); line(b, 22, 36, 16, 30)
+    return b
+
+def i_guides():
+    b = blank()
+    line(b, 14, 8, 14, 40, 2.0); line(b, 26, 8, 26, 40, 2.0)
+    line(b, 8, 34, 40, 34, 2.2)
+    return b
+
+def i_curline():
+    b = blank()
+    line(b, 9, 13, 39, 13, 2.0)
+    line(b, 9, 24, 39, 24, 3.6)
+    line(b, 9, 35, 39, 35, 2.0)
+    return b
+
+def i_palette():
+    b = blank()
+    circle(b, 24, 24, 14)
+    circle(b, 18, 19, 2.6, 2.8); circle(b, 30, 19, 2.6, 2.8); circle(b, 18, 30, 2.6, 2.8)
+    return b
+
+def i_layout():
+    b = blank()
+    rect(b, 7, 8, 34, 32)
+    line(b, 23, 8, 23, 40); line(b, 7, 24, 41, 24)
+    return b
+
+def i_props():
+    b = blank()
+    line(b, 8, 14, 40, 14); circle(b, 19, 14, 3.2, 2.6)
+    line(b, 8, 24, 40, 24); circle(b, 30, 24, 3.2, 2.6)
+    line(b, 8, 34, 40, 34); circle(b, 22, 34, 3.2, 2.6)
+    return b
+
+def i_settings():
+    b = blank()
+    circle(b, 24, 24, 11)
+    circle(b, 24, 24, 3.2, 2.6)
+    line(b, 24, 6, 24, 12); line(b, 24, 36, 24, 42)
+    line(b, 6, 24, 12, 24); line(b, 36, 24, 42, 24)
+    return b
+
+def i_clean():
+    b = blank()
+    line(b, 9, 15, 39, 15)
+    rect(b, 14, 15, 20, 27)
+    line(b, 19, 9, 29, 9); line(b, 19, 9, 19, 15); line(b, 29, 9, 29, 15)
+    line(b, 20, 21, 20, 36); line(b, 28, 21, 28, 36)
+    return b
+
+def i_exit():
+    b = blank()
+    rect(b, 9, 8, 18, 32)
+    line(b, 27, 24, 40, 24)
+    line(b, 34, 19, 40, 24); line(b, 34, 29, 40, 24)
+    return b
+
+def i_stop():
+    b = blank()
+    fill_rect(b, 14, 14, 20, 20)
+    return b
+
+def i_about():
+    b = blank()
+    circle(b, 24, 24, 15)
+    circle(b, 24, 16, 1.8, 2.8)
+    line(b, 24, 22, 24, 33)
+    return b
+
 print('生成 LenoIDE 图标到', os.path.abspath(OUT))
 icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('run', i_run), ('build', i_build), ('search', i_search), ('git', i_git),
          ('ext', i_ext), ('ai', i_ai), ('file', i_file), ('home', i_home),
-         ('code', i_code), ('terminal', i_terminal), ('debug', i_debug)]
+         ('code', i_code), ('terminal', i_terminal), ('debug', i_debug),
+         ('redo', i_redo), ('copy', i_copy), ('paste', i_paste),
+         ('search_next', i_search_next), ('goto', i_goto),
+         ('indent', i_indent), ('align', i_align),
+         ('insert_window', i_insert_window), ('insert_button', i_insert_button),
+         ('insert_label', i_insert_label),
+         ('panel_left', i_panel_left), ('panel_right', i_panel_right), ('toolbox', i_toolbox),
+         ('wrap', i_wrap), ('guides', i_guides), ('curline', i_curline),
+         ('palette', i_palette), ('layout', i_layout), ('props', i_props),
+         ('settings', i_settings), ('clean', i_clean), ('exit', i_exit),
+         ('stop', i_stop), ('about', i_about)]
 for name, fn in icons:
     save(fn(), name)

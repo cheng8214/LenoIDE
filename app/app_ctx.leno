@@ -3,11 +3,12 @@
 // 约定：ui/*.leno 里的 build_xxx(app) 负责创建控件并写回这里；
 //       app/app_actions.leno 只通过这里的引用改状态，不创建控件。
 import "SDL3" as SDL3
-use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel)
+use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel, MenuBar)
 
 export struct IdeApp {
     Window win
     TitleBar title
+    MenuBar menu            // 标题栏里的中心菜单（视图开关要回写勾选态）
 
     // 布局：body = 活动栏 | (左栏 | (编辑区 / 底部面板) | 右栏)
     Splitter outer      // 左栏 | 中+右

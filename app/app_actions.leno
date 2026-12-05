@@ -80,6 +80,19 @@ export func open_path(IdeApp app, string path) {
     editor.open_file(app, path, title)
 }
 
+// 「视图」菜单里那些开关项的勾，与 IdeApp 的布尔状态对齐。
+// 每次切换后（以及构建菜单时）调一次 —— MenuBar 的勾是绘制态，不会自己去看 app。
+export func sync_menu_checks(IdeApp app) {
+    int vi = app.menu.menuIndex("视图")
+    if vi < 0 { return }
+    app.menu.setItemChecked(vi, "panel_explorer", app.showExplorer)
+    app.menu.setItemChecked(vi, "panel_inspector", app.showInspector)
+    app.menu.setItemChecked(vi, "toggle_wrap", app.wordWrap)
+    app.menu.setItemChecked(vi, "toggle_guides", app.indentGuides)
+    app.menu.setItemChecked(vi, "toggle_curline", app.curLine)
+    app.menu.setItemChecked(vi, "toggle_colors", app.colorSwatches)
+}
+
 export func menu(IdeApp app, string menuName, string id) {
     if id == "exit" { app.wantQuit = true; return }
     if id == "run" { run(app); return }
@@ -98,12 +111,14 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "panel_explorer" {
         app.showExplorer = not app.showExplorer
         app.outer.set_first_visible(app.showExplorer)
+        sync_menu_checks(app)
         app.set_status(if app.showExplorer then "显示 工程资源管理器" else "隐藏 工程资源管理器")
         return
     }
     if id == "panel_inspector" {
         app.showInspector = not app.showInspector
         app.inner.set_second_visible(app.showInspector)
+        sync_menu_checks(app)
         app.set_status(if app.showInspector then "显示 属性面板" else "隐藏 属性面板")
         return
     }
@@ -111,24 +126,28 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "toggle_colors" {
         app.colorSwatches = not app.colorSwatches
         for app.editors to ed { ed.set_color_swatches(app.colorSwatches) }
+        sync_menu_checks(app)
         app.set_status(if app.colorSwatches then "颜色色块已开启" else "颜色色块已关闭")
         return
     }
     if id == "toggle_wrap" {
         app.wordWrap = not app.wordWrap
         for app.editors to ed { ed.set_word_wrap(app.wordWrap) }
+        sync_menu_checks(app)
         app.set_status(if app.wordWrap then "自动换行已开启" else "自动换行已关闭")
         return
     }
     if id == "toggle_guides" {
         app.indentGuides = not app.indentGuides
         for app.editors to ed { ed.set_indent_guides(app.indentGuides) }
+        sync_menu_checks(app)
         app.set_status(if app.indentGuides then "缩进参考线已开启" else "缩进参考线已关闭")
         return
     }
     if id == "toggle_curline" {
         app.curLine = not app.curLine
         for app.editors to ed { ed.set_current_line(app.curLine) }
+        sync_menu_checks(app)
         app.set_status(if app.curLine then "当前行高亮已开启" else "当前行高亮已关闭")
         return
     }
@@ -357,5 +376,6 @@ export func reset_layout(IdeApp app) {
     // 重置布局顺带把被隐藏的侧栏恢复（不然"重置"之后还是空的）
     if not app.showExplorer { app.showExplorer = true; app.outer.set_first_visible(true) }
     if not app.showInspector { app.showInspector = true; app.inner.set_second_visible(true) }
+    sync_menu_checks(app)
     app.set_status("布局已重置")
 }
