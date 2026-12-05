@@ -42,15 +42,24 @@ def circle(buf, cx, cy, rad, lw=2.6, c=INK):
         line(buf, cx + rad * math.cos(a0), cy + rad * math.sin(a0),
              cx + rad * math.cos(a1), cy + rad * math.sin(a1), lw, c)
 
-def tri(buf, ax, ay, bx, by, cx, cy, c=ACC):
-    pts = sorted([(ay, ax), (by, bx), (cy, cx)])
-    (y0, x0), (y1, x1), (y2, x2) = pts
-    for y in range(max(0, int(y0)), min(S - 1, int(y2)) + 1):
-        xa = x0 + (x1 - x0) * (y - y0) / (y1 - y0) if y1 > y0 else x0
-        xb = x1 + (x2 - x1) * (y - y1) / (y2 - y1) if y2 > y1 else x2
-        lo, hi = (min(x0, xa), max(x0, xa)) if y < y1 else (min(x1, xb), max(x1, xb))
-        for x in range(max(0, int(lo)), min(S - 1, int(hi)) + 1):
-            put(buf, x, y, c, 255)
+def tri(buf, ax, ay, bx, by, cx, cy, c=INK):
+    """实心三角形（重心坐标判定）。
+    旧实现按 y 扫描线分段，顶点排序后两段斜率接不上 ⇒「播放」变成上下两个三角（实测很怪 ✗）。"""
+    minx = max(0, int(min(ax, bx, cx)) - 1); maxx = min(S - 1, int(max(ax, bx, cx)) + 1)
+    miny = max(0, int(min(ay, by, cy)) - 1); maxy = min(S - 1, int(max(ay, by, cy)) + 1)
+    d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+    if abs(d) < 1e-6:
+        return
+    for y in range(miny, maxy + 1):
+        for x in range(minx, maxx + 1):
+            w0 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d
+            w1 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d
+            w2 = 1.0 - w0 - w1
+            m = min(w0, w1, w2)
+            if m >= 0.0:
+                # 边缘 0.02 的权重做 1px 柔化（直接全 255 在 17px 缩略时会锯齿）
+                a = 255 if m > 0.02 else int(255 * (m / 0.02))
+                put(buf, x, y, c, a)
 
 def save(buf, name):
     raw = b''.join(b'\x00' + bytes(v for px in row for v in px) for row in buf)
@@ -69,7 +78,8 @@ def i_new():
     line(b, 10, 8, 27, 8); line(b, 27, 8, 33, 14); line(b, 33, 14, 33, 26)
     line(b, 33, 26, 10, 26); line(b, 10, 26, 10, 8)
     line(b, 27, 8, 27, 14); line(b, 27, 14, 33, 14)
-    line(b, 21, 32, 21, 42, 2.4, ACC); line(b, 16, 37, 26, 37, 2.4, ACC)
+    # 加号原来用 ACC 蓝：工具栏图标的统一色是 INK（着色是整张纹理相乘，混色反而不齐 ✗）
+    line(b, 21, 32, 21, 42); line(b, 16, 37, 26, 37)
     return b
 
 def i_open():
@@ -89,7 +99,10 @@ def i_undo():
     return b
 
 def i_run():
-    b = blank(); tri(b, 16, 11, 38, 24, 16, 37)
+    # 播放三角：和其它图标一样用**线条**（实心块在细线图标里显得又黑又重 ✗），
+    # 重心落在画布中心；用 INK 与其它图标同色（原来用 ACC 蓝，放在蓝色按钮上等于隐形）。
+    b = blank()
+    line(b, 18, 12, 37, 24); line(b, 37, 24, 18, 36); line(b, 18, 36, 18, 12)
     return b
 
 def i_build():

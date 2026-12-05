@@ -117,6 +117,7 @@ TitleBar（菜单嵌入）
 - `TabControl` 标签溢出横向滚动（滚动条 / 滚轮 / 切页自动滚入）
 - `OverlayDialog`：新建工程、关于 LenoIDE 两个窗口内模态浮层（不建 OS 窗口）
 - `TitleBar(title_align: "center")`：标题按**整个窗口**居中（有嵌入式菜单时不再偏右）
+- `TitleBar` 无边框窗口自动补 **DWM 阴影**（Windows；和系统里其它窗口一样有黑色投影）
 - Splitter 比例按当前尺寸夹取（修复被占位尺寸钳位的问题）
 
 代码字体用 `msyh.ttc`（微软雅黑）：中英文同一字体、基线一致、ClearType 不虚。

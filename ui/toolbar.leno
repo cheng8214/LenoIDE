@@ -34,14 +34,9 @@ export func build_toolbar(IdeApp app): HBox {
     bar.add(icon_btn("undo", "撤销", func() { act.menu(app, "编辑", "undo") }), {basis: 34, shrink: 0})
     bar.add(sep(), {basis: 8, shrink: 0})
 
-    var run = SDL3.createButton({
-        text: "运行", w: 70, h: 32, font_size: 14,
-        image_path: th.icon_path("run"), image_size: 15,
-        bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
-        border: false, radius: 4
-    })
-    run.on_click(func() { act.run(app) })
-    bar.add(run, {basis: 70, shrink: 0})
+    // 运行：和其它图标按钮同一套外观（原来是一个蓝色实底 + "运行" 文字，
+    // 既突出得突兀、蓝色播放图标又和底色撞在一起看不见 —— 用户反馈"看着奇怪"）
+    bar.add(icon_btn("run", "运行（F5）", func() { act.run(app) }), {basis: 34, shrink: 0})
     bar.add(icon_btn("build", "打包 / 发布", func() { act.menu(app, "构建", "build") }), {basis: 34, shrink: 0})
 
     bar.add(SDL3.createLabel({text: "", font_size: 12}), {grow: 1, shrink: 1})
