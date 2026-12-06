@@ -12,6 +12,9 @@ import "../lsp/client.leno" as lsp
 import "designer.leno" as designer
 import "theme.leno" as th
 
+// 切到设计器页前的"编辑区/底部"比例（离开设计器时恢复，0 = 还没记过）
+float g_rMidSaved = 0.0
+
 export func build_console(IdeApp app): TabControl {
     app.bottomTabs = SDL3.createTabControl({
         // ★ 2026-12-06：页 1 从「输出」改成「日志」—— 运行输出已经在终端里了，
@@ -90,6 +93,19 @@ export func build_console(IdeApp app): TabControl {
 
     // ==================== 页 3：设计器（窗口预览 + 拖动写回 x/y）====================
     app.bottomTabs.setPageLayout(3, designer.build_designer(app))
+
+    // ★ 2026-12-06：设计器要有**足够的画布高度**才看得清（原来挤在 200px 的底部条里，
+    //   800×600 的窗口被缩到 15%，控件全叠在一起，等于没法用）。
+    //   切到设计器页就把中间分割拉高（编辑区 35% / 底部 65%），切走恢复原比例。
+    app.bottomTabs.on_change(func(int idx) {
+        if app.mid == null { return }
+        if idx == 3 {
+            g_rMidSaved = app.mid.get_ratio()
+            app.mid.set_ratio(0.35)
+        } else if g_rMidSaved > 0.0 {
+            app.mid.set_ratio(g_rMidSaved)
+        }
+    })
 
     // 语言服务的事件接到「日志」页（lsp 模块不 import UI，用回调注入，避免循环依赖）
     lsp.on_log(func(string s) { act.log_write(app, s) })

@@ -100,7 +100,11 @@ func _find_call(string s): Array[int] {
     }
     i = 0
     while i + 5 <= n {
-        if s.slice(i, i + 4) == ".add" and _is_upper(s[i + 4]) {
+        // ⚠ slice 是**闭区间**：`.add` 四个字符要写 slice(i, i+3)。
+        //   原来写成了 slice(i, i+4)（= 五个字符 ".addP"）⇒ 这条分支**从来没命中过**，
+        //   `win.addPanel(...)` / `win.addButton(...)` 这类"创建+挂载"一步写法全被漏掉
+        //   （实测 trae_gui.leno 预览只有几个 Label、卡片和按钮一个都没有）。
+        if s.slice(i, i + 3) == ".add" and _is_upper(s[i + 4]) {
             var r = _type_at(s, i + 4)
             // `.addZ(` 是"按 z 值注册"，不是创建 Z 控件
             if r[0] > 0 and s.slice(i + 4, r[0] - 1) != "Z" {
@@ -187,8 +191,8 @@ func _opt_value(string s, string key): string {
 
 // 一次调用的属性摘要（多行文本）；顺序固定，只列出现的键
 func _props(string span): string {
-    Array[string] keys = ["text", "title", "placeholder", "x", "y", "w", "h",
-                          "align", "font_size", "bg_color", "border_color", "radius",
+    Array[string] keys = ["text", "title", "placeholder", "type", "x", "y", "w", "h",
+                          "align", "font_size", "bg_color", "text_color", "border_color", "radius",
                           "spacing", "pad_x", "pad_y"]
     Array[string] out = []
     for keys to key {
@@ -510,6 +514,7 @@ func _items(Array[WNode] nodes, int parent, int depth): Array[Dict] {
             "expanded": true,
             "data": {"kind": "widget", "name": nodes[i].name,
                      "type": nodes[i].type, "line": nodes[i].line,
+                     "hint": nodes[i].hint,
                      "props": nodes[i].props}
         }
         var kids = _items(nodes, i, depth + 1)
@@ -534,16 +539,24 @@ export func build_items(string text): Array[Dict] {
                 string span = _call_span(lines, li, c[3])
                 string name = _assign_name(ln, c[0])
                 string hint = ""
+                // ★ 2026-12-06：`win.addPanel(...)` / `win.addButton(...)` 是"创建 + 挂载"一步写法，
+                //   父就是点号左边那个变量。以前只认 `createXxx(` ⇒ 这类控件建出来了却记不到父，
+                //   全被当成窗口直系子控件平铺（实测 trae_gui.leno 的预览和代码完全对不上）。
+                bool isAddCall = ln.slice(c[0], c[0] + 3) == ".add"
                 if name == "" {
                     // 内联控件：自己不赋值，父名靠左侧 .add / setXxx 推断
                     name = "(内联)"
                     hint = _inline_parent(ln, c[0])
+                } eif isAddCall {
+                    var rl = _ident_left(ln, c[0])
+                    hint = _ident_from(ln, rl[0], rl[1])
                 }
                 nodes.add(new WNode(name = name, type = typ,
                                     extra = _opt_text(span, c[0]),
                                     props = _props(span),
                                     hint = hint, line = li))
-                if hint == "" { idx.set(name, nodes.len() - 1) }
+                // 具名控件一律登记（父级链接靠 .add(...) 和上面的 hint 两条路都能找到它）
+                if name != "(内联)" { idx.set(name, nodes.len() - 1) }
             }
         }
         li = li + 1
