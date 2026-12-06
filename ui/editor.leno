@@ -192,6 +192,12 @@ export func open_file(IdeApp app, string path, string title) {
     string raw = files.read(path)
     bool crlf = strings.has(raw, "\r\n")
     string content = raw.replace("\r\n", "\n").replace("\r", "\n")
+    // ★ 2026-12-06：制表符在 SDL_ttf 里没有字形 ⇒ 渲染成豆腐块，而且编辑器的列计算按
+    //   "1 字符 = 1 列"，\t 的宽度也对不上（光标/选区会错位）。本编辑器全程软 Tab
+    //   （tab_size 4，输入 Tab 插空格），所以打开时把残留的 \t 统一展开成 4 空格。
+    if strings.has(content, "\t") {
+        content = content.replace("\t", "    ")
+    }
 
     var e = SDL3.createEdit({
         multiline: true, font_size: 15.0, font_path: th.CODE_FONT,
