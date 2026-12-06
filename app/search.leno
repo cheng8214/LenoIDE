@@ -1,0 +1,219 @@
+// app/search.leno —— 「在工程中查找」浮层（★ 2026-12-06）
+//
+// 扫描工程目录（.leno/.md/.toml/.json/.txt/.yml/.yaml），按文件分组列出命中行，
+// 点结果跳到对应文件/行。同步扫描但带硬上限（800 文件 / 300 命中 / 单文件 512KB），
+// 不递归 .git、node_modules、dist、cache、build 等目录。
+import "SDL3" as SDL3
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Edit, TreeView)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../ui/theme.leno" as th
+import dirs
+import files
+import strings
+
+const int SEARCH_MAX_HITS = 300
+const int SEARCH_MAX_FILES = 800
+const int SEARCH_MAX_DEPTH = 8
+const int SEARCH_MAX_BYTES = 524288
+
+struct SearchHit {
+    string path = ""
+    int line = 0
+    string text = ""
+}
+
+export struct SearchDialog {
+    OverlayDialog dlg
+    Edit query
+    Label info
+    TreeView results
+    string root = ""
+    func(string, int):void onPick = null
+}
+
+export SearchDialog? g_search = null
+
+func _ext_ok(string name): bool {
+    string low = name.to_lower()
+    for [".leno", ".md", ".toml", ".json", ".txt", ".yml", ".yaml"] to e {
+        if strings.ends_with(low, e) { return true }
+    }
+    return false
+}
+
+func _skip_dir(string n): bool {
+    for [".git", "node_modules", "dist", "cache", ".lenocache", ".lenocache_lsp", "build"] to s {
+        if n == s { return true }
+    }
+    return false
+}
+
+func _clip(string s, int n): string {
+    string t = s.trim()
+    if t.len() <= n { return t }
+    return t.slice(0, n - 1) + "…"
+}
+
+func _scan(string dir, string qlow, Array[SearchHit] hits, int depth, Array[int] budget) {
+    if depth > SEARCH_MAX_DEPTH or hits.len() >= SEARCH_MAX_HITS or budget[0] <= 0 { return }
+    var names = dirs.listdir(dir)
+    if names == null { return }
+    names.sort(func(string a, string b) {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    })
+    for names to n {
+        if hits.len() >= SEARCH_MAX_HITS or budget[0] <= 0 { return }
+        if n.starts_with(".") { continue }
+        if _skip_dir(n) { continue }
+        string full = dirs.join(dir, n)
+        if dirs.is_dir(full) {
+            _scan(full, qlow, hits, depth + 1, budget)
+            continue
+        }
+        if not _ext_ok(n) { continue }
+        int sz = 0
+        try { sz = files.size(full) } catch e { continue }
+        if sz <= 0 or sz > SEARCH_MAX_BYTES { continue }
+        budget[0] = budget[0] - 1
+        string txt = ""
+        try { txt = files.read(full) } catch e { continue }
+        int ln = 0
+        for txt.lines() to line {
+            if strings.find(line.to_lower(), qlow, 0, true) >= 0 {
+                hits.add(new SearchHit(path = full, line = ln, text = _clip(line, 120)))
+                if hits.len() >= SEARCH_MAX_HITS { return }
+            }
+            ln = ln + 1
+        }
+    }
+}
+
+func _pick(IdeApp app, int id) {
+    if g_search is SearchDialog => p {
+        Dict d = p.results.get_data(id)
+        if _str(d.get("kind", "")) != "hit" { return }
+        if p.onPick != null {
+            p.onPick(_str(d.get("path", "")), _int(d.get("line", 0)))
+        }
+    }
+}
+
+export func do_search(IdeApp app) {
+    if g_search is SearchDialog => p {
+        string q = p.query.get_text().trim()
+        if q == "" {
+            p.info.set_text("输入要查找的文本")
+            p.results.set_items([])
+            return
+        }
+        if p.root == "" {
+            p.info.set_text("请先打开工程")
+            return
+        }
+        Array[SearchHit] hits = []
+        Array[int] budget = [SEARCH_MAX_FILES]
+        _scan(p.root, q.to_lower(), hits, 0, budget)
+
+        // 按文件分组（保持命中顺序）
+        Array[string] order = []
+        for hits to h {
+            bool seen = false
+            for order to o { if o == h.path { seen = true; break } }
+            if not seen { order.add(h.path) }
+        }
+        Array[Dict] items = []
+        for order to path {
+            Array[Dict] kids = []
+            for hits to h {
+                if h.path != path { continue }
+                kids.add({
+                    "text": "行 " + _str(h.line + 1) + "： " + h.text,
+                    "image": th.icon_path("file"),
+                    "badge": "",
+                    "tip": path,
+                    "data": {"kind": "hit", "path": path, "line": h.line}
+                })
+            }
+            items.add({
+                "text": dirs.basename(path),
+                "image": th.icon_path("file"),
+                "expanded": true,
+                "badge": _str(kids.len()),
+                "tip": path,
+                "data": {"kind": "none"},
+                "children": kids
+            })
+        }
+        p.results.set_items(items)
+        if hits.len() == 0 {
+            p.info.set_text("没有找到匹配")
+            app.set_status("全项目搜索：没有找到 " + q)
+        } else {
+            p.info.set_text(_str(hits.len()) + " 处 / " + _str(order.len()) + " 个文件")
+            app.set_status("全项目搜索：" + _str(hits.len()) + " 处（" + q + "）")
+        }
+    }
+}
+
+export func show_search(IdeApp app, string root, func(string, int):void onPick) {
+    if g_search == null {
+        var d = SDL3.createOverlayDialog({
+            w: 720, h: 520, title: "在工程中查找",
+            scrim: 0, dismiss_on_scrim: true,
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 15.0,
+            close_hover_color: th.RED
+        })
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 720, h: 480,
+                                  pad_x: 18, pad_y: 10, spacing: 8})
+
+        var r1 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
+        var q = SDL3.createEdit({w: 300, h: 32, font_size: 14.0, multiline: false,
+                                 placeholder: "在工程中查找（回车执行）",
+                                 bg_color: th.BG_INPUT, text_color: th.TEXT,
+                                 border: true, border_color: th.LINE, pad_x: 8})
+        var btn = SDL3.createButton({text: "查找", w: 88, h: 32, font_size: 13.5,
+                                     bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                     border: false, radius: 4})
+        r1.add(q, {grow: 1, shrink: 1, align: 3})
+        r1.add(btn, {basis: 88, shrink: 0, align: 3})
+        vb.add(r1, {basis: 34, shrink: 0, align: 3})
+
+        var info = SDL3.createLabel({text: "输入关键字后回车 / 点查找",
+                                     font_size: 12.5, text_color: th.MUTED})
+        vb.add(info, {basis: 22, shrink: 0, align: 0})
+
+        var res = SDL3.createTreeView({
+            font_size: 13.0,
+            item_h: 24,
+            indent: 12,
+            image_size: 16,
+            image_gap: 6,
+            show_lines: false,
+            bg_color: th.BG_INPUT,
+            text_color: th.TEXT,
+            sel_color: th.ACCENT_SOFT,
+            hover_color: th.BG_PANEL2,
+            arrow_color: th.MUTED,
+            placeholder: "还没有搜索"
+        })
+        vb.add(res, {grow: 1, shrink: 1, align: 3})
+        d.set_body(vb)
+
+        var p = new SearchDialog(dlg = d, query = q, info = info, results = res)
+        g_search = p
+        q.on_enter(func() { do_search(app) })
+        btn.on_click(func() { do_search(app) })
+        res.on_click(func(int id) { _pick(app, id) })
+        app.win.addOverlayDialog(d)
+    }
+    if g_search is SearchDialog => p {
+        p.root = root
+        p.onPick = onPick
+        p.dlg.show()
+        p.query.focus()
+    }
+}

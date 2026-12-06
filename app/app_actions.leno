@@ -17,6 +17,7 @@ import "settings.leno" as settings
 import "../ui/theme.leno" as th
 import "../ui/side_panel.leno" as side
 import "options.leno" as options
+import "search.leno" as search
 import dirs
 import files
 import strings
@@ -33,6 +34,7 @@ export NewProjectDialog? g_newDialog = null       // 模块级单例（不放 Id
 string g_projectRoot = ""
 string g_lastDir = "D:\\CLeno"                    // 新建 / 打开工程对话框的默认目录（不参与工程判定）
 ProjectInfo? g_project = null                     // 当前工程的 leno.toml 元数据（没有工程 ⇒ null）
+bool g_restoringSession = false                   // 恢复会话期间不逐文件拉起 LSP 检查
 
 export func new_project(IdeApp app) {
     if g_newDialog == null {
@@ -124,10 +126,43 @@ export func open_path(IdeApp app, string path) {
     // 终端还没定过目录 ⇒ 跟着第一次打开的文件走（之后由 cd / 打开工程改）
     if g_termCwd == "" { term_cwd_set(app, dirs.dirname(path)) }
     // 打开后延时跑一次诊断（等控件布局稳定 + 服务端启动）
-    if editor.is_text_tab(app) {
+    if not g_restoringSession and editor.is_text_tab(app) {
         string p = path
         app.win.addTimerOnce(250, func() { lsp.check(app, p) })
     }
+}
+
+// 恢复上次会话：重开标签 + 活动文件 + 光标位置（ide.leno 启动时调）
+export func restore_session(IdeApp app) {
+    Array[string] filesToOpen = settings.session_files()
+    if filesToOpen.len() == 0 { return }
+    g_restoringSession = true
+    for filesToOpen to p {
+        if files.exists(p) { open_path(app, p) }
+    }
+    g_restoringSession = false
+    string activePath = settings.session_active()
+    if activePath != "" {
+        for app.tabPaths.len() to i {
+            if app.tabPaths[i] == activePath {
+                app.tabs.set_active(i)
+                app.activeTab = i
+                app.editor = app.editors[i]
+                break
+            }
+        }
+    }
+    if editor.is_text_tab(app) {
+        int ln = settings.session_line()
+        int c0 = settings.session_col()
+        if ln >= 0 and ln < app.editor.get_line_count() {
+            app.editor.set_cursor(ln, c0)
+            app.editor.scroll_to_line(ln)
+        }
+        string ap = editor.active_path(app)
+        if ap != "" { app.win.addTimerOnce(250, func() { lsp.check(app, ap) }) }
+    }
+    app.set_status("已恢复上次会话（" + _str(app.tabNames.len()) + " 个标签）")
 }
 
 // 「视图」菜单里那些开关项的勾，与 IdeApp 的布尔状态对齐。
@@ -180,6 +215,7 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "save" { save(app); return }
     if id == "find" { find.show_find(app); return }
     if id == "find_next" { find.do_find_next(app); return }
+    if id == "search_project" { search_project(app); return }
     if id == "goto_line" { find.show_goto(app); return }
     if id == "lsp_def" { goto_definition(app); return }
     if id == "lsp_refs" { find_references(app); return }
@@ -499,7 +535,7 @@ export func autocomplete(IdeApp app) {
 
 // 把应用侧的钩子装上（layout.build 里调一次）
 export func install_hooks(IdeApp app) {
-    editor.on_edited(func(IdeApp a, int tab) { autocomplete(a) })
+    editor.on_edited(func(IdeApp a, int tab) { autocomplete(a); autosave_touch(a, tab) })
     app.editor.on_hover_pos(func(int l, int c, float x, float y) { hover_pos(app, l, c, x, y) })
 }
 
@@ -1121,6 +1157,44 @@ func save_tab_now(IdeApp app, int idx): bool {
     return true
 }
 
+// ==================== 自动保存（★ 2026-12-06）====================
+// 编辑停手约 900ms 保存对应标签；只在「选项 → 自动保存」打开时生效。
+bool g_asPending = false
+float g_asDue = 0.0
+int g_asTab = -1
+const float AUTOSAVE_IDLE_MS = 900.0
+
+func autosave_touch(IdeApp app, int tab) {
+    if not app.autoSave { return }
+    if tab < 0 or tab >= app.tabText.len() or not app.tabText[tab] { return }
+    if tab >= app.tabPaths.len() or app.tabPaths[tab] == "" { return }
+    g_asTab = tab
+    g_asDue = times.ms() + AUTOSAVE_IDLE_MS
+    if g_asPending { return }
+    g_asPending = true
+    autosave_tick(app)
+}
+
+func autosave_tick(IdeApp app) {
+    if not app.autoSave { g_asPending = false; return }
+    if times.ms() < g_asDue {
+        app.win.addTimerOnce(250, func() { autosave_tick(app) })
+        return
+    }
+    g_asPending = false
+    int tab = g_asTab
+    g_asTab = -1
+    if tab < 0 or tab >= app.tabDirty.len() or not app.tabDirty[tab] { return }
+    if tab >= app.tabText.len() or not app.tabText[tab] or tab >= app.tabNames.len() { return }
+    try {
+        if save_tab_now(app, tab) {
+            app.set_status("已自动保存 " + app.tabNames[tab])
+        }
+    } catch e {
+        app.set_status("自动保存失败: " + app.tabNames[tab])
+    }
+}
+
 // 保存：把当前标签的文本写回磁盘（真实写盘；失败抛异常 ⇒ 这里兜住并报状态）
 export func save(IdeApp app) {
     if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件，无法保存"); return }
@@ -1289,6 +1363,18 @@ export func goto_problem(IdeApp app, int id) {
     app.editor.scroll_to_line(line)
     focus_editor(app)                    // 点完树焦点还给编辑器，接着就能打字
     app.set_status("跳转到 " + dirs.basename(path) + ":" + _str(line + 1) + ":" + _str(col + 1))
+}
+
+// ==================== 在工程中查找（★ 2026-12-06）====================
+export func search_project(IdeApp app) {
+    if g_projectRoot == "" { app.set_status("请先打开工程"); return }
+    search.show_search(app, g_projectRoot, func(string path, int line) {
+        open_path(app, path)
+        app.editor.set_cursor(line, 0)
+        app.editor.scroll_to_line(line)
+        focus_editor(app)
+        app.set_status("搜索命中：" + dirs.basename(path) + ":" + _str(line + 1))
+    })
 }
 
 // ==================== LSP：跳转定义 / 查找引用（★ 2026-12-06）====================

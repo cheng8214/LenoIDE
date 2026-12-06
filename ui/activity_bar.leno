@@ -6,6 +6,7 @@ import "SDL3" as SDL3
 use SDL3.(VBox, Button)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
+import "../app/app_actions.leno" as act
 import "theme.leno" as th
 
 func abtn(string icon, string tip): Button {
@@ -36,11 +37,13 @@ export func build_activity(IdeApp app): VBox {
         var d = defs[i]
         var b = abtn(d[0], d[1])
         var tip = d[1]
+        var idx = i
         if i == 0 { b.set_selected(true) }
         b.on_click(func() {
             for app.activity.len() to k { app.activity[k].set_selected(false) }
             b.set_selected(true)
-            app.set_status(tip)
+            if idx == 1 { act.search_project(app) }   // 搜索：打开「在工程中查找」
+            else { app.set_status(tip) }
         })
         app.activity.add(b)
         bar.add(b, {basis: 52, shrink: 0, align: 1})

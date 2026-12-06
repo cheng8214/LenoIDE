@@ -45,6 +45,7 @@ main() {
     app.win.addShortcut("Ctrl+S", func() { act.save(app) })
     app.win.addShortcut("Ctrl+Shift+S", func() { act.save_all(app) })
     app.win.addShortcut("Ctrl+F", func() { find.show_find(app) })
+    app.win.addShortcut("Ctrl+Shift+F", func() { act.search_project(app) })
     app.win.addShortcut("Ctrl+H", func() { find.show_find(app) })
     app.win.addShortcut("Ctrl+G", func() { find.show_goto(app) })
     app.win.addShortcut("F12", func() { act.goto_definition(app) })
@@ -53,6 +54,9 @@ main() {
     app.win.addShortcut("F5", func() { act.run(app) })
     // 代码补全：Ctrl+Space 拉候选（弹层在编辑器内，↑↓ 选、Enter/Tab 接受、Esc 关）
     app.win.addShortcut("Ctrl+Space", func() { act.complete(app) })
+
+    // ★ 2026-12-06：恢复上次会话（打开的标签 / 活动文件 / 光标）
+    act.restore_session(app)
 
     var shot = _env("IDE_SHOT")
     if shot == null { shot = "" }
@@ -96,6 +100,7 @@ main() {
     )
 
     // 退出前落盘一次：捕捉拖动 splitter / 切页签 / 改窗口大小这些"没有回调"的变化
+    settings.capture_session(app)
     settings.save(app)
 
     SDL3.ttfQuit()

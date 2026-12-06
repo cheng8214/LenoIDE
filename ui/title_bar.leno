@@ -60,6 +60,7 @@ export func build_title(IdeApp app) {
     mb.addItem(mEdit, {label: "重做", id: "redo", shortcut: "Ctrl+Y", image: th.icon_path("redo")})
     mb.addSeparator(mEdit)
     mb.addItem(mEdit, {label: "查找 / 替换...", id: "find", shortcut: "Ctrl+F", image: th.icon_path("search")})
+    mb.addItem(mEdit, {label: "在工程中查找...", id: "search_project", shortcut: "Ctrl+Shift+F", image: th.icon_path("search")})
     mb.addItem(mEdit, {label: "查找下一个", id: "find_next", shortcut: "F3", image: th.icon_path("search_next")})
     mb.addItem(mEdit, {label: "跳转行...", id: "goto_line", shortcut: "Ctrl+G", image: th.icon_path("goto")})
     mb.addSeparator(mEdit)

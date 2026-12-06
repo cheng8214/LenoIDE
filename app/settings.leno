@@ -30,10 +30,16 @@ export struct Settings {
     bool indentGuides = true
     bool curLine = true
     bool colorSwatches = true
+    bool autoSave = false        // 编辑停手后自动保存
     int bottomTab = 0            // 底部页签：0 终端 / 1 日志 / 2 问题
     int winW = 1440
     int winH = 880
     Array[string] recent = []    // 最近打开的工程根目录（最新在前）
+    // 会话：退出时记下打开的标签与活动文件，下次启动恢复
+    Array[string] sessionFiles = []
+    string sessionActive = ""
+    int sessionLine = 0
+    int sessionCol = 0
 }
 
 var g_s = new Settings()
@@ -78,6 +84,7 @@ export func load() {
         g_s.indentGuides = _bool(q2.get("guides", g_s.indentGuides))
         g_s.curLine = _bool(q2.get("curline", g_s.curLine))
         g_s.colorSwatches = _bool(q2.get("colors", g_s.colorSwatches))
+        g_s.autoSave = _bool(q2.get("autosave", g_s.autoSave))
     }
     var ui = d.get("ui", null)
     if ui is Dict {
@@ -93,6 +100,23 @@ export func load() {
             if s != "" { keep.add(s) }
         }
         g_s.recent = keep
+    }
+    var sess = d.get("session", null)
+    if sess is Dict {
+        Dict sd = sess as Dict
+        var sf = sd.get("files", null)
+        if sf is Array {
+            var arr2 = sf as Array
+            Array[string] keep2 = []
+            for arr2 to x2 {
+                string s2 = _str(x2)
+                if s2 != "" and keep2.len() < 20 { keep2.add(s2) }
+            }
+            g_s.sessionFiles = keep2
+        }
+        g_s.sessionActive = _str(sd.get("active", ""))
+        g_s.sessionLine = _int(sd.get("line", 0))
+        g_s.sessionCol = _int(sd.get("col", 0))
     }
     var w = d.get("window", null)
     if w is Dict {
@@ -111,6 +135,7 @@ export func apply_to_app(IdeApp app) {
     app.showExplorer = s.showExplorer
     app.showInspector = s.showInspector
     app.wordWrap = s.wordWrap
+    app.autoSave = s.autoSave
     app.indentGuides = s.indentGuides
     app.curLine = s.curLine
     app.colorSwatches = s.colorSwatches
@@ -125,6 +150,7 @@ export func save(IdeApp app) {
     g_s.showExplorer = app.showExplorer
     g_s.showInspector = app.showInspector
     g_s.wordWrap = app.wordWrap
+    g_s.autoSave = app.autoSave
     g_s.indentGuides = app.indentGuides
     g_s.curLine = app.curLine
     g_s.colorSwatches = app.colorSwatches
@@ -150,6 +176,31 @@ export func push_recent(string path) {
 
 export func clear_recent() { g_s.recent = [] }
 
+// ==================== 会话（退出时记、启动时恢复）====================
+export func session_files(): Array[string] { return g_s.sessionFiles }
+export func session_active(): string { return g_s.sessionActive }
+export func session_line(): int { return g_s.sessionLine }
+export func session_col(): int { return g_s.sessionCol }
+
+export func capture_session(IdeApp app) {
+    Array[string] keep = []
+    for app.tabPaths.len() to i {
+        string p = app.tabPaths[i]
+        if p != "" and keep.len() < 20 { keep.add(p) }
+    }
+    g_s.sessionFiles = keep
+    g_s.sessionActive = ""
+    g_s.sessionLine = 0
+    g_s.sessionCol = 0
+    if app.activeTab >= 0 and app.activeTab < app.tabPaths.len() {
+        g_s.sessionActive = app.tabPaths[app.activeTab]
+        if app.activeTab < app.tabText.len() and app.tabText[app.activeTab] {
+            g_s.sessionLine = app.editor.get_cursor_line()
+            g_s.sessionCol = app.editor.get_cursor_col()
+        }
+    }
+}
+
 // 只写盘（不碰控件）—— 「重置布局」先把默认值塞进 g_s 再调它
 export func write() {
     try {
@@ -159,10 +210,13 @@ export func write() {
             "layout": {"outer": g_s.rOuter, "inner": g_s.rInner, "mid": g_s.rMid},
             "panels": {"explorer": g_s.showExplorer, "inspector": g_s.showInspector},
             "editor": {"wrap": g_s.wordWrap, "guides": g_s.indentGuides,
-                       "curline": g_s.curLine, "colors": g_s.colorSwatches},
+                       "curline": g_s.curLine, "colors": g_s.colorSwatches,
+                       "autosave": g_s.autoSave},
             "ui": {"bottomTab": g_s.bottomTab},
             "window": {"w": g_s.winW, "h": g_s.winH},
-            "recent": g_s.recent
+            "recent": g_s.recent,
+            "session": {"files": g_s.sessionFiles, "active": g_s.sessionActive,
+                        "line": g_s.sessionLine, "col": g_s.sessionCol}
         }
         files.write(p, jsons.encode(d))
     } catch e {

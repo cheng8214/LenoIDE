@@ -45,6 +45,7 @@ export struct IdeApp {
     int recentItemIdx = -1           // 「最近工程」项索引（启动时由 title_bar 填）
     bool colorSwatches = true        // 视图 → 颜色色块（IDE 里默认开启；框架默认关）
     bool wordWrap = false            // 视图 → 自动换行（对已开标签即时生效）
+    bool autoSave = false            // 编辑停手后自动保存（选项开关，默认关）
     bool indentGuides = true         // 视图 → 缩进参考线
     bool curLine = true              // 视图 → 当前行高亮
     string projectName = ""          // 没有打开工程时为空（标题只显示 LenoIDE）

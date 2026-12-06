@@ -14,6 +14,7 @@ export struct OptionsDialog {
     Toggle tgGuides
     Toggle tgCur
     Toggle tgColors
+    Toggle tgAuto
     func():void onApplied = null
 }
 
@@ -32,6 +33,7 @@ func apply_options(IdeApp app, OptionsDialog od) {
     app.indentGuides = od.tgGuides.is_on()
     app.curLine = od.tgCur.is_on()
     app.colorSwatches = od.tgColors.is_on()
+    app.autoSave = od.tgAuto.is_on()
     for app.editors to ed {
         ed.set_word_wrap(app.wordWrap)
         ed.set_indent_guides(app.indentGuides)
@@ -45,12 +47,12 @@ func apply_options(IdeApp app, OptionsDialog od) {
 export func show_options(IdeApp app, func():void onApplied) {
     if g_opt == null {
         var d = SDL3.createOverlayDialog({
-            w: 420, h: 300, title: "选项",
+            w: 420, h: 340, title: "选项",
             bg_color: th.BG_PANEL, border_color: th.LINE,
             text_color: th.TEXT, title_size: 15.0,
             close_hover_color: th.RED
         })
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 420, h: 260,
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 420, h: 300,
                                   pad_x: 24, pad_y: 12, spacing: 6})
         vb.add(SDL3.createLabel({text: "编辑器 / 视图", font_size: 12.0,
                                  text_color: th.MUTED}), {basis: 24, shrink: 0, align: 0})
@@ -58,10 +60,12 @@ export func show_options(IdeApp app, func():void onApplied) {
         var tgGuides = SDL3.createToggle({w: 46, h: 24, text: ""})
         var tgCur = SDL3.createToggle({w: 46, h: 24, text: ""})
         var tgColors = SDL3.createToggle({w: 46, h: 24, text: ""})
+        var tgAuto = SDL3.createToggle({w: 46, h: 24, text: ""})
         opt_row(vb, "自动换行", tgWrap)
         opt_row(vb, "缩进参考线", tgGuides)
         opt_row(vb, "当前行高亮", tgCur)
         opt_row(vb, "颜色色块", tgColors)
+        opt_row(vb, "自动保存（停手约 0.9 秒）", tgAuto)
 
         var btns = SDL3.createHBox({pad_x: 0, pad_y: 8, spacing: 10, justify: 1})
         var cancel = SDL3.createButton({text: "取消", w: 90, h: 34, font_size: 14,
@@ -76,7 +80,7 @@ export func show_options(IdeApp app, func():void onApplied) {
         d.set_body(vb)
 
         var od = new OptionsDialog(dlg = d, tgWrap = tgWrap, tgGuides = tgGuides,
-                                   tgCur = tgCur, tgColors = tgColors)
+                                   tgCur = tgCur, tgColors = tgColors, tgAuto = tgAuto)
         g_opt = od
         cancel.on_click(func() { d.hide() })
         apply.on_click(func() { apply_options(app, od) })
@@ -86,6 +90,7 @@ export func show_options(IdeApp app, func():void onApplied) {
     g_opt.tgGuides.set_on(app.indentGuides)
     g_opt.tgCur.set_on(app.curLine)
     g_opt.tgColors.set_on(app.colorSwatches)
+    g_opt.tgAuto.set_on(app.autoSave)
     g_opt.onApplied = onApplied
     g_opt.dlg.show()
 }
