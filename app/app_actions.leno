@@ -15,6 +15,8 @@ import "find.leno" as find
 import "../lsp/client.leno" as lsp
 import "../ui/designer.leno" as designer
 import "workspace.leno" as ws
+import "../ui/highlight.leno" as hl
+use SDL3.TipSpan
 import "settings.leno" as settings
 import "../ui/theme.leno" as th
 import "../ui/side_panel.leno" as side
@@ -593,9 +595,26 @@ export func hover_pos(IdeApp app, int line, int col, float mx, float my) {
             if seq != g_hoverSeq or text == "" { return }
             string clean = clean_hover_doc(strings.replace(text, "**", ""))
             string tip = wrap_tip(clean, 60)
+            // ★ 2026-12-06：悬停内容按 Leno 语法上色（关键字/类型/函数/字符串各用各的），
+            //   不再是整块灰色文字 —— 参数、返回类型一眼能分清。
+            Array[Array[TipSpan]] spans = []
+            int st = 0
+            for tip.lines() to hl2 {
+                var r2 = hl.state_spans(hl2, 0, st)
+                Array[TipSpan] row = []
+                for r2.spans to sp2 {
+                    var ts = new TipSpan()
+                    ts.start = sp2.start
+                    ts.end = sp2.end
+                    ts.color = sp2.color
+                    row.add(ts)
+                }
+                spans.add(row)
+                st = r2.state
+            }
             // 异步响应回来时不一定有 mouse motion ⇒ 显式指定窗口，否则气泡不绘制
             SDL3.tipSetWindow(app.win.getID())
-            SDL3.tipReportEx(HOVER_OWNER, tip, g_hoverX, g_hoverY)
+            SDL3.tipReportSpans(HOVER_OWNER, tip, spans, g_hoverX, g_hoverY)
         })
     })
 }
