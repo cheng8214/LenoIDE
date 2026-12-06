@@ -9,22 +9,103 @@ use ctx.IdeApp
 import "../data/widget_tree.leno" as wt
 import "theme.leno" as th
 
-// 控件树里点一个节点 ⇒ 下方属性区显示详情，同时光标跳到源码那一行
+// 属性名 → 中文（没列到的直接显示原文，比如以后新增的键）
+func prop_label(string key): string {
+    if key == "text" { return "文本" }
+    if key == "title" { return "标题" }
+    if key == "placeholder" { return "占位" }
+    if key == "x" { return "X" }
+    if key == "y" { return "Y" }
+    if key == "w" { return "宽" }
+    if key == "h" { return "高" }
+    if key == "align" { return "对齐" }
+    if key == "font_size" { return "字号" }
+    if key == "bg_color" { return "背景色" }
+    if key == "border_color" { return "边框色" }
+    if key == "radius" { return "圆角" }
+    return key
+}
+
+// 属性表单清空 + 提示（切标签 / 手动刷新时调；保存引起的刷新**不**清，避免打断输入）
+export func clear_props(IdeApp app) {
+    app.sidePropsBox.reset()
+    app.sidePropsBox.add(SDL3.createLabel({
+        text: "选择一个控件查看属性", font_size: 12.0, text_color: th.MUTED, wrap: true
+    }), {basis: 22, shrink: 0, align: 3})
+    app.sideProps.set_scroll(0.0, 0.0)
+}
+
+// 把属性表单里某个字段写回源码（回车触发）
+func commit_prop(IdeApp app, int line, string key, string value, bool quoted) {
+    string raw = value
+    // 原来带引号的字符串：输入框里显示的是引号内的内容，写回时补回引号
+    if quoted and (raw.len() < 2 or raw[0] != "\"" or raw[raw.len() - 1] != "\"") {
+        raw = "\"" + raw + "\""
+    }
+    var loc = wt.locate_prop(app.editor.get_text(), line, key)
+    if loc.len() < 4 {
+        app.set_status("找不到属性 " + key + " 的源码位置")
+        return
+    }
+    if not app.editor.replace_range(loc[0], loc[1], loc[2], loc[3], raw) {
+        app.set_status("写回失败（只读文件?）")
+        return
+    }
+    // 只刷新树，不重建表单（当前 Edit 正在处理回车，不能 dispose 自己）
+    app.sideTree.set_items(wt.build_items(app.editor.get_text()))
+    app.set_status("已修改 " + key + " = " + raw)
+}
+
+// 选中控件 ⇒ 建属性表单：第一行身份，之后每个已有属性一行「中文名 + 输入框」
+func build_prop_form(IdeApp app, Dict d) {
+    app.sidePropsBox.reset()
+    int line = _int(d.get("line", 0))
+    string typ = _str(d.get("type", ""))
+    string name = _str(d.get("name", ""))
+    string props = _str(d.get("props", ""))
+    app.sidePropsBox.add(SDL3.createLabel({
+        text: typ + " · " + name + " · 行 " + _str(line + 1),
+        font_size: 12.0, text_color: th.MUTED
+    }), {basis: 20, shrink: 0, align: 3})
+    if props == "" {
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "源码里没有常见属性", font_size: 12.0, text_color: th.DIM
+        }), {basis: 20, shrink: 0, align: 3})
+    } else {
+        for props.lines() to ln {
+            int eq = ln.find(" = ")
+            if eq < 0 { continue }
+            string key = ln.slice(0, eq - 1)
+            string raw = ln.slice(eq + 3, ln.len() - 1)
+            bool quoted = raw.len() >= 2 and raw[0] == "\""
+                          and raw[raw.len() - 1] == "\""
+            string shown = raw
+            if quoted { shown = raw.slice(1, raw.len() - 2) }
+            // 闭包按引用捕获循环变量 ⇒ 先各自拷一份（同 activity_bar 的写法）
+            string propKey = key
+            bool propQuoted = quoted
+            int propLine = line
+            var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
+            row.add(SDL3.createLabel({text: prop_label(key), font_size: 12.0,
+                                      text_color: th.MUTED}), {basis: 64, shrink: 0, align: 3})
+            var e = SDL3.createEdit({h: 24, font_size: 12.0, text: shown,
+                                     bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
+            e.on_enter(func() { commit_prop(app, propLine, propKey, e.get_text(), propQuoted) })
+            row.add(e, {grow: 1, shrink: 1, align: 3})
+            app.sidePropsBox.add(row, {basis: 26, shrink: 0, align: 3})
+        }
+    }
+    app.sideProps.set_scroll(0.0, 0.0)
+}
+
+// 控件树里点一个节点 ⇒ 下方属性表单显示可编辑属性，同时光标跳到源码那一行
 func goto_widget(IdeApp app, int id) {
     Dict d = app.sideTree.get_data(id)
     if _str(d.get("kind", "")) != "widget" { return }
     int line = _int(d.get("line", 0))
     string typ = _str(d.get("type", ""))
     string name = _str(d.get("name", ""))
-    string props = _str(d.get("props", ""))
-    // 属性区：首行是身份，下面逐行列常见属性；源码里没写的就不显示
-    string head = typ + " · " + name + " · 行 " + _str(line + 1)
-    app.sideProps.set_text_color(th.TEXT)
-    if props == "" {
-        app.sideProps.set_text(head + "\n（源码里没有常见属性）")
-    } else {
-        app.sideProps.set_text(head + "\n" + props)
-    }
+    build_prop_form(app, d)
     app.editor.set_cursor(line, 0)
     app.editor.scroll_to_line(line)
     // 键盘现在只投焦点控件：点树后必须把焦点交还编辑器，否则接着打字没反应
@@ -35,8 +116,6 @@ func goto_widget(IdeApp app, int id) {
 // 重新扫描当前文本标签 ⇒ 刷新右侧控件树（切标签 / 保存 / 手动刷新时调）
 export func refresh_widget_tree(IdeApp app) {
     app.sideTitle.set_text("控件树")
-    app.sideProps.set_text_color(th.MUTED)
-    app.sideProps.set_text("选择一个控件查看属性")
     if app.activeTab < 0 or app.activeTab >= app.tabNames.len() {
         app.sideTree.set_placeholder("还没有工程")
         app.sideTree.set_items([])
@@ -91,7 +170,7 @@ export func build_side(IdeApp app): TabControl {
         image_tint: th.ICON_FG, bg_color: th.BG_PANEL, hover_color: th.BG_PANEL2,
         border: false, shadow: false, radius: 4, tip: "刷新控件树"
     })
-    rf.on_click(func() { refresh_widget_tree(app) })
+    rf.on_click(func() { clear_props(app); refresh_widget_tree(app) })
     head.add(rf, {basis: 26, shrink: 0, align: 3})
     propPage.add(head, {basis: 36, shrink: 0, align: 3})
 
@@ -112,16 +191,13 @@ export func build_side(IdeApp app): TabControl {
     propPage.add(app.sideTree, {grow: 1, shrink: 1, align: 3})
     app.sideTree.on_click(func(int id) { goto_widget(app, id) })
 
-    // 树下方：选中控件的属性（只读多行；固定高度，避免把树挤没）
-    var propWrap = SDL3.createVBox({pad_x: 10, pad_y: 6, spacing: 0})
-    app.sideProps = SDL3.createLabel({
-        text: "选择一个控件查看属性",
-        font_size: 12.0,
-        text_color: th.MUTED,
-        wrap: true
+    // 树下方：选中控件的属性表单（可编辑；固定高度 + 内部滚动）
+    app.sideProps = SDL3.createScrollView({
+        fit_w: true, bar_w: 8, bg_color: th.BG_PANEL, border: false
     })
-    propWrap.add(app.sideProps, {grow: 1, shrink: 1, align: 3})
-    propPage.add(propWrap, {basis: 130, shrink: 0, align: 3})
+    app.sidePropsBox = SDL3.createVBox({pad_x: 10, pad_y: 6, spacing: 4})
+    app.sideProps.set_content(app.sidePropsBox)
+    propPage.add(app.sideProps, {basis: 150, shrink: 0, align: 3})
     tabs.setPageLayout(0, propPage)
 
     // ==================== 页 1：引用（查找引用结果）====================
@@ -152,5 +228,6 @@ export func build_side(IdeApp app): TabControl {
 
     app.sideTabs = tabs
     refresh_widget_tree(app)      // 初始空态（没有工程 / 没有标签）
+    clear_props(app)
     return tabs
 }

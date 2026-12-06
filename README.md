@@ -99,9 +99,10 @@ TitleBar（菜单嵌入）
 - 标签右侧的 `text` / `title` / `placeholder`（支持 opts 跨多行）会跟显示在类型名后
 - **内联控件**（`root.add(SDL3.createLabel({…}))`，不赋值）也列出，显示为 `(内联)`，
   父节点取同一行左侧最近的 `.add` / `setXxx` 接收者
-- 属性区只读展示 `text/title/placeholder/x/y/w/h/align/font_size/bg_color/border_color/radius`
+- 属性区展示并可编辑 `text/title/placeholder/x/y/w/h/align/font_size/bg_color/border_color/radius`：
+  在输入框里改完按 **Enter** 写回源码（走编辑器的替换/撤销链路）；字符串自动补引号
 - 刷新时机：打开 / 切换 / 关闭标签、保存、标题右侧刷新按钮
-- 当前限制：只解析当前文件（跨文件挂载暂不列）；属性区只读，编辑写回源码待做
+- 当前限制：只解析当前文件（跨文件挂载暂不列）；只能改源码里**已有**的属性，新增属性待做
 
 ## 控件工具箱（2026-12-06）
 

@@ -197,6 +197,131 @@ func _props(string span): string {
     return strings.join(out, "\n")
 }
 
+// ==================== 属性编辑（写回源码） ====================
+
+// 每行在全文里的起始偏移（行分隔按 \n；编辑器内存里的文本已归一化为 \n）
+func _line_starts(Array[string] lines): Array[int] {
+    Array[int] out = []
+    int off = 0
+    for lines to ln {
+        out.add(off)
+        off = off + ln.len() + 1
+    }
+    return out
+}
+
+func _abs_to_line_col(Array[int] starts, Array[string] lines, int abs): Array[int] {
+    for starts.len() to i {
+        int end = starts[i] + lines[i].len()
+        if abs <= end { return [i, abs - starts[i]] }
+    }
+    int li = if lines.len() > 0 then lines.len() - 1 else 0
+    int col = if lines.len() > 0 then lines[li].len() else 0
+    return [li, col]
+}
+
+// 找 nodeLine 这一行 createXxx 调用里 key 的值范围（绝对偏移 [start, end)，end 不含）。
+//   · 只认第一层 opts 字典（`{ … }`，braceDepth == 1）里的键
+//   · 字符串返回**引号内**的范围，数字/颜色返回到 , } ) 为止
+//   · 找不到 ⇒ []
+func _prop_range(string text, int nodeLine, string key): Array[int] {
+    Array[string] lines = text.lines()
+    if nodeLine < 0 or nodeLine >= lines.len() { return [] }
+    var c = _find_call(lines[nodeLine])
+    if c.len() < 4 { return [] }
+    Array[int] starts = _line_starts(lines)
+    int openAbs = starts[nodeLine] + c[3]
+
+    // 配平右括号（跳过字符串），确定整个调用的范围
+    int depth = 0
+    bool inStr = false
+    int i = openAbs
+    int closeAbs = -1
+    while i < text.len() {
+        string ch = text[i]
+        if inStr {
+            if ch == "\\" { i = i + 2; continue }
+            if ch == "\"" { inStr = false }
+        } else {
+            if ch == "\"" { inStr = true }
+            eif ch == "(" { depth = depth + 1 }
+            eif ch == ")" {
+                depth = depth - 1
+                if depth <= 0 { closeAbs = i; break }
+            }
+        }
+        i = i + 1
+    }
+    if closeAbs < 0 { return [] }
+
+    // 在 opts 里找 `key:`
+    int kl = key.len()
+    int j = openAbs + 1
+    int braceDepth = 0
+    inStr = false
+    while j < closeAbs {
+        string ch = text[j]
+        if inStr {
+            if ch == "\\" { j = j + 2; continue }
+            if ch == "\"" { inStr = false }
+            j = j + 1
+            continue
+        }
+        if ch == "\"" { inStr = true; j = j + 1; continue }
+        if ch == "{" { braceDepth = braceDepth + 1; j = j + 1; continue }
+        if ch == "}" { braceDepth = braceDepth - 1; j = j + 1; continue }
+        if braceDepth == 1 and j + kl <= closeAbs
+           and text.slice(j, j + kl - 1) == key and not _is_ident(text[j - 1]) {
+            int k = j + kl
+            while k < closeAbs and (text[k] == " " or text[k] == "\t" or text[k] == "\n") {
+                k = k + 1
+            }
+            if k < closeAbs and text[k] == ":" {
+                int v = k + 1
+                while v < closeAbs and (text[v] == " " or text[v] == "\t" or text[v] == "\n") {
+                    v = v + 1
+                }
+                if v >= closeAbs { return [] }
+                if text[v] == "\"" {
+                    int e = v + 1
+                    while e < closeAbs {
+                        if text[e] == "\\" { e = e + 2; continue }
+                        if text[e] == "\"" { break }
+                        e = e + 1
+                    }
+                    if e < closeAbs { return [v + 1, e] }
+                    return []
+                }
+                int e = v
+                while e < closeAbs {
+                    string vc = text[e]
+                    if vc == "," or vc == "}" or vc == ")" { break }
+                    e = e + 1
+                }
+                int last = e - 1
+                while last >= v and (text[last] == " " or text[last] == "\t"
+                                     or text[last] == "\n") {
+                    last = last - 1
+                }
+                return [v, last + 1]
+            }
+        }
+        j = j + 1
+    }
+    return []
+}
+
+// 给编辑器用：返回 [l1, c1, l2, c2]（替换 [l1,c1]~[l2,c2] 这个值）；找不到 ⇒ []
+export func locate_prop(string text, int nodeLine, string key): Array[int] {
+    var r = _prop_range(text, nodeLine, key)
+    if r.len() < 2 { return [] }
+    Array[string] lines = text.lines()
+    Array[int] starts = _line_starts(lines)
+    var a = _abs_to_line_col(starts, lines, r[0])
+    var b = _abs_to_line_col(starts, lines, r[1])
+    return [a[0], a[1], b[0], b[1]]
+}
+
 // 把一次调用（可能跨多行）拼成一段文本：从 openPos 的左括号起配平括号，最多看 20 行。
 //   用途：opts 常写成多行（`createLabel({\n text: "…"`）⇒ 只在同一行找 text 会漏。
 func _call_span(Array[string] lines, int li, int openPos): string {

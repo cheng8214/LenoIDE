@@ -3,7 +3,7 @@
 // 约定：ui/*.leno 里的 build_xxx(app) 负责创建控件并写回这里；
 //       app/app_actions.leno 只通过这里的引用改状态，不创建控件。
 import "SDL3" as SDL3
-use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel, MenuBar, VBox)
+use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel, MenuBar, VBox, ScrollView)
 
 export struct IdeApp {
     Window win
@@ -39,7 +39,8 @@ export struct IdeApp {
     Label sideTitle
     TabControl sideTabs             // 右侧面板页签：属性 / 引用 / AI 助手
     TreeView sideTree               // 属性页：控件树
-    Label sideProps                 // 属性页：选中控件的属性（只读多行文本）
+    ScrollView sideProps            // 属性页：选中控件的属性表单（可滚动）
+    VBox sidePropsBox               // 属性表单内容（每次选中重建）
     TreeView refsTree               // 引用页：查找引用结果（点击跳转）
 
     bool wantQuit = false

@@ -58,7 +58,10 @@ export func build(IdeApp app) {
     app.inner.set_first(app.mid)
     app.inner.set_second(side.build_side(app))
     // 切换 / 打开 / 关闭标签后刷新右侧控件树（editor 只暴露钩子，避免反向 import 成环）
-    editor.on_tab_changed(func(IdeApp a, int idx) { side.refresh_widget_tree(a) })
+    editor.on_tab_changed(func(IdeApp a, int idx) {
+        side.clear_props(a)
+        side.refresh_widget_tree(a)
+    })
     // 引用页点条目 ⇒ 打开文件并跳到那一行
     app.refsTree.on_click(func(int id) { act.open_ref(app, id) })
     // 编辑器右键菜单里的 LSP 动作
