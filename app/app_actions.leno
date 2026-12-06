@@ -254,6 +254,17 @@ export func run(IdeApp app) {
     string path = editor.active_path(app)
     if path == "" { app.set_status("没有打开的文件"); return }
 
+    // ★ 2026-12-06：运行前**自动保存当前文件** —— 否则跑的是磁盘上的旧内容，
+    //   改了代码点运行却看不到效果（用户实测）。保存失败就不跑，避免"跑的到底是哪版"。
+    if app.activeTab >= 0 and app.activeTab < app.tabDirty.len() and app.tabDirty[app.activeTab] {
+        save(app)
+        if app.activeTab < app.tabDirty.len() and app.tabDirty[app.activeTab] {
+            app.set_status("自动保存失败，已取消运行")
+            return
+        }
+        app.set_status("已自动保存，准备运行…")
+    }
+
     g_runSeq = g_runSeq + 1
     string tag = "lenoide_run_" + _str(_pid()) + "_" + _str(g_runSeq)
     string tmp = _tmpdir()
