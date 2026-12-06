@@ -89,6 +89,8 @@ export func build_title(IdeApp app) {
     mb.addItem(mRun, {label: "运行", id: "run", shortcut: "F5", image: th.icon_path("run")})
     mb.addItem(mRun, {label: "调试", id: "debug", shortcut: "F9", image: th.icon_path("debug")})
     mb.addSeparator(mRun)
+    mb.addItem(mRun, {label: "检查代码（LSP）", id: "lsp_check", image: th.icon_path("search")})
+    mb.addSeparator(mRun)
     mb.addItem(mRun, {label: "停止", id: "stop", image: th.icon_path("stop")})
 
     var mHelp = mb.addMenu("帮助")

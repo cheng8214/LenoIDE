@@ -1,0 +1,291 @@
+// lsp/client.leno —— Leno LSP 客户端（2026-12-06）
+//
+// 传输方式：`leno_lsp.exe` 只支持 stdio（`--port` 还没实现，实测报
+//   "TCP mode not yet implemented"），而 Leno 的 Sys 模块目前**没有管道 API**
+//   （只有 `_spawn` 异步拉起 + `_exec` 阻塞取输出）。所以这里走"一次性会话"：
+//     ① 把 initialize / initialized / didOpen 三条请求按 LSP 帧格式写进 req 文件
+//     ② `cmd /c "leno_lsp.exe < req > res"` 异步拉起（与"运行"同一套 `_spawn` 模式，
+//        不阻塞界面），stdin 读到 EOF 后服务端自己退出
+//     ③ 每 120ms 轮询 res 文件，解析 `textDocument/publishDiagnostics`
+//   好处：零框架改动、不阻塞 UI；代价：每次是"检查一次"而不是常驻会话
+//   （等 Sys 补上管道 / 服务端实现 TCP 后，把这一层换掉即可，上层 API 不用动）。
+import dirs
+import files
+import jsons
+import strings
+import times
+import "SDL3" as SDL3
+use SDL3.(Edit, EditDecoration)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+
+// 一条诊断（行列 0 起，和 LSP 一致）
+export struct LspDiag {
+    int line = 0
+    int col = 0
+    int endLine = 0
+    int endCol = 0
+    int severity = 1          // 1 错误 / 2 警告 / 3 信息 / 4 提示
+    string message = ""
+    string code = ""
+}
+
+// 模块级状态（单文件检查，同一时刻只跑一个）
+string g_exe = ""
+string g_root = ""
+string g_uri = ""
+string g_req = ""
+string g_res = ""
+bool g_busy = false
+bool g_pending = false
+string g_pendPath = ""
+int g_handle = -1
+float g_t0 = 0.0
+int g_seq = 0
+Edit? g_chkEd = null
+export Array[LspDiag] g_diags = []
+
+// 可执行文件位置（跟随入口脚本目录：ide.leno 旁边）
+export func exe_path(): string {
+    string base = dirs.dirname(_script())
+    return dirs.join(base, "lsp/win64/leno_lsp.exe")
+}
+
+export func available(): bool {
+    if g_exe == "" { g_exe = exe_path() }
+    return files.exists(g_exe)
+}
+
+export func set_root(string dir) {
+    string r = dirs.abspath(dir)
+    g_root = r.replace("\\", "/")
+}
+
+// 路径 → file URI（LSP 用正斜杠 + 三斜杠）
+func to_uri(string path): string {
+    string p = dirs.abspath(path).replace("\\", "/")
+    return "file:///" + p
+}
+
+// 把 path 的检查结果（诊断）挂到编辑器 + 问题面板
+func apply(IdeApp app, string path) {
+    if g_chkEd is Edit => ed {
+        if app.editor == ed {
+            Array[EditDecoration] ds = []
+            for g_diags to d {
+                var dec = new EditDecoration()
+                dec.line = d.line
+                dec.startCol = d.col
+                dec.endCol = d.endCol
+                if dec.endCol <= dec.startCol { dec.endCol = dec.startCol + 1 }
+                dec.kind = 0
+                if d.severity == 1 { dec.color = #F14C4CFF }
+                else if d.severity == 2 { dec.color = #CCA700FF }
+                else { dec.color = #4FC1FFFF }
+                ds.add(dec)
+            }
+            ed.set_decorations(ds)
+        }
+    }
+    // 问题面板：一条一行，带 文件:行:列
+    string name = dirs.basename(path)
+    int ne = 0
+    int nw = 0
+    string body = ""
+    for g_diags to d {
+        string tag = "错误"
+        if d.severity == 2 { tag = "警告" } else if d.severity == 3 { tag = "信息" }
+        if d.severity == 1 { ne = ne + 1 } else if d.severity == 2 { nw = nw + 1 }
+        body = body + name + ":" + _str(d.line + 1) + ":" + _str(d.col + 1) + "  [" + tag + "]  "
+             + d.message.replace("\n", " ") + "\n"
+    }
+    if g_diags.len() == 0 {
+        app.problemsEdit.set_text("没有检测到问题（" + name + "）")
+    } else {
+        app.problemsEdit.set_text("发现 " + _str(g_diags.len()) + " 个问题（" + name + "）\n\n" + body)
+    }
+    app.problemsEdit.scroll_to_bottom()
+    if g_diags.len() == 0 {
+        app.set_status("诊断：没有发现问题")
+    } else {
+        app.set_status("诊断：" + _str(ne) + " 个错误 / " + _str(nw) + " 个警告")
+    }
+}
+
+// 拆 LSP 帧：Content-Length 头 + 空行 + 正文。返回正文数组（只解析完整帧）
+// ⚠ 必须**全程按字节**算：Content-Length 是字节数，而 Leno 的 slice/len 是字符数 ——
+//   消息里有中文时两者差一截，用字符口径会把正文截断/判定"不完整"，最后一帧都拆不出来
+//   （实测就是这个：res 里有 publishDiagnostics，却解析出 0 条）。
+func split_frames(string body): Array[string] {
+    Array[string] out = []
+    int total = strings.byte_len(body)
+    int pos = 0
+    while pos < total {
+        int i = strings.byte_find(body, "Content-Length:", pos)
+        if i < 0 { break }
+        int eol = strings.byte_find(body, "\r\n", i)
+        if eol < 0 { break }
+        string num = strings.trim(strings.byte_slice(body, i + 15, eol - 1))
+        int len = 0
+        try { len = _int(num) } catch e { break }
+        int b0 = eol + 4                       // 跳过 \r\n\r\n
+        if len <= 0 or b0 + len > total { break }  // 还没写完
+        out.add(strings.byte_slice(body, b0, b0 + len - 1))
+        pos = b0 + len
+    }
+    return out
+}
+
+func parse_diags(string body): Array[LspDiag] {
+    Array[LspDiag] out = []
+    var frames = split_frames(body)
+    for frames to f {
+        if not strings.has(f, "publishDiagnostics") { continue }
+        var j = null
+        try { j = jsons.decode(f) } catch e { continue }
+        if not (j is Dict) { continue }
+        Dict d = j as Dict
+        string uri = ""
+        var p = d.get("params", null)
+        if not (p is Dict) { continue }
+        Dict pp = p as Dict
+        uri = _str(pp.get("uri", ""))
+        if uri != "" and uri != g_uri { continue }
+        var arr = pp.get("diagnostics", [])
+        if not (arr is Array) { continue }
+        for arr to it {
+            if not (it is Dict) { continue }
+            Dict di = it as Dict
+            var dg = new LspDiag()
+            dg.severity = _int(di.get("severity", 1))
+            dg.message = _str(di.get("message", ""))
+            dg.code = _str(di.get("code", ""))
+            var r = di.get("range", null)
+            if r is Dict {
+                Dict rr = r as Dict
+                var s = rr.get("start", null)
+                if s is Dict {
+                    Dict ss = s as Dict
+                    dg.line = _int(ss.get("line", 0))
+                    dg.col = _int(ss.get("character", 0))
+                }
+                var e2 = rr.get("end", null)
+                if e2 is Dict {
+                    Dict ee = e2 as Dict
+                    dg.endLine = _int(ee.get("line", 0))
+                    dg.endCol = _int(ee.get("character", 0))
+                }
+            }
+            if dg.endCol <= dg.col { dg.endCol = dg.col + 1 }
+            out.add(dg)
+        }
+    }
+    return out
+}
+
+// 轮询结果文件；拿到 publishDiagnostics 或超时（3s）就收尾
+func poll(IdeApp app, string path, string name) {
+    if not g_busy { return }
+    string body = ""
+    if g_res != "" and files.exists(g_res) { body = files.read(g_res) }
+    bool got = strings.has(body, "publishDiagnostics")
+    bool timeout = times.ms() - g_t0 > 3000.0
+    if not got and not timeout {
+        app.win.addTimerOnce(120, func() { poll(app, path, name) })
+        return
+    }
+    g_busy = false
+    if g_handle > 0 { _kill(g_handle) }
+    g_handle = -1
+    g_diags = parse_diags(body)
+    if g_req != "" and files.exists(g_req) { files.delete(g_req) }
+    if g_res != "" and files.exists(g_res) { files.delete(g_res) }
+    apply(app, path)
+    if g_pending {
+        g_pending = false
+        var p2 = g_pendPath
+        if p2 != "" { check(app, p2) }
+    }
+}
+
+// 检查一个文件（异步；同一时刻只跑一个，重复调用会合并成"跑完再跑一次"）
+export func check(IdeApp app, string path) {
+    if not available() {
+        app.set_status("LSP 不可用：找不到 " + exe_path())
+        return
+    }
+    if not files.exists(path) { return }
+    if g_busy {
+        g_pending = true
+        g_pendPath = path
+        return
+    }
+    g_seq = g_seq + 1
+    string tag = "lenoide_lsp_" + _str(_pid()) + "_" + _str(g_seq)
+    string tmp = _tmpdir()
+    g_req = dirs.join(tmp, tag + ".req")
+    g_res = dirs.join(tmp, tag + ".res")
+    g_uri = to_uri(path)
+
+    string text = files.read(path)
+    string rootUri = "file:///" + (if g_root == "" then dirs.dirname(path).replace("\\", "/") else g_root)
+
+    // 三条请求（帧格式：Content-Length: N\r\n\r\n{json}）
+    string req = ""
+    Dict init1 = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "processId": _pid(),
+            "rootUri": rootUri,
+            "capabilities": {}
+        }
+    }
+    Dict init2 = {"jsonrpc": "2.0", "method": "initialized", "params": {}}
+    Dict open = {
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": g_uri,
+                "languageId": "leno",
+                "version": 1,
+                "text": text
+            }
+        }
+    }
+    Array[Dict] msgs = [init1, init2, open]
+    for msgs to m {
+        string b = jsons.encode(m)
+        // ⚠ Content-Length 是**字节数**，不是字符数（文件里有中文时两者差很多，
+        //   用 b.len() 会让服务端把 JSON 截断 ⇒ 静默没有诊断）
+        req = req + "Content-Length: " + _str(strings.byte_len(b)) + "\r\n\r\n" + b
+    }
+    files.write(g_req, req)
+
+    string cmd = "\"" + g_exe + "\" < \"" + g_req + "\" > \"" + g_res + "\" 2>&1"
+    // cmd 的引号规则：整个命令再包一层，避免路径里的空格/引号把重定向吃掉
+    int h = _spawn("cmd.exe", "/c \"" + cmd + "\"")
+    if h <= 0 {
+        app.set_status("LSP 启动失败")
+        if files.exists(g_req) { files.delete(g_req) }
+        return
+    }
+    g_handle = h
+    g_busy = true
+    g_t0 = times.ms()
+    g_chkEd = app.editor
+    app.set_status("正在检查 " + dirs.basename(path) + " …")
+    app.win.addTimerOnce(150, func() { poll(app, path, dirs.basename(path)) })
+}
+
+// 收掉进行中的检查（切工程 / 退出时用）
+export func cancel() {
+    if g_handle > 0 { _kill(g_handle) }
+    g_handle = -1
+    g_busy = false
+    g_pending = false
+    if g_req != "" and files.exists(g_req) { files.delete(g_req) }
+    if g_res != "" and files.exists(g_res) { files.delete(g_res) }
+}

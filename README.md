@@ -109,6 +109,20 @@ TitleBar（菜单嵌入）
 现在把对话框状态放回 `IdeApp` struct 也不会错位；当前仍放在 `app_actions.leno` 的模块级
 变量里，只是因为它是**单例**，并不是在规避这个坑。
 
+## LSP（代码诊断，2026-12-06）
+
+`lsp/win64/leno_lsp.exe` 是 Leno 的 language server，这里接了**诊断**这一条链路：
+
+- 打开文件、保存文件后各自动跑一次诊断（异步、不阻塞界面）
+- 结果显示在底部 **问题** 页：`文件:行:列  [错误]  消息`；编辑器里对应范围画
+  红色（错误）/ 黄色（警告）/ 蓝色（信息）**下划线**；状态栏显示「N 个错误 / N 个警告」
+- `运行 → 检查代码（LSP）` 可手动触发，并自动切到「问题」页
+- 传输说明：`leno_lsp.exe` 只支持 stdio（`--port` 尚未实现），而 Leno 的 Sys 目前
+  没有管道 API ⇒ 走"一次性会话"：把 initialize / initialized / didOpen 按 LSP 帧写进
+  请求文件，`cmd /c "exe < req > res"` 异步拉起（与「运行」同一套 `_spawn`），
+  再轮询解析 `publishDiagnostics`。等管道或 TCP 就绪后只换 `lsp/client.leno` 的传输层，
+  上层 API 不用动。
+
 ## 编辑与运行
 
 - 标签标题带 `•` 表示有未保存修改；关闭这种标签会弹确认（取消则不动）
