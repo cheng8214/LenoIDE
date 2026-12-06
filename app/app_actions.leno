@@ -85,6 +85,8 @@ export func open_path(IdeApp app, string path) {
         }
     }
     editor.open_file(app, path, title)
+    // ★ 每个标签是各自的 Edit ⇒ 悬停回调必须挂在"刚打开的这个"实例上
+    app.editor.on_hover_pos(func(int l, int c, float x, float y) { hover_pos(app, l, c, x, y) })
     // 终端还没定过目录 ⇒ 跟着第一次打开的文件走（之后由 cd / 打开工程改）
     if g_termCwd == "" { term_cwd_set(app, dirs.dirname(path)) }
     // 打开后延时跑一次诊断（等控件布局稳定 + 服务端启动）
@@ -281,6 +283,77 @@ func word_prefix_len(string ln, int col): int {
     return n
 }
 
+// ==================== 悬停提示（LSP hover，★ 2026-12-06）====================
+// 鼠标停在代码上 ⇒ 编辑器上报行列（同一字符内微动不重复报）⇒ 停手 350ms 发 hover 请求
+//   ⇒ 响应回来时若鼠标还在同一位置，就弹一个**有归属者的**气泡（owner 版不会被
+//   tipEndMotion 误清，只有这里显式 tipClearEx 才收）。
+const string HOVER_OWNER = "lenoide_lsp_hover"
+int g_hoverSeq = 0
+float g_hoverX = 0.0
+float g_hoverY = 0.0
+
+// 服务端给的是 markdown：气泡里没有富文本 ⇒ 去掉反引号/粗体，丢掉代码块语言标识和分隔线，
+//   连续空行压成一个（否则气泡里一坨空行，信息密度太低）
+func clean_hover_doc(string s): string {
+    var lines = s.split("\n")
+    string out = ""
+    bool lastBlank = false
+    for lines to ln {
+        string t = strings.trim(ln)
+        if t == "leno" or t == "---" or t == "```" or t == "```leno" { continue }
+        bool blank = (t == "")
+        if blank and lastBlank { continue }
+        if out != "" { out = out + "\n" }
+        out = out + t
+        lastBlank = blank
+    }
+    return out
+}
+
+// tooltip 不自动折行 ⇒ 长消息手折
+func wrap_tip(string s, int width): string {
+    if s.len() <= width { return s }
+    string out = ""
+    int n = 0
+    for s.len() to i {
+        string c = s.slice(i, i)
+        if c == "\n" {
+            out = out + c
+            n = 0
+            continue
+        }
+        out = out + c
+        n = n + 1
+        if n >= width {
+            out = out + "\n"
+            n = 0
+        }
+    }
+    return out
+}
+
+export func hover_pos(IdeApp app, int line, int col, float mx, float my) {
+    g_hoverSeq = g_hoverSeq + 1
+    int seq = g_hoverSeq
+    SDL3.tipClearEx(HOVER_OWNER)
+    if line < 0 or not editor.is_text_tab(app) { return }
+    string path = editor.active_path(app)
+    if path == "" { return }
+    g_hoverX = mx
+    g_hoverY = my
+    app.win.addTimerOnce(350, func() {
+        if seq != g_hoverSeq { return }          // 鼠标已经移到别处或离开
+        lsp.request_hover(app, path, line, col, func(string text) {
+            if seq != g_hoverSeq or text == "" { return }
+            string clean = clean_hover_doc(strings.replace(text, "**", ""))
+            string tip = wrap_tip(clean, 60)
+            // 异步响应回来时不一定有 mouse motion ⇒ 显式指定窗口，否则气泡不绘制
+            SDL3.tipSetWindow(app.win.getID())
+            SDL3.tipReportEx(HOVER_OWNER, tip, g_hoverX, g_hoverY)
+        })
+    })
+}
+
 // ==================== 输入时自动补全（★ 2026-12-06）====================
 // 触发：编辑后**停手 120ms**（防抖）⇒ 光标前是 ≥2 个字符的词、或刚打了 `.` 就请求候选。
 //   `Ctrl+Space` 仍可手动拉（那时前缀可以为空，拉全量）。
@@ -321,6 +394,7 @@ export func autocomplete(IdeApp app) {
 // 把应用侧的钩子装上（layout.build 里调一次）
 export func install_hooks(IdeApp app) {
     editor.on_edited(func(IdeApp a, int tab) { autocomplete(a) })
+    app.editor.on_hover_pos(func(int l, int c, float x, float y) { hover_pos(app, l, c, x, y) })
 }
 
 export func complete(IdeApp app) {

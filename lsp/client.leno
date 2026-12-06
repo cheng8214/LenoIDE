@@ -301,6 +301,31 @@ export func request_completion(IdeApp app, string path, int line, int col,
     send_json(m)
 }
 
+// ==================== 悬停请求（★ 2026-12-06）====================
+// 异步：发 textDocument/hover（带自增 id），响应回来按 id 匹配回调。
+// 同时只挂一个 hover 请求（鼠标移动会不断发，后到覆盖先到；旧响应因 id 不匹配被丢弃）。
+int g_hoverId = -1
+var g_hoverCb = func(string text) { }
+
+export func request_hover(IdeApp app, string path, int line, int col, func(string):void cb) {
+    if path == "" or not available() { return }
+    if not ensure_session(app, path) { return }
+    ensure_doc(app, path, false)
+    g_reqId = g_reqId + 1
+    g_hoverId = g_reqId
+    g_hoverCb = cb
+    Dict m = {
+        "jsonrpc": "2.0",
+        "id": g_hoverId,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": {"uri": to_uri(path)},
+            "position": {"line": line, "character": col}
+        }
+    }
+    send_json(m)
+}
+
 // 一帧正文 → 若是 publishDiagnostics 就更新 g_diags（返回 true 表示有更新）
 func handle_frame(string f): bool {
     // ① 补全响应：带我们发的 id 才认（publishDiagnostics 是通知、没有 id）
@@ -326,6 +351,31 @@ func handle_frame(string f): bool {
                 var cb = g_compCb
                 g_compCb = func(Array[Dict] items2) { }
                 cb(items)
+                return false
+            }
+        }
+    }
+    // ② 悬停响应：result.contents = {kind:"markdown", value:"..."}
+    if g_hoverId > 0 and strings.has(f, "\"id\"") {
+        var hj = null
+        try { hj = jsons.decode(f) } catch e { return false }
+        if hj is Dict {
+            Dict hd = hj as Dict
+            if _int(hd.get("id", -1)) == g_hoverId {
+                string hv = ""
+                var res = hd.get("result", null)
+                if res is Dict {
+                    var c = (res as Dict).get("contents", null)
+                    if c is Dict { hv = _str((c as Dict).get("value", "")) }
+                    else { hv = _str(c) }
+                    // 服务端没信息时 result 是 JSON null ⇒ _str 会变成字符串 "null"，
+                    //   不能把它当提示内容弹出去
+                    if hv == "null" { hv = "" }
+                }
+                g_hoverId = -1
+                var cb = g_hoverCb
+                g_hoverCb = func(string s) { }
+                cb(hv)
                 return false
             }
         }
