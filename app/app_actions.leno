@@ -558,6 +558,35 @@ func clean_hover_doc(string s): string {
     return out
 }
 
+// 类别词（LSP 用单独一行给"这是什么"）——统一并到首行，和关键字提示的风格一致：
+//   tip / struct Label? tip / 局部变量 / main.leno:14
+//     ⇒  tip - 局部变量 / struct Label? tip / main.leno:14
+func _is_kind_line(string s): bool {
+    if s == "" or s.len() > 6 { return false }
+    for ["局部变量", "全局变量", "参数", "函数", "常量", "变量", "类型", "结构体",
+         "字段", "方法", "模块", "关键字", "返回值", "枚举", "别名", "匿名函数", "宏"] to k {
+        if s == k { return true }
+    }
+    return false
+}
+
+func format_hover(string clean): string {
+    var ls = clean.lines()
+    if ls.len() < 2 { return clean }
+    int ki = -1
+    for ls.len() to i {
+        if i == 0 { continue }
+        if _is_kind_line(ls[i]) { ki = i; break }
+    }
+    if ki < 0 { return clean }
+    var out = ls[0] + " - " + ls[ki]
+    for ls.len() to i {
+        if i == 0 or i == ki { continue }
+        out = out + "\n" + ls[i]
+    }
+    return out
+}
+
 // tooltip 不自动折行 ⇒ 长消息手折
 func wrap_tip(string s, int width): string {
     if s.len() <= width { return s }
@@ -593,7 +622,7 @@ export func hover_pos(IdeApp app, int line, int col, float mx, float my) {
         if seq != g_hoverSeq { return }          // 鼠标已经移到别处或离开
         lsp.request_hover(app, path, line, col, func(string text) {
             if seq != g_hoverSeq or text == "" { return }
-            string clean = clean_hover_doc(strings.replace(text, "**", ""))
+            string clean = format_hover(clean_hover_doc(strings.replace(text, "**", "")))
             string tip = wrap_tip(clean, 60)
             // ★ 2026-12-06：悬停内容按 Leno 语法上色（关键字/类型/函数/字符串各用各的），
             //   不再是整块灰色文字 —— 参数、返回类型一眼能分清。
