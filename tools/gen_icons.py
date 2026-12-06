@@ -401,6 +401,43 @@ def i_delete():
     line(b, 20, 12, 28, 12, 2.5, c)   # 提手
     return b
 
+def i_new_file():
+    """资源管理器工具栏：新建文件（带折角的纸张 + 加号）。"""
+    b = blank()
+    c = (75, 85, 99, 255)
+    line(b, 11, 7, 27, 7, 2.6, c)
+    line(b, 11, 7, 11, 39, 2.6, c)
+    line(b, 11, 39, 27, 39, 2.6, c)
+    line(b, 27, 39, 27, 15, 2.6, c)
+    line(b, 27, 15, 19, 15, 2.6, c)
+    line(b, 19, 15, 19, 7, 2.6, c)
+    line(b, 17, 25, 29, 25, 2.0, (37, 99, 235, 255))
+    line(b, 23, 19, 23, 31, 2.0, (37, 99, 235, 255))
+    return b
+
+def i_new_folder():
+    """资源管理器工具栏：新建文件夹（文件夹 + 加号）。"""
+    b = blank()
+    c = (75, 85, 99, 255)
+    line(b, 7, 13, 19, 13, 2.6, c)
+    line(b, 19, 13, 22, 18, 2.6, c)
+    line(b, 39, 18, 39, 37, 2.6, c)
+    line(b, 22, 18, 39, 18, 2.6, c)
+    line(b, 7, 13, 7, 37, 2.6, c)
+    line(b, 7, 37, 39, 37, 2.6, c)
+    line(b, 17, 27, 29, 27, 2.0, (37, 99, 235, 255))
+    line(b, 23, 21, 23, 33, 2.0, (37, 99, 235, 255))
+    return b
+
+def i_refresh():
+    """资源管理器工具栏：刷新（环形箭头）。"""
+    b = blank()
+    c = (75, 85, 99, 255)
+    circle(b, 24, 24, 13, 2.6, c)
+    line(b, 34, 14, 36, 21, 2.6, c)
+    line(b, 36, 21, 29, 19, 2.6, c)
+    return b
+
 print('生成 LenoIDE 图标到', os.path.abspath(OUT))
 icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('run', i_run), ('build', i_build), ('search', i_search), ('git', i_git),
@@ -418,6 +455,7 @@ icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('stop', i_stop), ('about', i_about),
          ('fold', i_fold), ('unfold', i_unfold),
          ('error', i_error), ('warning', i_warning),
-         ('cut', i_cut), ('rename', i_rename), ('delete', i_delete)]
+         ('cut', i_cut), ('rename', i_rename), ('delete', i_delete),
+         ('new_file', i_new_file), ('new_folder', i_new_folder), ('refresh', i_refresh)]
 for name, fn in icons:
     save(fn(), name)

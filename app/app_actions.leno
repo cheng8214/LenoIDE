@@ -1035,6 +1035,25 @@ func ctx_rebuild_tree(IdeApp app) {
 }
 
 export func explorer_context(IdeApp app, int id, float mx, float my) {
+    // ★ 空白处右击（id = -1）：给"新建文件 / 新建文件夹 / 刷新 / 粘贴"，
+    //   目标是工程根目录（框架现在会把空白处右键也上报，见 sdl_treeview）
+    var mb0 = app.explorer.get_context_menu()
+    if mb0 is MenuBar => bar0 {
+        int h0 = app.explorer.get_context_handle()
+        if id < 0 {
+            g_ctxPath = ""
+            g_ctxIsDir = true
+            bar0.clearContextItems(h0)
+            bar0.addContextItem(h0, {"label": "新建文件", "id": "ctx_new_file", "image": th.icon_path("new_file")})
+            bar0.addContextItem(h0, {"label": "新建文件夹", "id": "ctx_new_folder", "image": th.icon_path("new_folder")})
+            bar0.addContextItem(h0, {"label": "刷新", "id": "ctx_refresh", "image": th.icon_path("refresh")})
+            if g_clipPath != "" {
+                bar0.addContextSeparator(h0)
+                bar0.addContextItem(h0, {"label": "粘贴到工程根目录", "id": "ctx_paste", "image": th.icon_path("paste")})
+            }
+            return
+        }
+    }
     var n = app.explorer.get_node(id)
     if n.id < 0 { return }
     string p = _str(n.data.get("path", ""))
@@ -1050,6 +1069,10 @@ export func explorer_context(IdeApp app, int id, float mx, float my) {
     if mb is MenuBar => bar {
         int h = app.explorer.get_context_handle()
         bar.clearContextItems(h)          // ★ 每次弹出前重建：文件/文件夹两套菜单
+        // ---- 新建（落在选中项所在目录 / 工程根）----
+        bar.addContextItem(h, {"label": "新建文件", "id": "ctx_new_file", "image": th.icon_path("new_file")})
+        bar.addContextItem(h, {"label": "新建文件夹", "id": "ctx_new_folder", "image": th.icon_path("new_folder")})
+        bar.addContextSeparator(h)
         // ---- 打开类 ----
         bar.addContextItem(h, {"label": "在侧边打开", "id": "ctx_side", "image": th.icon_path("panel_right")})
         bar.addContextItem(h, {"label": "在文件资源管理器中打开", "id": "ctx_reveal", "image": th.icon_path("open")})
@@ -1115,7 +1138,43 @@ func copy_dir_rec(string src, string dst) {
     }
 }
 
+// ---- 新建文件 / 文件夹 / 刷新 ----
+// 工具栏按钮用工程根；右键菜单用 g_ctxPath（选中项目录，空白时为工程根）
+func explorer_make_file(IdeApp app, string dir) {
+    if dir == "" { app.set_status("请先打开工程"); return }
+    inputbox.ask(app, "新建文件", "new.leno", func(string name) {
+        string np = dirs.join(dir, name)
+        if dirs.exists(np) { app.set_status("已存在: " + name); return }
+        files.write(np, "")
+        ctx_rebuild_tree(app)
+        open_path(app, np)
+        app.set_status("已新建文件: " + name)
+    })
+}
+
+func explorer_make_folder(IdeApp app, string dir) {
+    if dir == "" { app.set_status("请先打开工程"); return }
+    inputbox.ask(app, "新建文件夹", "new_folder", func(string name) {
+        string np = dirs.join(dir, name)
+        if dirs.exists(np) { app.set_status("已存在: " + name); return }
+        dirs.mkdir(np)
+        ctx_rebuild_tree(app)
+        app.set_status("已新建文件夹: " + name)
+    })
+}
+
+export func explorer_new_file(IdeApp app) { explorer_make_file(app, g_projectRoot) }
+export func explorer_new_folder(IdeApp app) { explorer_make_folder(app, g_projectRoot) }
+export func explorer_refresh(IdeApp app) {
+    ctx_rebuild_tree(app)
+    app.set_status("资源管理器已刷新")
+}
+
 export func explorer_context_action(IdeApp app, string id) {
+    string dir = if g_ctxIsDir and g_ctxPath != "" then g_ctxPath else g_projectRoot
+    if id == "ctx_new_file" { explorer_make_file(app, dir); return }
+    if id == "ctx_new_folder" { explorer_make_folder(app, dir); return }
+    if id == "ctx_refresh" { explorer_refresh(app); return }
     string p = g_ctxPath
     if p == "" { return }
     if id == "ctx_side" {
@@ -1143,7 +1202,8 @@ export func explorer_context_action(IdeApp app, string id) {
     }
     if id == "ctx_paste" {
         if g_clipPath == "" or not dirs.exists(g_clipPath) { return }
-        string dst = dirs.join(g_ctxPath, dirs.basename(g_clipPath))
+        string targetDir = if g_ctxPath != "" then g_ctxPath else g_projectRoot
+        string dst = dirs.join(targetDir, dirs.basename(g_clipPath))
         if dst == g_clipPath { app.set_status("不能粘贴到自身"); return }
         if dirs.exists(dst) {
             app.set_status("目标已存在: " + dirs.basename(dst))
@@ -1157,7 +1217,7 @@ export func explorer_context_action(IdeApp app, string id) {
         }
         g_clipPath = ""
         ctx_rebuild_tree(app)
-        app.set_status("已粘贴到: " + g_ctxPath)
+        app.set_status("已粘贴到: " + targetDir)
         return
     }
     if id == "ctx_copy_path" {

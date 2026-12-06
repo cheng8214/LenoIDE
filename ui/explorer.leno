@@ -1,19 +1,35 @@
 // ui/explorer.leno —— 工程资源管理器（左栏）
 // 启动时为空（没有假工程）；「新建 / 打开工程」后由 app_actions 灌入真实目录树。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, TreeView, Label, MenuBar)
+use SDL3.(VBox, HBox, TreeView, Label, MenuBar, Button)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
 import "theme.leno" as th
 
+// 标题右侧的小图标按钮（工具栏同款做法）
+func toolBtn(string ico, string tip, func():void cb): Button {
+    // ⚠ 按钮和图标都要够大：22px 按钮 + 15px 图标时用户反馈"图标太小根本看不到" ⇒ 34/24
+    var b = SDL3.createButton({
+        text: "", w: 34, h: 34, image_path: th.icon_path(ico), image_size: 24,
+        image_tint: th.ICON_FG, bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
+        border: false, shadow: false, radius: 4, tip: tip
+    })
+    b.on_click(cb)
+    return b
+}
+
 export func build_explorer(IdeApp app): VBox {
     var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
 
-    var head = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 6})
+    var head = SDL3.createHBox({pad_x: 12, pad_y: 5, spacing: 4})
     head.add(SDL3.createLabel({text: "资源管理器", font_size: th.FS_SMALL,
                                text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
-    vb.add(head, {basis: 32, shrink: 0, align: 3})
+    // ★ 2026-12-06：标题右侧三个小按钮（新建文件 / 新建文件夹 / 刷新）
+    head.add(toolBtn("new_file", "新建文件", func() { act.explorer_new_file(app) }), {basis: 34, shrink: 0})
+    head.add(toolBtn("new_folder", "新建文件夹", func() { act.explorer_new_folder(app) }), {basis: 34, shrink: 0})
+    head.add(toolBtn("refresh", "刷新资源管理器", func() { act.explorer_refresh(app) }), {basis: 34, shrink: 0})
+    vb.add(head, {basis: 44, shrink: 0, align: 3})
 
     app.explorer = SDL3.createTreeView({
         font_size: 14.0,
