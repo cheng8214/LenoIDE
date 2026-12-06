@@ -59,6 +59,7 @@ export func build_editor(IdeApp app): TabControl {
     app.tabDirty = []
     app.tabText = []
     app.tabCrlf = []
+    g_savedText = []
 
     app.tabs.on_change(func(int idx) {
         app.activeTab = idx
@@ -94,6 +95,7 @@ export func close_tab_now(IdeApp app, int idx) {
     if idx < app.tabDirty.len() { app.tabDirty.remove(idx) }
     if idx < app.tabText.len() { app.tabText.remove(idx) }
     if idx < app.tabCrlf.len() { app.tabCrlf.remove(idx) }
+    if idx < g_savedText.len() { g_savedText.remove(idx) }
     if idx < app.editors.len() { app.editors.remove(idx) }
     app.tabs.removePage(idx)
     app.activeTab = app.tabs.get_active()
@@ -164,6 +166,7 @@ export func add_view_page(IdeApp app, string title, string path, VBox page) {
     app.tabDirty.add(false)
     app.tabText.add(false)
     app.tabCrlf.add(false)
+    g_savedText.add("")     // 非文本页不参与脏判断，占位保持下标对齐
     int idx = app.tabs.addPage(title)
     app.tabs.set_tab_icon(idx, th.file_icon(path))
     app.tabs.setPageLayout(idx, page)
@@ -251,6 +254,7 @@ export func open_file(IdeApp app, string path, string title) {
     app.tabDirty.add(false)
     app.tabText.add(true)
     app.tabCrlf.add(crlf)
+    g_savedText.add(content)    // 打开时的快照；撤销回这个文本就自动清脏
     // 编辑后打脏标记（标签标题带 •，关闭时确认）
     e.on_change(func() { mark_dirty(app, e) })
     // 折叠状态变化 → 状态栏（键盘 Ctrl+Shift+[ / ] 也走这里，应用不用自己盯）
@@ -286,28 +290,47 @@ export func open_file(IdeApp app, string path, string title) {
     g_onTabChanged(app, idx)
 }
 
-// 编辑器内容变化：按对象身份找到对应标签，打脏标记 + 标题加 •（保存后由 mark_saved 清掉）
+// ★ 2026-12-06：每个标签"打开时 / 上次保存时"的文本快照，与 app.editors 平行。
+//   为什么不放 IdeApp：跨模块 struct 字段增删容易错位（g_newDialog 就是因此放模块级）。
+//   为什么需要：on_change 在撤销时也会触发；只置脏不比对，撤销回原文仍被当未保存，
+//   用户实测"撤销到一模一样，关闭还问是否保存"。现在每次 change 都对快照做一次文本对账。
+Array[string] g_savedText = []
+
+// 编辑器内容变化：先和快照比对（撤销回原文 ⇒ 清脏），不一致才打脏标记 + 标题加 •
 export func mark_dirty(IdeApp app, Edit ed) {
     for app.editors.len() to i {
         if app.editors[i] == ed {
-            if i < app.tabDirty.len() and not app.tabDirty[i] {
-                app.tabDirty[i] = true
-                app.tabs.set_title(i, app.tabNames[i] + " •")
+            string now = ed.get_text()
+            string base = if i < g_savedText.len() then g_savedText[i] else ""
+            if now == base {
+                if i < app.tabDirty.len() and app.tabDirty[i] {
+                    app.tabDirty[i] = false
+                    if i < app.tabNames.len() { app.tabs.set_title(i, app.tabNames[i]) }
+                    app.set_status("已撤销到保存状态 · " + app.tabNames[i])
+                }
+            } else {
+                if i < app.tabDirty.len() and not app.tabDirty[i] {
+                    app.tabDirty[i] = true
+                    if i < app.tabNames.len() { app.tabs.set_title(i, app.tabNames[i] + " •") }
+                }
+                if i < app.tabNames.len() { app.set_status("已修改 · " + app.tabNames[i]) }
             }
-            if i < app.tabNames.len() { app.set_status("已修改 · " + app.tabNames[i]) }
             // ★ 2026-12-06：**未保存也跑诊断**（lsp.schedule 内部 800ms 防抖，一轮击键只拉起一次；
             //   check 取的是编辑器内存文本，不是磁盘旧内容）
             if i < app.tabPaths.len() { lsp.schedule(app, app.tabPaths[i]) }
-            // 输入时自动补全（钩子默认空实现；应用注入后才生效）
+            // 输入时自动补全 / 自动保存排队（钩子默认空实现；应用注入后才生效）
             g_onEdited(app, i)
             return
         }
     }
 }
 
-// 保存成功后：清脏标记 + 标题去掉 •
+// 保存成功后：刷新快照（之后撤销回本次保存的内容也算干净）+ 清脏标记 + 标题去掉 •
 export func mark_saved(IdeApp app, int idx) {
     if idx < 0 or idx >= app.tabDirty.len() { return }
+    if idx < app.editors.len() and idx < g_savedText.len() {
+        g_savedText[idx] = app.editors[idx].get_text()
+    }
     app.tabDirty[idx] = false
     app.tabs.set_title(idx, app.tabNames[idx])
 }

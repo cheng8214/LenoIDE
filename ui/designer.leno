@@ -1605,6 +1605,15 @@ func _build_bind_dialog(IdeApp app) {
     var info = SDL3.createLabel({text: "", font_size: 12.5, text_color: th.MUTED})
     vb.add(info, {basis: 22, shrink: 0, align: 0})
 
+    // ★ 2026-12-06：两棵树都补标题。实测用户双击 Button 后看到右边有 on_ctrl4_text，
+    //   以为"Edit 的事件跑进来了"——右边其实是代码里已有的 handler 名，不是控件事件。
+    var hdr = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 10})
+    hdr.add(SDL3.createLabel({text: "事件（这个控件支持）", font_size: 12.0,
+                              text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
+    hdr.add(SDL3.createLabel({text: "已有 handler（代码里可复用，不是事件）", font_size: 12.0,
+                              text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
+    vb.add(hdr, {basis: 18, shrink: 0, align: 0})
+
     var cols = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 10})
     var evTree = SDL3.createTreeView({
         font_size: 13.0, item_h: 26, indent: 12, show_lines: false,
