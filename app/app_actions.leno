@@ -1173,6 +1173,9 @@ func begin_inline_new(IdeApp app, string dir, int parentId, bool isFolder) {
     // ⚠ 推迟 1ms 再进编辑：按钮/菜单是在 mouse down 里回调的，这一条事件还会继续广播给树；
     //   若同步进入编辑态，树会把它当成"点了编辑框外面"⇒ 立刻提交（空名 = 取消）。
     //   与 focus_term 的 1ms 推迟同因（见上面注释）。
+    // ★ 2026-12-06：键盘现在只投焦点控件 ⇒ 先把窗口焦点交回树（点的是工具栏按钮时焦点还在按钮上），
+    //   否则行内 Edit 拿不到 Enter/文字（颜色上看着在编辑，实际打不进去）。
+    app.win.focus_widget(app.explorer)
     app.win.addTimerOnce(1, func() {
         if not app.explorer.begin_rename(nid) {
             // 这一拍里树被重建/节点没了（如切工程）⇒ 占位行作废
@@ -1317,7 +1320,9 @@ export func explorer_context_action(IdeApp app, string id) {
         if g_ctxNodeId < 0 { return }
         g_editMode = 1
         int rid = g_ctxNodeId
-        // 同 begin_inline_new：推迟 1ms，避开"这条 mouse down 还会广播给树"⇒ 立刻被判成点外面
+        // 同 begin_inline_new：推迟 1ms，避开"这条 mouse down 还会广播给树"⇒ 立刻被判成点外面；
+        // 键盘只投焦点控件 ⇒ 焦点先交回树，行内 Edit 才收得到输入
+        app.win.focus_widget(app.explorer)
         app.win.addTimerOnce(1, func() {
             if not app.explorer.begin_rename(rid) { g_editMode = 0 }
         })
