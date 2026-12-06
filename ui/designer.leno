@@ -1758,10 +1758,14 @@ func ui_key_default(string k): string {
     if k == "style" { return "primary" }
     if k == "placeholder" { return "请输入" }
     if k == "url" { return "https://" }
-    if k == "bg" or k == "bg_color" { return "#FFFFFFFF" }
-    if k == "text_color" { return "#FF202020" }
-    if k == "border_color" { return "#FFD0D5DD" }
-    if k == "hover_color" { return "#FFF0F4FB" }
+    // ⚠ 颜色串一律写 **RRGGBB(AA)**（alpha 在最后）—— 写成 "#FF202020" 会被当成
+    //   r=FF g=20 b=20 a=20（近透明的粉红），那是 highlight.leno 的 AARRGGBB 口径，别混。
+    if k == "bg" { return "#FFFFFF" }
+    if k == "bg_color" { return "#FFFFFF" }
+    if k == "text_color" { return "#202020" }
+    if k == "border_color" { return "#D0D5DD" }
+    if k == "hover_color" { return "#F0F4FB" }
+    if ui_key_is_color(k) { return "#2F6FED" }   // 其余颜色先用主题强调色当起点
     return "默认"
 }
 
@@ -1891,9 +1895,42 @@ export func ui_select(int idx) {
     SDL3.requestRedraw()
 }
 
-// 一行「中文名 + 控件」：布尔/枚举一律**下拉**（不用人打字），其余自由输入
-// ph 非空 ⇒ 该属性还没写进 .ui：下拉多一项「默认」，输入框用灰字显示默认值。
-// 选「默认」（或把 style 改回空）⇒ 把键从 .ui 里删掉。
+// 颜色属性：`bg` 和所有 `*_color`（bg_color / text_color / hover_color / sel_color …）
+func ui_key_is_color(string k): bool {
+    if k == "bg" or k == "color" { return true }
+    return k.ends_with("_color")
+}
+
+// Color（内部 ARGB）→ .ui 里的写法 "#RRGGBB" / "#RRGGBBAA"
+// ⚠ 口径：框架 parse_color 与设计器 _hex 都按 **RRGGBBAA**（alpha 在最后），
+//   和 highlight.leno 里 AARRGGBB 那套不是一个口径，别混。
+func _hex2(int v): string {
+    string d = "0123456789ABCDEF"
+    return d[(v >> 4) & 15] + d[v & 15]
+}
+
+export func ui_color_text(Color c): string {
+    int a = (c >> 24) & 255
+    int r = (c >> 16) & 255
+    int g = (c >> 8) & 255
+    int b = c & 255
+    string s = "#" + _hex2(r) + _hex2(g) + _hex2(b)
+    if a != 255 { s = s + _hex2(a) }
+    return s
+}
+
+// 色块上的文字颜色：浅底用深字、深底用白字（否则十六进制值看不清）
+func _contrast_text(Color c): Color {
+    int r = (c >> 16) & 255
+    int g = (c >> 8) & 255
+    int b = c & 255
+    int y = (r * 299 + g * 587 + b * 114) / 1000
+    if y > 150 { return #202020FF }
+    return #FFFFFFFF
+}
+
+// 一行「中文名 + 控件」：布尔/枚举一律**下拉**（不用人打字），颜色**点开调色板**，
+// 其余自由输入。ph 非空 ⇒ 该属性还没写进 .ui（下拉多一项「默认」，输入框灰字，色块写"默认"）。
 func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
     int rowIdx = idx
     string rowKey = key
@@ -1902,7 +1939,28 @@ func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
     row.add(SDL3.createLabel({text: ui_prop_label(key), font_size: 12.0,
                               text_color: th.MUTED}), {basis: 64, shrink: 0, align: 3})
     var choices = ui_key_choices(key)
-    if choices.len() > 0 {
+    if ui_key_is_color(key) {
+        // 色块本身就是按钮：点一下弹框架自带的调色板（SDL3.pickColor，自带常用色板 + RGBA 滑杆）
+        bool absentC = ph != ""
+        Color cur = _hex(if absentC then ui_key_default(key) else shown, #FFFFFFFF)
+        var sw = SDL3.createButton({
+            text: if absentC then "默认" else shown, h: 24, font_size: 11.0,
+            bg_color: cur, text_color: _contrast_text(cur),
+            hover_color: th.ACCENT_SOFT, border_color: th.LINE,
+            radius: 4, shadow: false
+        })
+        sw.on_click(func() {
+            // 贴着色块弹出（优先弹在它左侧，放不下由浮层自己夹回窗口内）——
+            // 不是居中卡片、更不是新开 OS 窗口（用户："用浮层弹出颜色选取"）
+            SDL3.pickColorOverlay(app.win,
+                {color: cur, title: "选择「" + ui_prop_label(rowKey) + "」",
+                 at_x: sw.get_x() - 400.0, at_y: sw.get_y() - 140.0},
+                func(Color picked) {
+                    ui_set_field(app, rowIdx, rowKey, ui_color_text(picked))
+                })
+        })
+        row.add(sw, {grow: 1, shrink: 1, align: 3})
+    } eif choices.len() > 0 {
         // 下拉：vals 是真正写进 .ui 的值，labels 是给人看的中文
         bool absent = ph != ""
         bool has_empty = false
@@ -1965,7 +2023,7 @@ func _ui_form(IdeApp app, int idx) {
         all = ui_allowed_keys(nd.typ)
     }
     app.sidePropsBox.add(SDL3.createLabel({
-        text: "灰字=默认值；回车或失焦生效", font_size: 11.0, text_color: th.DIM
+        text: "灰字=默认；点色块调色；回车/失焦生效", font_size: 11.0, text_color: th.DIM
     }), {basis: 16, shrink: 0, align: 3})
 
     // 几何四项排最前（最常改），其余按键表顺序
