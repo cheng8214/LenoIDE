@@ -188,7 +188,8 @@ func _opt_value(string s, string key): string {
 // 一次调用的属性摘要（多行文本）；顺序固定，只列出现的键
 func _props(string span): string {
     Array[string] keys = ["text", "title", "placeholder", "x", "y", "w", "h",
-                          "align", "font_size", "bg_color", "border_color", "radius"]
+                          "align", "font_size", "bg_color", "border_color", "radius",
+                          "spacing", "pad_x", "pad_y"]
     Array[string] out = []
     for keys to key {
         string v = _opt_value(span, key)

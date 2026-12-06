@@ -23,6 +23,9 @@ func prop_label(string key): string {
     if key == "bg_color" { return "背景色" }
     if key == "border_color" { return "边框色" }
     if key == "radius" { return "圆角" }
+    if key == "spacing" { return "间距" }
+    if key == "pad_x" { return "内边距X" }
+    if key == "pad_y" { return "内边距Y" }
     return key
 }
 
@@ -65,6 +68,9 @@ func allowed_keys(string typ): Array[string] {
         return ["x", "y", "w", "h"]
     }
     if typ == "Window" { return ["title", "x", "y", "w", "h"] }
+    if typ == "HBox" or typ == "VBox" or typ == "GridLayout" {
+        return ["spacing", "pad_x", "pad_y"]
+    }
     return []
 }
 
@@ -232,6 +238,12 @@ func build_prop_form(IdeApp app, Dict d) {
         app.sidePropsBox.add(addRow, {basis: 26, shrink: 0, align: 3})
     }
     app.sideProps.set_scroll(0.0, 0.0)
+}
+
+// 设计器等其他面板也能复用属性表单（传的 Dict 与控件树 data 同构）
+export func show_widget_data(IdeApp app, Dict d) {
+    if _str(d.get("kind", "")) != "widget" { return }
+    build_prop_form(app, d)
 }
 
 // 控件树里点一个节点 ⇒ 下方属性表单显示可编辑属性，同时光标跳到源码那一行

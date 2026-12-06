@@ -32,7 +32,7 @@ export struct Settings {
     bool curLine = true
     bool colorSwatches = true
     bool autoSave = false        // 编辑停手后自动保存
-    int bottomTab = 0            // 底部页签：0 终端 / 1 日志 / 2 问题
+    int bottomTab = 0            // 底部页签：0 终端 / 1 日志 / 2 问题 / 3 设计器
     int winW = 1440
     int winH = 880
     Array[string] recent = []    // 最近打开的工程根目录（最新在前）

@@ -1,0 +1,567 @@
+// ui/designer.leno —— 底部「设计器」页：窗口预览 + 拖动控件改 x/y（★ 2026-12-06）
+//
+// 口径（第一版）：
+//   · 读当前文本标签，用 data/widget_tree 的解析结果画"窗口预览"（不执行源码）
+//   · 有 x/y/w/h 的控件按源码坐标画；HBox/VBox 的子控件按 pad/spacing 做一版近似排版
+//   · 点预览里的控件 ⇒ 右侧属性表单同步选中；拖非容器控件 ⇒ 松手后把 x/y 写回源码
+//   · 编辑器文本一变（打字 / 属性编辑）⇒ 下一帧自动重解析，预览跟着更新
+import "SDL3" as SDL3
+use SDL3.(VBox, HBox, Label, Button, Canvas, Font, Renderer)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../data/widget_tree.leno" as wt
+import "side_panel.leno" as side
+import "theme.leno" as th
+
+const float DESIGNER_WINDOW_W = 800.0
+const float DESIGNER_WINDOW_H = 600.0
+
+struct DNode {
+    int line = 0
+    int depth = 0
+    string typ = ""
+    string name = ""
+    string text = ""
+    string props = ""
+    float x = 0.0
+    float y = 0.0
+    float w = 0.0
+    float h = 0.0
+    bool container = false
+}
+
+Array[DNode] g_nodes = []
+string g_text = ""
+string g_title = "窗口"
+float g_winW = DESIGNER_WINDOW_W
+float g_winH = DESIGNER_WINDOW_H
+int g_sel = -1
+
+// 绘制期算出的画布变换（鼠标换算也用这份）
+float g_scale = 1.0
+float g_ox = 0.0
+float g_oy = 0.0
+float g_canvasX = 0.0
+float g_canvasY = 0.0
+
+// 拖拽
+int g_dragIdx = -1
+bool g_dragMoved = false
+float g_downX = 0.0
+float g_downY = 0.0
+float g_origX = 0.0
+float g_origY = 0.0
+
+Font? g_font = null
+
+// ==================== 解析 / 排版 ====================
+
+func _props_dict(string props): Dict {
+    Dict d = {}
+    for props.lines() to ln {
+        int eq = ln.find(" = ")
+        if eq < 0 { continue }
+        string raw = ln.slice(eq + 3, ln.len() - 1)
+        if raw.len() >= 2 and raw[0] == "\"" and raw[raw.len() - 1] == "\"" {
+            raw = raw.slice(1, raw.len() - 2)
+        }
+        d.set(ln.slice(0, eq - 1), raw)
+    }
+    return d
+}
+
+// 只认纯数字（颜色 / 标识符等一律回落默认值）
+func _num(Dict p, string key, float def): float {
+    string v = _str(p.get(key, ""))
+    if v == "" { return def }
+    int i = 0
+    if v[0] == "-" { i = 1 }
+    if i >= v.len() { return def }
+    while i < v.len() {
+        int b = v[i].byte(0)
+        if b < 48 or b > 57 {
+            if v[i] != "." { return def }
+        }
+        i = i + 1
+    }
+    return _float(v)
+}
+
+// 叶子控件没写 w/h 时的自然尺寸（避免 Label 这种没 h 的控件撑满整窗、文字跑到中间）
+func _default_size(string typ): Array[float] {
+    if typ == "Button" { return [100.0, 32.0] }
+    if typ == "Label" { return [120.0, 22.0] }
+    if typ == "Edit" { return [200.0, 32.0] }
+    if typ == "CheckBox" or typ == "RadioButton" { return [120.0, 22.0] }
+    if typ == "ComboBox" { return [160.0, 32.0] }
+    if typ == "Slider" { return [200.0, 24.0] }
+    if typ == "ProgressBar" { return [200.0, 16.0] }
+    if typ == "ImageView" { return [160.0, 120.0] }
+    return [120.0, 32.0]
+}
+
+func _is_container(string typ): bool {
+    if typ == "HBox" or typ == "VBox" or typ == "GridLayout" or typ == "Panel"
+       or typ == "GroupBox" or typ == "TabControl" or typ == "TreeView"
+       or typ == "ScrollView" or typ == "AnchorBox" or typ == "Card" {
+        return true
+    }
+    return false
+}
+
+func _find_type(Array[Dict] items, string want): Dict {
+    for items to it {
+        Dict d = it
+        var da = d.get("data", null)
+        if da is Dict {
+            Dict data = da as Dict
+            if _str(data.get("type", "")) == want { return d }
+        }
+        if d.has("children") {
+            var kidsA = d.get("children", null)
+            if kidsA is Array {
+                var r = _find_type(kidsA as Array[Dict], want)
+                if r.get("data", null) is Dict { return r }
+            }
+        }
+    }
+    return {}
+}
+
+func _collect(Array[Dict] items, string parentType, float px, float py,
+              float pw, float ph, float padX, float padY, float gap, int depth) {
+    int n = items.len()
+    if n == 0 { return }
+    float slotW = pw
+    float slotH = ph
+    if parentType == "HBox" {
+        float avail = pw - padX * 2.0 - gap * (_float(n) - 1.0)
+        if avail < 8.0 { avail = 8.0 }
+        slotW = avail / _float(n)
+        slotH = ph - padY * 2.0
+    } eif parentType == "VBox" {
+        float avail = ph - padY * 2.0 - gap * (_float(n) - 1.0)
+        if avail < 8.0 { avail = 8.0 }
+        slotH = avail / _float(n)
+        slotW = pw - padX * 2.0
+    }
+    if slotW < 8.0 { slotW = 8.0 }
+    if slotH < 8.0 { slotH = 8.0 }
+
+    int k = 0
+    for items to it {
+        Dict d = it
+        var da = d.get("data", null)
+        if not (da is Dict) { k = k + 1; continue }
+        Dict data = da as Dict
+        string typ = _str(data.get("type", ""))
+        string name = _str(data.get("name", ""))
+        int line = _int(data.get("line", 0))
+        string props = _str(data.get("props", ""))
+        Dict p = _props_dict(props)
+
+        float dx = px
+        float dy = py
+        float dw = pw
+        float dh = ph
+        // 不在 HBox/VBox 里的叶子控件：没有 w/h 就给自然尺寸（容器才继续撑满父级）
+        if parentType != "HBox" and parentType != "VBox" and not _is_container(typ) {
+            var nat = _default_size(typ)
+            dw = nat[0]
+            dh = nat[1]
+        }
+        if parentType == "HBox" {
+            dx = px + padX + _float(k) * (slotW + gap)
+            dy = py + padY
+            dw = slotW
+            dh = slotH
+        } eif parentType == "VBox" {
+            dx = px + padX
+            dy = py + padY + _float(k) * (slotH + gap)
+            dw = slotW
+            dh = slotH
+        }
+        if p.has("x") { dx = _num(p, "x", dx) }
+        if p.has("y") { dy = _num(p, "y", dy) }
+        if p.has("w") { dw = _num(p, "w", dw) }
+        if p.has("h") { dh = _num(p, "h", dh) }
+        if dw < 8.0 { dw = 8.0 }
+        if dh < 8.0 { dh = 8.0 }
+
+        string text = _str(p.get("text", ""))
+        if text == "" { text = _str(p.get("title", "")) }
+        if text == "" { text = _str(p.get("placeholder", "")) }
+
+        g_nodes.add(new DNode(line = line, depth = depth, typ = typ, name = name,
+                              text = text, props = props, x = dx, y = dy,
+                              w = dw, h = dh, container = _is_container(typ)))
+        if d.has("children") {
+            var kidsA = d.get("children", null)
+            if kidsA is Array {
+                float cpx = _num(p, "pad_x", 8.0)
+                float cpy = _num(p, "pad_y", 8.0)
+                float cg = _num(p, "spacing", 8.0)
+                _collect(kidsA as Array[Dict], typ, dx, dy, dw, dh,
+                         cpx, cpy, cg, depth + 1)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// 重新解析当前文本标签（结构 / 属性都可能变了）
+export func refresh(IdeApp app) {
+    g_nodes = []
+    g_sel = -1
+    g_title = "窗口"
+    g_winW = DESIGNER_WINDOW_W
+    g_winH = DESIGNER_WINDOW_H
+    if app.activeTab < 0 or app.activeTab >= app.tabText.len()
+       or not app.tabText[app.activeTab] {
+        g_text = ""
+        return
+    }
+    string text = app.editor.get_text()
+    g_text = text
+    Array[Dict] items = wt.build_items(text)
+    if items.len() == 0 { return }
+
+    Array[Dict] roots = items
+    Dict win = _find_type(items, "Window")
+    var winDa = win.get("data", null)
+    if winDa is Dict {
+        Dict wd = winDa as Dict
+        Dict wp = _props_dict(_str(wd.get("props", "")))
+        float w = _num(wp, "w", DESIGNER_WINDOW_W)
+        float h = _num(wp, "h", DESIGNER_WINDOW_H)
+        if w >= 200.0 { g_winW = w }
+        if h >= 150.0 { g_winH = h }
+        string tt = _str(wp.get("title", ""))
+        if tt != "" { g_title = tt }
+        if win.has("children") {
+            var kidsA = win.get("children", null)
+            if kidsA is Array { roots = kidsA as Array[Dict] }
+        }
+    }
+    _collect(roots, "", 0.0, 0.0, g_winW, g_winH, 0.0, 0.0, 0.0, 0)
+}
+
+// ==================== 绘制 ====================
+
+func _absf(float v): float {
+    if v < 0.0 { return -v }
+    return v
+}
+
+func _draw_node(Renderer r, DNode n) {
+    float sx = g_ox + n.x * g_scale
+    float sy = g_oy + n.y * g_scale
+    float sw = n.w * g_scale
+    float sh = n.h * g_scale
+    if sw < 2.0 or sh < 2.0 { return }
+
+    if n.container {
+        if sw > 24.0 and sh > 14.0 {
+            r.setColor(#FBFCFEFF)
+            r.fillRoundedRect(sx, sy, sw, sh, 3.0)
+        }
+        r.setColor(#DCE1E9FF)
+        r.drawRoundedRect(sx, sy, sw, sh, 3.0)
+        if g_font != null and sw > 44.0 and sh > 16.0 {
+            r.drawText(g_font, n.typ, sx + 4.0, sy + 2.0, th.DIM)
+        }
+        return
+    }
+
+    string t = n.text
+    if n.typ == "Button" {
+        if t == "" { t = "按钮" }
+        r.setColor(#F3F5F9FF)
+        r.fillRoundedRect(sx, sy, sw, sh, 4.0)
+        r.setColor(#C9D0DBFF)
+        r.drawRoundedRect(sx, sy, sw, sh, 4.0)
+        if g_font != null {
+            r.drawTextCentered(g_font, t, sx, sw, sy + sh * 0.5 - 7.0, th.TEXT)
+        }
+    } eif n.typ == "Label" {
+        if t == "" { t = "文本" }
+        if g_font != null {
+            r.drawText(g_font, t, sx + 2.0, sy + sh * 0.5 - 7.0, th.TEXT)
+        }
+    } eif n.typ == "Edit" {
+        if t == "" { t = "输入框" }
+        r.setColor(#FFFFFFFF)
+        r.fillRoundedRect(sx, sy, sw, sh, 3.0)
+        r.setColor(#C9D0DBFF)
+        r.drawRoundedRect(sx, sy, sw, sh, 3.0)
+        if g_font != null {
+            r.drawText(g_font, t, sx + 6.0, sy + sh * 0.5 - 7.0, th.DIM)
+        }
+    } eif n.typ == "CheckBox" or n.typ == "RadioButton" {
+        float bs = 12.0 * g_scale
+        if bs < 10.0 { bs = 10.0 }
+        float by = sy + (sh - bs) * 0.5
+        r.setColor(#FFFFFFFF)
+        if n.typ == "CheckBox" { r.fillRoundedRect(sx, by, bs, bs, 2.0) }
+        else { r.fillCircle(sx + bs * 0.5, by + bs * 0.5, bs * 0.5) }
+        r.setColor(#B9C1CEFF)
+        if n.typ == "CheckBox" { r.drawRoundedRect(sx, by, bs, bs, 2.0) }
+        else { r.drawCircle(sx + bs * 0.5, by + bs * 0.5, bs * 0.5) }
+        if g_font != null {
+            string ct = if t == "" then n.typ else t
+            r.drawText(g_font, ct, sx + bs + 6.0, sy + sh * 0.5 - 7.0, th.TEXT)
+        }
+    } eif n.typ == "Slider" {
+        float ty = sy + sh * 0.5
+        r.setColor(#D7DCE5FF)
+        r.drawLine(sx + 4.0, ty, sx + sw - 4.0, ty)
+        r.setColor(th.ACCENT)
+        r.fillCircle(sx + sw * 0.5, ty, 6.0)
+    } eif n.typ == "ProgressBar" {
+        r.setColor(#E9ECF2FF)
+        r.fillRoundedRect(sx, sy, sw, sh, sh * 0.5)
+        r.setColor(th.ACCENT)
+        r.fillRoundedRect(sx, sy, sw * 0.6, sh, sh * 0.5)
+    } eif n.typ == "ComboBox" {
+        r.setColor(#FFFFFFFF)
+        r.fillRoundedRect(sx, sy, sw, sh, 3.0)
+        r.setColor(#C9D0DBFF)
+        r.drawRoundedRect(sx, sy, sw, sh, 3.0)
+        if g_font != null {
+            string ct = if t == "" then "下拉框" else t
+            r.drawText(g_font, ct, sx + 6.0, sy + sh * 0.5 - 7.0, th.TEXT)
+            r.drawText(g_font, "▾", sx + sw - 16.0, sy + sh * 0.5 - 8.0, th.MUTED)
+        }
+    } eif n.typ == "ImageView" {
+        r.setColor(#EEF0F4FF)
+        r.fillRoundedRect(sx, sy, sw, sh, 3.0)
+        r.setColor(#C9D0DBFF)
+        r.drawRoundedRect(sx, sy, sw, sh, 3.0)
+        if g_font != null and sw > 40.0 {
+            r.drawTextCentered(g_font, "图片", sx, sw, sy + sh * 0.5 - 7.0, th.DIM)
+        }
+    } else {
+        r.setColor(#F7F8FAFF)
+        r.fillRoundedRect(sx, sy, sw, sh, 3.0)
+        r.setColor(#DCE1E9FF)
+        r.drawRoundedRect(sx, sy, sw, sh, 3.0)
+        if g_font != null and sw > 34.0 {
+            r.drawText(g_font, n.typ, sx + 4.0, sy + 2.0, th.DIM)
+        }
+    }
+}
+
+func _draw_sel(Renderer r, DNode n) {
+    float sx = g_ox + n.x * g_scale
+    float sy = g_oy + n.y * g_scale
+    float sw = n.w * g_scale
+    float sh = n.h * g_scale
+    r.setColor(th.ACCENT)
+    r.drawRect(sx - 1.0, sy - 1.0, sw + 2.0, sh + 2.0)
+    r.drawRect(sx - 2.0, sy - 2.0, sw + 4.0, sh + 4.0)
+    r.fillRect(sx - 3.0, sy - 3.0, 5.0, 5.0)
+    r.fillRect(sx + sw - 2.0, sy - 3.0, 5.0, 5.0)
+    r.fillRect(sx - 3.0, sy + sh - 2.0, 5.0, 5.0)
+    r.fillRect(sx + sw - 2.0, sy + sh - 2.0, 5.0, 5.0)
+}
+
+func _draw(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
+    // 文本变了就重解析（打字 / 属性编辑后预览自动跟随）
+    if app.activeTab >= 0 and app.activeTab < app.tabText.len()
+       and app.tabText[app.activeTab] {
+        if app.editor.get_text() != g_text { refresh(app) }
+    } eif g_text != "" {
+        refresh(app)
+    }
+
+    g_canvasX = ox
+    g_canvasY = oy
+    if g_font == null { g_font = SDL3.createFontAuto(13.0) }
+
+    float margin = 10.0
+    float topPad = 22.0
+    float availW = cw - margin * 2.0
+    float availH = ch - margin * 2.0 - topPad
+    if availW < 40.0 or availH < 30.0 { return }
+    float sc = availW / g_winW
+    float sy2 = availH / g_winH
+    if sy2 < sc { sc = sy2 }
+    if sc <= 0.05 { sc = 0.05 }
+    g_scale = sc
+    g_ox = ox + margin + (availW - g_winW * sc) * 0.5
+    g_oy = oy + margin + topPad + (availH - g_winH * sc) * 0.5
+
+    float ww = g_winW * sc
+    float wh = g_winH * sc
+    if g_font != null {
+        r.drawText(g_font,
+                   g_title + "   " + _str(_int(g_winW)) + " × " + _str(_int(g_winH)),
+                   g_ox, g_oy - 17.0, th.MUTED)
+    }
+
+    // 窗口底 + 20px 网格
+    r.setColor(#FFFFFFFF)
+    r.fillRoundedRect(g_ox, g_oy, ww, wh, 6.0)
+    r.setColor(#F3F5F9FF)
+    float gx = 0.0
+    float step = 20.0 * sc
+    if step >= 7.0 {
+        while gx <= g_winW {
+            r.drawLine(g_ox + gx * sc, g_oy, g_ox + gx * sc, g_oy + wh)
+            gx = gx + 20.0
+        }
+        float gy = 0.0
+        while gy <= g_winH {
+            r.drawLine(g_ox, g_oy + gy * sc, g_ox + ww, g_oy + gy * sc)
+            gy = gy + 20.0
+        }
+    }
+    r.setColor(th.LINE)
+    r.drawRoundedRect(g_ox, g_oy, ww, wh, 6.0)
+
+    for g_nodes.len() to i { _draw_node(r, g_nodes[i]) }
+    if g_sel >= 0 and g_sel < g_nodes.len() { _draw_sel(r, g_nodes[g_sel]) }
+
+    if g_nodes.len() == 0 and g_font != null {
+        r.drawTextCentered(g_font, "当前文件没有可预览的控件",
+                           ox, cw, oy + ch * 0.5 - 8.0, th.DIM)
+    }
+}
+
+// ==================== 交互 ====================
+
+func _to_design(float cx, float cy): Array[float] {
+    float ax = g_canvasX + cx
+    float ay = g_canvasY + cy
+    return [(ax - g_ox) / g_scale, (ay - g_oy) / g_scale]
+}
+
+func _hit(float cx, float cy): int {
+    var p = _to_design(cx, cy)
+    float dx = p[0]
+    float dy = p[1]
+    for g_nodes.len() to i {
+        int k = g_nodes.len() - 1 - i
+        var n = g_nodes[k]
+        if dx >= n.x and dx <= n.x + n.w and dy >= n.y and dy <= n.y + n.h {
+            return k
+        }
+    }
+    return -1
+}
+
+func _show_selected(IdeApp app) {
+    if g_sel < 0 or g_sel >= g_nodes.len() { return }
+    var n = g_nodes[g_sel]
+    side.show_widget_data(app, {"kind": "widget", "name": n.name, "type": n.typ,
+                                "line": n.line, "props": n.props})
+    app.editor.set_cursor(n.line, 0)
+    app.editor.scroll_to_line(n.line)
+    app.set_status("设计器：" + n.typ + " " + n.name + "（行 " + _str(n.line + 1) + "）")
+}
+
+// 写一个属性：已有就替换，没有就追加到 opts 末尾
+func _write_prop(IdeApp app, int line, string key, string val) {
+    var loc = wt.locate_prop(app.editor.get_text(), line, key)
+    if loc.len() >= 4 {
+        app.editor.replace_range(loc[0], loc[1], loc[2], loc[3], val)
+        return
+    }
+    var np = wt.new_prop_loc(app.editor.get_text(), line, key)
+    if np.len() < 3 { return }
+    string pre = ""
+    if np[2] == 1 { pre = " " }
+    eif np[2] == 2 { pre = ", " }
+    app.editor.replace_range(np[0], np[1], np[0], np[1], pre + key + ": " + val)
+}
+
+func _on_down(IdeApp app, float cx, float cy, int btn) {
+    if btn != 1 { return }
+    int i = _hit(cx, cy)
+    g_sel = i
+    if i >= 0 {
+        _show_selected(app)
+        if not g_nodes[i].container {
+            var p = _to_design(cx, cy)
+            g_dragIdx = i
+            g_downX = p[0]
+            g_downY = p[1]
+            g_origX = g_nodes[i].x
+            g_origY = g_nodes[i].y
+            g_dragMoved = false
+        }
+    }
+    SDL3.requestRedraw()
+}
+
+func _on_drag(IdeApp app, float cx, float cy, float dx, float dy) {
+    if g_dragIdx < 0 or g_dragIdx >= g_nodes.len() { return }
+    var p = _to_design(cx, cy)
+    float nx = g_origX + (p[0] - g_downX)
+    float ny = g_origY + (p[1] - g_downY)
+    if nx < 0.0 { nx = 0.0 }
+    if ny < 0.0 { ny = 0.0 }
+    if nx > g_winW - g_nodes[g_dragIdx].w { nx = g_winW - g_nodes[g_dragIdx].w }
+    if ny > g_winH - g_nodes[g_dragIdx].h { ny = g_winH - g_nodes[g_dragIdx].h }
+    if _absf(nx - g_origX) > 0.5 or _absf(ny - g_origY) > 0.5 { g_dragMoved = true }
+    g_nodes[g_dragIdx].x = nx
+    g_nodes[g_dragIdx].y = ny
+    SDL3.requestRedraw()
+}
+
+func _on_up(IdeApp app, float cx, float cy, int btn) {
+    if g_dragIdx >= 0 and g_dragMoved and g_dragIdx < g_nodes.len() {
+        var n = g_nodes[g_dragIdx]
+        _write_prop(app, n.line, "x", _str(_int(n.x)))
+        _write_prop(app, n.line, "y", _str(_int(n.y)))
+        int keep = g_sel
+        refresh(app)
+        if keep >= 0 and keep < g_nodes.len() { g_sel = keep }
+        side.refresh_widget_tree(app)
+        _show_selected(app)
+        app.set_status("设计器：已写回 x=" + _str(_int(n.x))
+                       + ", y=" + _str(_int(n.y)))
+    }
+    g_dragIdx = -1
+    g_dragMoved = false
+    SDL3.requestRedraw()
+}
+
+// ==================== 界面 ====================
+
+export func build_designer(IdeApp app): VBox {
+    var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var bar = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 6})
+    bar.add(SDL3.createLabel({
+        text: "拖动预览里的控件调整 x / y（松手写回源码）；容器控件请在源码里调布局",
+        font_size: 12.0, text_color: th.MUTED
+    }), {grow: 1, shrink: 1, align: 3})
+    var rf = SDL3.createButton({
+        text: "", w: 26, h: 24, image_path: th.icon_path("refresh"), image_size: 15,
+        image_tint: th.ICON_FG, bg_color: th.BG_PANEL, hover_color: th.BG_PANEL2,
+        border: false, shadow: false, radius: 4, tip: "刷新预览"
+    })
+    rf.on_click(func() { refresh(app) })
+    bar.add(rf, {basis: 26, shrink: 0, align: 3})
+    page.add(bar, {basis: 30, shrink: 0, align: 3})
+
+    var canvas = SDL3.createCanvas({bg_color: th.BG_PANEL, border: false})
+    canvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+        _draw(app, r, ox, oy, cw, ch)
+    })
+    canvas.on_mouse_down(func(float cx, float cy, int btn) {
+        _on_down(app, cx, cy, btn)
+    })
+    canvas.on_drag(func(float cx, float cy, float dx, float dy) {
+        _on_drag(app, cx, cy, dx, dy)
+    })
+    canvas.on_mouse_up(func(float cx, float cy, int btn) {
+        _on_up(app, cx, cy, btn)
+    })
+    page.add(canvas, {grow: 1, shrink: 1, align: 3})
+
+    app.designer = canvas
+    if g_font == null { g_font = SDL3.createFontAuto(13.0) }
+    refresh(app)
+    return page
+}

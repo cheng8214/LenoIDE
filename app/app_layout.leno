@@ -96,6 +96,6 @@ export func build(IdeApp app) {
     // 面板显隐 / 底部页签：按上次保存的状态恢复（build 里创建完才能设）
     act.apply_left_visibility(app)
     app.inner.set_second_visible(app.showInspector)
-    if st.bottomTab >= 0 and st.bottomTab <= 2 { app.bottomTabs.set_active(st.bottomTab) }
+    if st.bottomTab >= 0 and st.bottomTab <= 3 { app.bottomTabs.set_active(st.bottomTab) }
     act.sync_menu_checks(app)
 }

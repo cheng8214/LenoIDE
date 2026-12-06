@@ -3,7 +3,7 @@
 // 约定：ui/*.leno 里的 build_xxx(app) 负责创建控件并写回这里；
 //       app/app_actions.leno 只通过这里的引用改状态，不创建控件。
 import "SDL3" as SDL3
-use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel, MenuBar, VBox, ScrollView)
+use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel, MenuBar, VBox, ScrollView, Canvas)
 
 export struct IdeApp {
     Window win
@@ -42,6 +42,7 @@ export struct IdeApp {
     ScrollView sideProps            // 属性页：选中控件的属性表单（可滚动）
     VBox sidePropsBox               // 属性表单内容（每次选中重建）
     TreeView refsTree               // 引用页：查找引用结果（点击跳转）
+    Canvas designer                 // 底部「设计器」页：窗口预览 + 拖拽定位
 
     bool wantQuit = false
     bool showExplorer = true         // 视图 → 工程资源管理器（左栏上半）
