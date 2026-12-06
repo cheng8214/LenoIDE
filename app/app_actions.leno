@@ -114,25 +114,8 @@ export func open_path(IdeApp app, string path) {
         return
     }
     if dirs.is_dir(path) { return }   // 目录不是文件（双保险：打开标签的入口只处理文件）
-    // ★ 2026-12-06：.ui 文件用**设计器**打开（主区标签），不当文本
-    if path.to_lower().ends_with(".ui") {
-        string utitle = dirs.basename(path)
-        for app.tabNames.len() to i {
-            if app.tabNames[i] == utitle {
-                app.tabs.set_active(i)
-                app.activeTab = i
-                app.editor = app.editors[i]
-                for app.tabPaths.len() to j {
-                    if app.tabPaths[j] == path { designer.ui_load(path) }
-                }
-                app.set_status("设计 " + path)
-                return
-            }
-        }
-        editor.add_view_page(app, utitle, path, designer.build_ui_page(app, path))
-        app.set_status("设计 " + path)
-        return
-    }
+    // ★ 2026-12-06：.ui 默认进**设计器**（想改 JSON 请从资源管理器点，见 open_ui_code）
+    if path.to_lower().ends_with(".ui") { open_ui_design(app, path); return }
     string title = dirs.basename(path)
     for app.tabNames.len() to i {
         if app.tabNames[i] == title {
@@ -144,16 +127,59 @@ export func open_path(IdeApp app, string path) {
             return
         }
     }
+    _open_text(app, path, title)
+}
+
+// 按文本打开（.ui 也不特殊处理：资源管理器点 .ui = 看代码）
+func _open_text(IdeApp app, string path, string title) {
     editor.open_file(app, path, title)
     // ★ 每个标签是各自的 Edit ⇒ 悬停回调必须挂在"刚打开的这个"实例上
     app.editor.on_hover_pos(func(int l, int c, float x, float y) { hover_pos(app, l, c, x, y) })
     // 终端还没定过目录 ⇒ 跟着第一次打开的文件走（之后由 cd / 打开工程改）
     if g_termCwd == "" { term_cwd_set(app, dirs.dirname(path)) }
     // 打开后延时跑一次诊断（等控件布局稳定 + 服务端启动）
-    if not g_restoringSession and editor.is_text_tab(app) {
+    // .ui 是 JSON，不是 Leno 代码 ⇒ 不用跑语法诊断
+    if not g_restoringSession and editor.is_text_tab(app)
+       and not path.to_lower().ends_with(".ui") {
         string p = path
         app.win.addTimerOnce(250, func() { lsp.check(app, p) })
     }
+}
+
+// ==================== .ui 的两种打开方式（★ 2026-12-06）====================
+//   资源管理器点 .ui  ⇒ 看代码（JSON 文本）
+//   UI 设计器列表点 .ui ⇒ 进设计页（画布）
+// 两个标签标题不同（"main.ui" / "main.ui（设计）"），可以同时存在。
+export func open_ui_code(IdeApp app, string path) {
+    if not files.exists(path) or dirs.is_dir(path) { return }
+    string title = dirs.basename(path)
+    for app.tabPaths.len() to i {
+        if app.tabPaths[i] == path and not app.tabNames[i].ends_with("（设计）") {
+            app.tabs.set_active(i)
+            app.activeTab = i
+            app.editor = app.editors[i]
+            app.set_status("打开 " + path)
+            return
+        }
+    }
+    _open_text(app, path, title)
+}
+
+export func open_ui_design(IdeApp app, string path) {
+    if not files.exists(path) or dirs.is_dir(path) { return }
+    string title = dirs.basename(path) + "（设计）"
+    for app.tabPaths.len() to i {
+        if app.tabPaths[i] == path and app.tabNames[i].ends_with("（设计）") {
+            app.tabs.set_active(i)
+            app.activeTab = i
+            app.editor = app.editors[i]
+            designer.ui_load(path)
+            app.set_status("设计 " + path)
+            return
+        }
+    }
+    editor.add_view_page(app, title, path, designer.build_ui_page(app, path))
+    app.set_status("设计 " + path)
 }
 
 // 恢复上次会话：重开标签 + 活动文件 + 光标位置（ide.leno 启动时调）

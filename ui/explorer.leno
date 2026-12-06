@@ -72,7 +72,12 @@ export func build_explorer(IdeApp app): VBox {
         if n.id < 0 { return }
         string p = n.data.get("path", "")
         // ★ 2026-12-06：点文件夹要"展开/收起"，不能当文件打开（否则 files.read(目录) 直接抛异常）
-        if p != "" and not dirs.is_dir(p) { act.open_path(app, p); return }
+        if p != "" and not dirs.is_dir(p) {
+            // 资源管理器点 .ui = 看代码；进设计器请用左栏「UI 设计器」页
+            if p.to_lower().ends_with(".ui") { act.open_ui_code(app, p) }
+            else { act.open_path(app, p) }
+            return
+        }
         act.open_node(app, n.text, n.children.len())
     })
     vb.add(app.explorer, {grow: 1, shrink: 1, align: 3})
