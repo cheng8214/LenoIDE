@@ -78,6 +78,9 @@ main() {
     }
     // 没有命令行工程才恢复上次会话（否则会被旧标签覆盖）
     if not openedByArg { act.restore_session(app) }
+    // ★ 2026-12-06：恢复完标签后强制编辑器重建布局缓存。
+    //   实测首帧缩进参考线画错，用户点一下触发重绘才正常 ⇒ 这里提前把重绘/重排做掉。
+    for app.editors to ed { ed.invalidate_layout() }
 
     var shot = _env("IDE_SHOT")
     if shot == null { shot = "" }

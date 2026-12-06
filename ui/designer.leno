@@ -1468,9 +1468,10 @@ func _text_with_bind(string text, string name, string ev, string id): string {
     }
     int li = _run_line_index(text)
     if li < 0 { return text }
-    int indLine = li - 1
-    if indLine < 0 { indLine = 0 }
-    ls.insert(li, _bind_block(name, ev, _indent_of(ls[indLine])))
+    // ★ 2026-12-06：抄 run 行**自身**的缩进，不抄上一行。
+    //   多次绑定后 run 的上一行是顶格的 `}})`；抄它就会把新 bind 插成顶格，
+    //   代码块和缩进参考线全乱（用户实测"一打开窗口这线条画错了"）。
+    ls.insert(li, _bind_block(name, ev, _indent_of(ls[li])))
     return strings.join(ls, "\n") + "\n"
 }
 
@@ -1497,9 +1498,9 @@ func _append_handler(IdeApp app, string path, string name, string ev, string id)
         }
         int runLine = _run_line_index(text)
         if runLine < 0 { app.set_status("找不到 load_ui(...)，没法插 w.bind"); return }
-        int indLine = runLine - 1
-        if indLine < 0 { indLine = 0 }
-        string ind2 = _indent_of(text.lines()[indLine])
+        // ★ 同 _text_with_bind：用 run 行自身的缩进。上一行可能是刚插完的顶格 `}})`，
+        //   照抄会把第二个 w.bind 顶格，和第一个不在同一级。
+        string ind2 = _indent_of(text.lines()[runLine])
         ed.replace_range(runLine, 0, runLine, 0, _bind_block(name, ev, ind2) + "\n")
         app.set_status("已写回 .ui，并在入口补 " + name + " 的 bind 闭包")
         return
