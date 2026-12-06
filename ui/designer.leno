@@ -1195,6 +1195,8 @@ export func build_designer(IdeApp app): VBox {
     strip.add(SDL3.createLabel({text: "拖到预览上放置", font_size: 11.0, text_color: th.DIM}),
               {grow: 1, shrink: 1, align: 3})
     page.add(strip, {basis: 36, shrink: 0, align: 3})
+    app.designerPage = page
+    app.designerToolbox = strip
 
     app.designer = canvas
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }
