@@ -4,6 +4,7 @@
     ".leno"
   ],
   "line_comment": "//",
+  "block_comment": ["/*", "*/"],
   "string_quotes": [
     "\"",
     "'"

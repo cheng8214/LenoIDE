@@ -203,13 +203,15 @@ export func open_file(IdeApp app, string path, string title) {
         auto_indent: true, auto_pairs: true,
         current_line: app.curLine, indent_guides: app.indentGuides,
         wordWrap: app.wordWrap,
-        fold_arrows: true          // 行号栏 ▾/▸（点一下折叠/展开）
+        fold_arrows: true,         // 行号栏 ∨/›（点一下折叠/展开）
+        bracket_color: true        // 括号按深度着色 + 光标所在括号对的引导线
     })
     e.set_text(content)
     // 只给配置里列出的扩展名开高亮（assets/syntax/leno.json → extensions = [".leno"]）
+    // ★ 2026-12-06：改成**带状态**的高亮，跨行 /* */ 块注释才不会被当成代码
     if hl.is_highlighted(path) {
-        e.set_highlighter(func(string line, int li): Array[SDL3.HiSpan] {
-            return hl.spans(line, li)
+        e.set_state_highlighter(func(string line, int li, int st): SDL3.HiStateLine {
+            return hl.state_spans(line, li, st)
         })
     }
     app.editors.add(e)

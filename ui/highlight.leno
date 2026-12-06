@@ -9,7 +9,7 @@
 //
 // 词法层扫描，不解析语法树；每行的片段由 Edit 缓存，文本不变不重算。
 import "SDL3" as SDL3
-use SDL3.(HiSpan, Color)
+use SDL3.(HiSpan, Color, HiStateLine)
 import dirs
 import files
 import jsons
@@ -30,6 +30,9 @@ var g_loaded = false
 Array[string] g_exts = []
 Array[string] g_comments = ["//"]
 Array[string] g_quotes = ["\""]
+// 块注释起止（★ 2026-12-06）：Leno 支持嵌套 /* */，跨行时由 state_spans 携带状态
+string g_blockOpen = "/*"
+string g_blockClose = "*/"
 Array[string] g_keywords = []
 Array[string] g_constants = []
 Array[string] g_types = []
@@ -115,6 +118,16 @@ func ensure() {
         string s = lc as string
         g_comments = []
         if s != "" { g_comments.add(s) }
+    }
+    // 块注释起止（"block_comment": ["/*", "*/"]）
+    var bc = cfg.get("block_comment", null)
+    if bc is Array {
+        Array[string] pair = []
+        take_strings(bc, pair)
+        if pair.len() >= 2 and pair[0].len() >= 2 and pair[1].len() >= 2 {
+            g_blockOpen = pair[0]
+            g_blockClose = pair[1]
+        }
     }
     var cm = cfg.get("colors", null)
     if cm is Dict {
@@ -245,4 +258,107 @@ export func spans(string line, int lineNo): Array[HiSpan] {
     }
     add_span(out, plainStart, n, cDefault)
     return out
+}
+
+// 带状态的分词（★ 2026-12-06）：stateIn/stateOut = 块注释嵌套深度。
+// 单行的 spans() 不知道"上一行注释还没关"，跨行 /* */ 会把后面几行当代码；这里补上。
+export func state_spans(string line, int lineNo, int stateIn): HiStateLine {
+    ensure()
+    var res = new HiStateLine()
+    Array[HiSpan] out = []
+    int n = line.len()
+    int i = 0
+    int plainStart = 0
+    int depth = stateIn
+    while i < n {
+        if depth > 0 {
+            // 块注释内：可能继续嵌套，也可能结束
+            if i + 1 < n and line[i] == g_blockOpen[0] and line[i + 1] == g_blockOpen[1] {
+                depth = depth + 1
+                i = i + 2
+                continue
+            }
+            if i + 1 < n and line[i] == g_blockClose[0] and line[i + 1] == g_blockClose[1] {
+                depth = depth - 1
+                i = i + 2
+                if depth == 0 {
+                    add_span(out, plainStart, i, cComment)
+                    plainStart = i
+                }
+                continue
+            }
+            i = i + 1
+            continue
+        }
+        // 块注释开始
+        if i + 1 < n and line[i] == g_blockOpen[0] and line[i + 1] == g_blockOpen[1] {
+            add_span(out, plainStart, i, cDefault)
+            depth = 1
+            plainStart = i
+            i = i + 2
+            continue
+        }
+        // 行注释
+        int cl = comment_len_at(line, i)
+        if cl > 0 {
+            add_span(out, plainStart, i, cDefault)
+            add_span(out, i, n, cComment)
+            res.spans = out
+            res.state = 0
+            return res
+        }
+        // 字符串（跳过转义）
+        string q = is_quote(line[i])
+        if q != "" {
+            add_span(out, plainStart, i, cDefault)
+            int j = i + 1
+            while j < n {
+                if line[j] == "\\" and j + 1 < n { j = j + 2; continue }
+                if line[j] == q { j = j + 1; break }
+                j = j + 1
+            }
+            add_span(out, i, j, cString)
+            i = j
+            plainStart = i
+            continue
+        }
+        // 数字
+        if is_digit(line[i]) {
+            add_span(out, plainStart, i, cDefault)
+            int j = i + 1
+            while j < n and is_word(line[j]) { j = j + 1 }
+            add_span(out, i, j, cNumber)
+            i = j
+            plainStart = i
+            continue
+        }
+        // 标识符
+        if is_alpha(line[i]) {
+            int j = i + 1
+            while j < n and is_word(line[j]) { j = j + 1 }
+            string w = line.slice(i, j - 1)
+            Color col = cDefault
+            if in_list(w, g_keywords) { col = cKeyword }
+            eif in_list(w, g_constants) { col = cConst }
+            eif in_list(w, g_types) { col = cType }
+            eif in_list(w, g_funcs) { col = cFunc }
+            eif in_list(w, g_modules) { col = cModule }
+            if col != cDefault {
+                add_span(out, plainStart, i, cDefault)
+                add_span(out, i, j, col)
+                plainStart = j
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    if depth > 0 {
+        add_span(out, plainStart, n, cComment)
+    } else {
+        add_span(out, plainStart, n, cDefault)
+    }
+    res.spans = out
+    res.state = depth
+    return res
 }
