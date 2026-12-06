@@ -50,7 +50,15 @@ string g_pendId = ""
 string g_pendLabel = ""
 
 // 工具箱（左栏）拖放：把"待放置的控件"告诉设计页（g_pendId 是模块私有的）
+float g_pendLx = -1.0, g_pendLy = -1.0   // 待放置时指针在画布内的局部坐标（-1 = 还没进过画布）
+
+// 画布 on_mouse_move 调进来（局部坐标，与 on_mouse_down 同一口径）
+func pend_track(float cx, float cy) {
+    if g_pendId != "" { g_pendLx = cx; g_pendLy = cy }
+}
+
 export func arm_widget(string id, string label) {
+    g_pendLx = -1.0; g_pendLy = -1.0
     g_pendId = id
     g_pendLabel = label
 }
@@ -1337,6 +1345,9 @@ export func catalog(): Array[Dict] {
     return out
 }
 
+// 对外入口：按目录 id 在 (x,y) 新增控件（拖放/菜单/自测都走它）
+export func ui_add(string pid, float x, float y) { _ui_add_widget(pid, x, y) }
+
 func _ui_add_widget(string pid, float x, float y) {
     if g_uiPath == "" { return }
     Dict df = {}
@@ -1353,14 +1364,19 @@ func _ui_add_widget(string pid, float x, float y) {
     n.set("y", _int(y))
     n.set("w", _int(_vnum(df.get("w", null), 120.0)))
     n.set("h", _int(_vnum(df.get("h", null), 32.0)))
-    var kids = g_uiDoc.get("children", null)
-    if not (kids is Array) {
-        kids = []
-        g_uiDoc.set("children", kids)
+    // ⚠ 不能直接改 `g_uiDoc.get("children") as Array` 的结果 —— 那是一次**拷贝**，
+    //   改了内存里的副本、回写时序列化的还是旧 dict（实测：插入后文件里没多出来）
+    Array kids = []
+    var kk = g_uiDoc.get("children", null)
+    if kk is Array {
+        for kk as Array to e { kids.add(e) }
     }
-    (kids as Array).add(n)
-    ui_load(g_uiPath)          // 重新建节点
+    kids.add(n)
+    g_uiDoc.set("children", kids)
+    // ⚠ 顺序不能反：`ui_load` 是**从文件重新读**的 —— 先 load 会把内存里刚加的节点丢掉，
+    //   再写盘写回的就是旧内容（实测：拖进去的控件一个都没落盘）
     files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    ui_load(g_uiPath)
 }
 
 // 设计页绘制：和底部设计器同一套（网格/仿画容器/真控件/选框），只是数据来自 .ui
@@ -1390,20 +1406,39 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     // 拖放幽灵
     if g_pendId != "" {
         var[float, float](mpx, mpy) = SDL3.currentMousePos()
+        // ⚠ 拖拽是从**左栏工具箱**开始的 ⇒ 指针被那个格子捕获，画布收不到 motion。
+        //   所以"指针在画布内"只能在这里用自己的指针位置记（局部坐标 = 窗口坐标 - 画布原点）。
+        if mpx >= ox and mpx <= ox + cw and mpy >= oy and mpy <= oy + ch {
+            g_pendLx = mpx - ox
+            g_pendLy = mpy - oy
+        }
         r.setColor(#2F6FED66)
         r.fillRoundedRect(mpx - 34.0, mpy - 12.0, 68.0, 24.0, 4.0)
         if g_font != null {
             r.drawTextCentered(g_font, g_pendLabel, mpx - 34.0, 68.0, mpy - 7.0, #FFFFFFFF)
         }
-        if not SDL3.mouseLeftDown() {
-            float dx = (mpx - g_ox) / g_scale
-            float dy = (mpy - g_oy) / g_scale
-            if dx >= 0.0 and dx <= g_winW and dy >= 0.0 and dy <= g_winH {
-                string pid = g_pendId
-                g_pendId = ""
-                g_pendLabel = ""
-                _ui_add_widget(pid, dx, dy)
-            }
+        if not SDL3.mouseLeftDown() and g_pendLx < 0.0 {
+            // 松手时指针不在画布里（比如又落回工具箱）⇒ 取消，别留一个幽灵跟着鼠标
+            g_pendId = ""
+            g_pendLabel = ""
+        }
+        if not SDL3.mouseLeftDown() and g_pendLx >= 0.0 {
+            // ⚠ 落点用**画布局部坐标**换算（_to_design 与点选/拖动同一套），
+            //   不能拿窗口坐标去减 g_ox/g_oy —— 一旦画布不在窗口原点，就会整体偏移
+            //   （用户实测：拖进来的控件跑到画布外面/下面去了）。
+            var p = _to_design(g_pendLx, g_pendLy)
+            float dx = p[0]
+            float dy = p[1]
+            if dx < 0.0 { dx = 0.0 }
+            if dy < 0.0 { dy = 0.0 }
+            if dx > g_winW - 8.0 { dx = g_winW - 8.0 }
+            if dy > g_winH - 8.0 { dy = g_winH - 8.0 }
+            string pid = g_pendId
+            g_pendId = ""
+            g_pendLabel = ""
+            g_pendLx = -1.0
+            g_pendLy = -1.0
+            ui_add(pid, dx, dy)
         }
     }
     bool tex = _render_offscreen(r)
@@ -1442,6 +1477,7 @@ export func build_ui_page(IdeApp app, string path): VBox {
         _draw_ui(app, r, ox, oy, cw, ch)
     })
     canvas.on_mouse_down(func(float cx, float cy, int btn) { _on_down(app, cx, cy, btn) })
+    canvas.on_mouse_move(func(float cx, float cy) { pend_track(cx, cy) })
     canvas.on_drag(func(float cx, float cy, float dx, float dy) { _on_drag(app, cx, cy, dx, dy) })
     canvas.on_mouse_up(func(float cx, float cy, int btn) { _on_up(app, cx, cy, btn) })
     page.add(canvas, {grow: 1, shrink: 1, align: 3})

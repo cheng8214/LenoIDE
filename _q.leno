@@ -1,0 +1,44 @@
+import "SDL3" as SDL3
+use SDL3.(Event, Renderer, WindowFlag)
+import "app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "app/app_layout.leno" as layout
+import "app/app_actions.leno" as act
+import "ui/designer.leno" as designer
+import "ui/theme.leno" as th
+import dirs
+import files
+import jsons
+
+main() {
+    SDL3.ttfInit()
+    SDL3.setTheme(SDL3.lightTheme())
+    var app = new IdeApp()
+    app.win = SDL3.createWindow({title: "L", w: 1200, h: 800, flags: WindowFlag.RESIZABLE})
+    layout.build(app)
+    string dir = dirs.join(_tmpdir(), "lenoide_drop")
+    dirs.mkdir_p(dirs.join(dir, "ui"))
+    string uip = dirs.join(dir, "ui/main.ui")
+    files.write(uip, "{\n  \"title\": \"T\", \"w\": 640, \"h\": 420, \"bg\": \"#F7F8FA\",\n  \"children\": [\n    { \"id\": \"lbl\", \"type\": \"Label\", \"x\": 30, \"y\": 30, \"text\": \"hi\" }\n  ]\n}\n")
+    files.write(dirs.join(dir, "leno.toml"), "[package]\nname = \"T\"\nversion = \"0.1.0\"\n")
+    act.open_project_dir(app, dir)
+    act.open_path(app, uip)
+    var k = 0
+    app.win.setOverlay(func(Renderer r) {
+        k = k + 1
+        if k == 12 {
+            designer.arm_widget("checkbox", "复选框")
+            SDL3.testMoveAt(app.win.getID(), 700.0, 380.0)   // 进入设计画布
+        }
+        if k == 40 {
+            var d = jsons.decode(files.read(uip))
+            var kids = (d as Dict).get("children", null)
+            print("[t] children=" + _str((kids as Array).len()) + "\n")
+            var last = (kids as Array)[(kids as Array).len() - 1]
+            print("[t] last=" + _str((last as Dict).get("type", "")) + " x=" + _str((last as Dict).get("x", -1)) + " y=" + _str((last as Dict).get("y", -1)) + "\n")
+            _exit(0)
+        }
+        SDL3.requestRedraw()
+    })
+    app.win.run(func(Event e): bool { return true }, func(Renderer rr) { rr.clearColor(th.BG) })
+}
