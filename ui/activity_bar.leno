@@ -11,19 +11,19 @@ import "theme.leno" as th
 
 func abtn(string icon, string tip): Button {
     var b = SDL3.createButton({
-        text: "", w: 52, h: 52,
-        image_path: th.icon_path(icon), image_size: 26,
+        text: "", w: 40, h: 40,
+        image_path: th.icon_path(icon), image_size: 19,
         image_tint: th.ICON_MUTED,
         bg_color: th.BG_ACTIVITY, hover_color: th.BG_PANEL2,
         border: false, shadow: false, radius: 0,
-        select_bar_w: 3, select_bar_color: th.ACCENT_SOLID,
+        select_bar_w: 2, select_bar_color: th.ACCENT_SOLID,
         tip: tip
     })
     return b
 }
 
 export func build_activity(IdeApp app): VBox {
-    var bar = SDL3.createVBox({pad_x: 0, pad_y: 8, spacing: 2})
+    var bar = SDL3.createVBox({pad_x: 0, pad_y: 6, spacing: 2})
     var defs = [
         ["open",      "资源管理器 (Ctrl+Shift+E)"],
         ["search",    "搜索 (Ctrl+Shift+F)"],
@@ -46,7 +46,7 @@ export func build_activity(IdeApp app): VBox {
             else { app.set_status(tip) }
         })
         app.activity.add(b)
-        bar.add(b, {basis: 52, shrink: 0, align: 1})
+        bar.add(b, {basis: 40, shrink: 0, align: 1})
     }
     return bar
 }
