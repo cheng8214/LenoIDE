@@ -33,6 +33,7 @@ export struct Settings {
     int bottomTab = 0            // 底部页签：0 终端 / 1 日志 / 2 问题
     int winW = 1440
     int winH = 880
+    Array[string] recent = []    // 最近打开的工程根目录（最新在前）
 }
 
 var g_s = new Settings()
@@ -41,6 +42,9 @@ var g_loaded = false
 export func get(): Settings { return g_s }
 
 export func path(): string {
+    // 自测 / 便携模式：LENOIDE_SETTINGS 直接指定配置文件（不碰用户 ~/.lenoide）
+    var env = _env("LENOIDE_SETTINGS")
+    if env != null and env != "" { return env }
     return dirs.join(_homedir(), ".lenoide", "settings.json")
 }
 
@@ -79,6 +83,16 @@ export func load() {
     if ui is Dict {
         Dict q3 = ui as Dict
         g_s.bottomTab = _int(q3.get("bottomTab", g_s.bottomTab))
+    }
+    var rc = d.get("recent", null)
+    if rc is Array {
+        var arr = rc as Array
+        Array[string] keep = []
+        for arr to x {
+            string s = _str(x)
+            if s != "" { keep.add(s) }
+        }
+        g_s.recent = keep
     }
     var w = d.get("window", null)
     if w is Dict {
@@ -121,6 +135,21 @@ export func save(IdeApp app) {
     write()
 }
 
+// ==================== 最近工程 ====================
+// 最新在前、去重、最多 12 条（路径已 abspath，Windows 下大小写差异不额外归一）
+export func recent(): Array[string] { return g_s.recent }
+
+export func push_recent(string path) {
+    if path == "" { return }
+    Array[string] keep = [path]
+    for g_s.recent to p {
+        if p != path and keep.len() < 12 { keep.add(p) }
+    }
+    g_s.recent = keep
+}
+
+export func clear_recent() { g_s.recent = [] }
+
 // 只写盘（不碰控件）—— 「重置布局」先把默认值塞进 g_s 再调它
 export func write() {
     try {
@@ -132,7 +161,8 @@ export func write() {
             "editor": {"wrap": g_s.wordWrap, "guides": g_s.indentGuides,
                        "curline": g_s.curLine, "colors": g_s.colorSwatches},
             "ui": {"bottomTab": g_s.bottomTab},
-            "window": {"w": g_s.winW, "h": g_s.winH}
+            "window": {"w": g_s.winW, "h": g_s.winH},
+            "recent": g_s.recent
         }
         files.write(p, jsons.encode(d))
     } catch e {

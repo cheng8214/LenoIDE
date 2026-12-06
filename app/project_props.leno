@@ -1,9 +1,11 @@
-// app/project_props.leno —— 「工程属性」浮层（读取 leno.toml 的只读信息）
+// app/project_props.leno —— 「工程属性」浮层（leno.toml 的 [package] 只读展示 + 可编辑）
 //
-// 2026-12-06：工程模型接入后不再只是"名字 + 路径"，补上版本 / 入口 / 模块依赖 / 描述。
-// 仍然只读：真正的配置编辑（写回 leno.toml）留到后续阶段。
+// 2026-12-06：工程模型接入后：
+//   · 展示 名称 / 版本 / 入口 / 模块依赖 / 描述 / 路径
+//   · 名称 / 版本 / 入口 / 描述 可编辑，保存时**原地写回** leno.toml（保留 requires 等其它内容）
+//   · 保存后回调 onSaved（app_actions 负责重读工程名并刷新标题）
 import "SDL3" as SDL3
-use SDL3.(OverlayDialog, VBox, HBox, Label, Button)
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Edit)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../data/project.leno" as proj
@@ -12,84 +14,117 @@ import strings
 
 export struct ProjectPropsDialog {
     OverlayDialog dlg
-    Label nameVal
-    Label versionVal
-    Label entryVal
+    Edit edName
+    Edit edVersion
+    Edit edEntry
+    Edit edDesc
     Label depsVal
-    Label descVal
     Label pathVal
+    string curRoot = ""
+    func():void onSaved = null
 }
 
 export ProjectPropsDialog? g_props = null   // 模块级单例（与新建工程/关于同款）
 
-func put_row(VBox vb, string caption, Label value) {
+func put_edit_row(VBox vb, string caption, Edit ed) {
+    vb.add(SDL3.createLabel({text: caption, font_size: 12.0,
+                             text_color: th.MUTED}), {basis: 18, shrink: 0, align: 0})
+    vb.add(ed, {basis: 30, shrink: 0, align: 3})
+}
+
+func put_label_row(VBox vb, string caption, Label value) {
     vb.add(SDL3.createLabel({text: caption, font_size: 12.0,
                              text_color: th.MUTED}), {basis: 18, shrink: 0, align: 0})
     vb.add(value, {basis: 22, shrink: 0, align: 0})
 }
 
-func clip_text(string s, int maxLen): string {
-    if s.len() <= maxLen { return s }
-    return s.slice(0, maxLen - 1) + "…"
+func prop_edit(string text): Edit {
+    return SDL3.createEdit({text: text, h: 30, font_size: 13.0,
+                            bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
 }
 
-export func show_props(IdeApp app, string root) {
+func save_props(IdeApp app, ProjectPropsDialog p) {
+    string nm = p.edName.get_text().trim()
+    if nm == "" {
+        app.set_status("工程名不能为空")
+        return
+    }
+    bool ok = proj.save_package(p.curRoot, nm,
+                                p.edVersion.get_text().trim(),
+                                p.edDesc.get_text().trim(),
+                                p.edEntry.get_text().trim())
+    if not ok {
+        app.set_status("保存 leno.toml 失败（检查文件权限）")
+        return
+    }
+    if p.onSaved != null { p.onSaved() }
+    p.dlg.hide()
+}
+
+export func show_props(IdeApp app, string root, func():void onSaved) {
     if g_props == null {
         var d = SDL3.createOverlayDialog({
-            w: 520, h: 440, title: "工程属性",
+            w: 540, h: 500, title: "工程属性",
             bg_color: th.BG_PANEL, border_color: th.LINE,
             text_color: th.TEXT, title_size: 15.0,
             close_hover_color: th.RED
         })
 
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 520, h: 400,
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 540, h: 460,
                                   pad_x: 24, pad_y: 12, spacing: 2})
-        var nameVal = SDL3.createLabel({text: "", font_size: 14.0, text_color: th.TEXT})
-        var versionVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.TEXT})
-        var entryVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.TEXT})
+        var edName = prop_edit("")
+        var edVersion = prop_edit("")
+        var edEntry = prop_edit("")
+        var edDesc = prop_edit("")
         var depsVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.TEXT})
-        var descVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.MUTED})
         var pathVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.TEXT})
-        put_row(vb, "工程名称", nameVal)
-        put_row(vb, "版本", versionVal)
-        put_row(vb, "入口文件", entryVal)
-        put_row(vb, "模块依赖", depsVal)
-        put_row(vb, "描述", descVal)
-        put_row(vb, "工程路径", pathVal)
-        put_row(vb, "运行环境", SDL3.createLabel({text: ctx.IDE_TARGET, font_size: 13.0,
-                                                   text_color: th.MUTED}))
+        put_edit_row(vb, "工程名称", edName)
+        put_edit_row(vb, "版本", edVersion)
+        put_edit_row(vb, "入口文件（相对工程根目录，留空 = 自动找 main.leno）", edEntry)
+        put_edit_row(vb, "描述", edDesc)
+        put_label_row(vb, "模块依赖", depsVal)
+        put_label_row(vb, "工程路径", pathVal)
+        put_label_row(vb, "运行环境", SDL3.createLabel({text: ctx.IDE_TARGET, font_size: 13.0,
+                                                          text_color: th.MUTED}))
 
         var row = SDL3.createHBox({pad_x: 0, pad_y: 10, spacing: 10, justify: 1})
-        var ok = SDL3.createButton({text: "关闭", w: 96, h: 34, font_size: 14,
-                                    bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
-                                    border: false, radius: 4})
-        ok.on_click(func() { d.hide() })
-        row.add(ok, {basis: 96, shrink: 0})
+        var cancel = SDL3.createButton({text: "取消", w: 90, h: 34, font_size: 14,
+                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                        border_color: th.LINE, radius: 4})
+        var saveBtn = SDL3.createButton({text: "保存", w: 96, h: 34, font_size: 14,
+                                         bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                         border: false, radius: 4})
+        row.add(cancel, {basis: 90, shrink: 0})
+        row.add(saveBtn, {basis: 96, shrink: 0})
         vb.add(row, {basis: 50, shrink: 0, align: 3})
         d.set_body(vb)
 
-        var p = new ProjectPropsDialog(dlg = d, nameVal = nameVal, versionVal = versionVal,
-                                       entryVal = entryVal, depsVal = depsVal,
-                                       descVal = descVal, pathVal = pathVal)
+        var p = new ProjectPropsDialog(dlg = d, edName = edName, edVersion = edVersion,
+                                       edEntry = edEntry, edDesc = edDesc,
+                                       depsVal = depsVal, pathVal = pathVal)
         g_props = p
+        cancel.on_click(func() { d.hide() })
+        saveBtn.on_click(func() { save_props(app, p) })
         app.win.addOverlayDialog(d)
     }
     if g_props is ProjectPropsDialog => p {
+        p.curRoot = root
+        p.onSaved = onSaved
         if root == "" {
-            p.nameVal.set_text("（未打开工程）")
-            p.versionVal.set_text("—")
-            p.entryVal.set_text("—")
+            p.edName.set_text("")
+            p.edVersion.set_text("")
+            p.edEntry.set_text("")
+            p.edDesc.set_text("")
             p.depsVal.set_text("—")
-            p.descVal.set_text("—")
             p.pathVal.set_text("—")
         } else {
             var info = proj.load(root)
-            p.nameVal.set_text(if info.name == "" then "（未命名）" else info.name)
-            p.versionVal.set_text(if info.version == "" then "—" else info.version)
-            p.entryVal.set_text(if info.entry == "" then "（无：缺少 entry 与 main.leno）" else info.entry)
+            p.edName.set_text(info.name)
+            p.edVersion.set_text(info.version)
+            p.edEntry.set_text(info.entry)
+            p.edDesc.set_text(info.description)
             p.depsVal.set_text(if info.requires.len() == 0 then "（无）"
                                else strings.join(info.requires, "、"))
-            p.descVal.set_text(if info.description == "" then "—" else clip_text(info.description, 56))
             p.pathVal.set_text(root)
         }
         p.dlg.show()

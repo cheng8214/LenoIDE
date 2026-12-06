@@ -92,3 +92,89 @@ export func entry_path(ProjectInfo info): string {
     if info.root == "" or info.entry == "" { return "" }
     return dirs.join(info.root, info.entry)
 }
+
+// TOML 字符串转义（只处理双引号，足够包名/描述）
+func _q(string s): string { return s.replace("\"", "\\\"") }
+
+// 把 [package] 的四个字段写回 leno.toml：
+//   · 逐行原地替换（保留 authors/license/[requires] 等其余内容与注释）
+//   · 缺的键插在 [package] 标题行之后；entry 传空串 ⇒ 删除该键
+//   · 没有 [package] ⇒ 在最前面补一段
+export func save_package(string root, string name, string version,
+                         string description, string entry): bool {
+    string p = dirs.join(root, "leno.toml")
+    string rawIn = ""
+    bool crlf = false
+    if files.exists(p) {
+        rawIn = files.read(p)
+        crlf = strings.has(rawIn, "\r\n")
+    }
+    Array[string] src = rawIn.replace("\r\n", "\n").replace("\r", "\n").lines()
+    Array[string] out = []
+    string sec = ""
+    int pkgAt = -1
+    bool hasName = false
+    bool hasVer = false
+    bool hasDesc = false
+    bool hasEntry = false
+
+    for src to raw {
+        string t = raw.trim()
+        if t.starts_with("[") and strings.ends_with(t, "]") {
+            sec = t.slice(1, t.len() - 2).trim()
+            if sec == "package" { pkgAt = out.len() }
+            out.add(raw)
+            continue
+        }
+        if sec == "package" {
+            int eq = _find_eq(raw)
+            if eq >= 0 {
+                string k = raw.slice(0, eq - 1).trim()
+                if k == "name" {
+                    out.add("name = \"" + _q(name) + "\""); hasName = true; continue
+                }
+                eif k == "version" {
+                    out.add("version = \"" + _q(version) + "\""); hasVer = true; continue
+                }
+                eif k == "description" {
+                    out.add("description = \"" + _q(description) + "\""); hasDesc = true; continue
+                }
+                eif k == "entry" {
+                    if entry != "" {
+                        out.add("entry = \"" + _q(entry) + "\"")
+                        hasEntry = true
+                    }
+                    continue
+                }
+            }
+        }
+        out.add(raw)
+    }
+
+    if pkgAt < 0 {
+        Array[string] pre = ["[package]",
+                             "name = \"" + _q(name) + "\"",
+                             "version = \"" + _q(version) + "\"",
+                             "description = \"" + _q(description) + "\""]
+        if entry != "" { pre.add("entry = \"" + _q(entry) + "\"") }
+        pre.add("")
+        for out to l { pre.add(l) }
+        out = pre
+    } else {
+        int at = pkgAt + 1
+        // 逆序插入 ⇒ 最终顺序 name / version / description / entry
+        if not hasEntry and entry != "" { out.insert(at, "entry = \"" + _q(entry) + "\"") }
+        if not hasDesc { out.insert(at, "description = \"" + _q(description) + "\"") }
+        if not hasVer { out.insert(at, "version = \"" + _q(version) + "\"") }
+        if not hasName { out.insert(at, "name = \"" + _q(name) + "\"") }
+    }
+
+    try {
+        string body = strings.join(out, "\n")
+        if crlf { body = body.replace("\n", "\r\n") }
+        files.write(p, body + (if crlf then "\r\n" else "\n"))
+        return true
+    } catch e {
+        return false
+    }
+}

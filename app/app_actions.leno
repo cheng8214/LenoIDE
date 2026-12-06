@@ -69,6 +69,8 @@ export func open_project_dir(IdeApp app, string dir) {
     g_lastDir = root                 // 下次「新建/打开工程」对话框仍从当前工程开始（与拆分前一致）
     var info = proj.load(root)       // ★ 2026-12-06：读 leno.toml（名字/版本/入口/依赖）
     g_project = info
+    settings.push_recent(root)       // 记录最近工程（去重、最多 12 条）
+    settings.write()
     lsp.cancel()                      // 切工程：把上一次的检查收掉
     lsp.set_root(root)                // initialize 的 rootUri（跨文件诊断要它）
     editor.close_all(app)             // 切换工程：旧工程的标签不再保留
@@ -78,6 +80,7 @@ export func open_project_dir(IdeApp app, string dir) {
     term_cwd_set(app, root)           // 终端提示符跟着工程目录
     // 右侧「属性 → 控件树」：当前没有标签 ⇒ 空态（打开入口后由切标签钩子刷新）
     side.refresh_widget_tree(app)
+    refresh_recent_menu(app)
     string entryAbs = proj.entry_path(info)
     if entryAbs != "" {
         app.set_status("已打开工程: " + root + "（入口 " + info.entry + "）")
@@ -86,6 +89,16 @@ export func open_project_dir(IdeApp app, string dir) {
     }
 
     if entryAbs != "" and files.exists(entryAbs) { open_path(app, entryAbs) }
+}
+
+// 工程属性保存后：重读 leno.toml，刷新工程名 / 标题
+func reload_project_meta(IdeApp app) {
+    if g_projectRoot == "" { return }
+    var info = proj.load(g_projectRoot)
+    g_project = info
+    app.projectName = info.name
+    app.title.set_title(ctx.window_title(app))
+    app.set_status("工程属性已保存: " + info.name)
 }
 
 // 打开磁盘文件（资源树点文件时用）：同名标签已存在就切过去，不重复开
@@ -120,6 +133,7 @@ export func open_path(IdeApp app, string path) {
 // 「视图」菜单里那些开关项的勾，与 IdeApp 的布尔状态对齐。
 // 每次切换后（以及构建菜单时）调一次 —— MenuBar 的勾是绘制态，不会自己去看 app。
 export func sync_menu_checks(IdeApp app) {
+    refresh_recent_menu(app)
     int vi = app.menu.menuIndex("视图")
     if vi < 0 { return }
     app.menu.setItemChecked(vi, "panel_explorer", app.showExplorer)
@@ -128,6 +142,25 @@ export func sync_menu_checks(IdeApp app) {
     app.menu.setItemChecked(vi, "toggle_guides", app.indentGuides)
     app.menu.setItemChecked(vi, "toggle_curline", app.curLine)
     app.menu.setItemChecked(vi, "toggle_colors", app.colorSwatches)
+}
+
+// 重建「文件 → 最近工程」子菜单（settings.recent 是唯一数据源）
+export func refresh_recent_menu(IdeApp app) {
+    if app.recentMenuIdx < 0 or app.recentItemIdx < 0 { return }
+    app.menu.clearSubmenu(app.recentMenuIdx, app.recentItemIdx)
+    var rec = settings.recent()
+    if rec.len() == 0 {
+        app.menu.addSubmenuItem(app.recentMenuIdx, app.recentItemIdx,
+            {label: "（暂无最近工程）", id: "recent_none", enabled: false})
+        return
+    }
+    for rec.len() to i {
+        app.menu.addSubmenuItem(app.recentMenuIdx, app.recentItemIdx,
+            {label: dirs.basename(rec[i]), id: "recent:" + _str(i)})
+    }
+    app.menu.addSubmenuSeparator(app.recentMenuIdx, app.recentItemIdx)
+    app.menu.addSubmenuItem(app.recentMenuIdx, app.recentItemIdx,
+        {label: "清除最近工程", id: "recent_clear"})
 }
 
 export func menu(IdeApp app, string menuName, string id) {
@@ -203,8 +236,24 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "build" { build(app); return }
     if id == "new_project" { new_project(app); return }
     if id == "open_project" { open_project(app); return }
+    if strings.starts_with(id, "recent:") {
+        int idx = _int(id.slice(7, id.len() - 1))
+        var rec = settings.recent()
+        if idx >= 0 and idx < rec.len() { open_project_dir(app, rec[idx]) }
+        return
+    }
+    if id == "recent_clear" {
+        settings.clear_recent()
+        settings.write()
+        refresh_recent_menu(app)
+        app.set_status("已清除最近工程")
+        return
+    }
     if id == "about" { about.show_about(app); return }
-    if id == "project_props" { props.show_props(app, g_projectRoot); return }
+    if id == "project_props" {
+        props.show_props(app, g_projectRoot, func() { reload_project_meta(app) })
+        return
+    }
     if id == "project_clean" { clean_cache(app); return }
     // ⚠ 这些开关都即时落盘（settings.save）：重启后保持上次的选择
     if id == "panel_explorer" {

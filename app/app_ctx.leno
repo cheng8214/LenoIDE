@@ -39,6 +39,8 @@ export struct IdeApp {
     bool wantQuit = false
     bool showExplorer = true         // 视图 → 工程资源管理器（左栏显隐）
     bool showInspector = true        // 视图 → 属性面板（右栏显隐）
+    int recentMenuIdx = -1           // 「文件」菜单索引（最近工程子菜单挂这里）
+    int recentItemIdx = -1           // 「最近工程」项索引（启动时由 title_bar 填）
     bool colorSwatches = true        // 视图 → 颜色色块（IDE 里默认开启；框架默认关）
     bool wordWrap = false            // 视图 → 自动换行（对已开标签即时生效）
     bool indentGuides = true         // 视图 → 缩进参考线
