@@ -84,7 +84,7 @@ export func build_title(IdeApp app) {
 
     var mView = mb.addMenu("视图")
     mb.addItem(mView, {label: "工程资源管理器", id: "panel_explorer", image: th.icon_path("panel_left"), checkable: true})
-    mb.addItem(mView, {label: "控件工具箱", id: "panel_toolbox", image: th.icon_path("toolbox")})
+    mb.addItem(mView, {label: "控件工具箱", id: "panel_toolbox", image: th.icon_path("toolbox"), checkable: true})
     mb.addItem(mView, {label: "属性面板", id: "panel_inspector", image: th.icon_path("panel_right"), checkable: true})
     mb.addSeparator(mView)
     mb.addItem(mView, {label: "自动换行", id: "toggle_wrap", image: th.icon_path("wrap"), checkable: true})

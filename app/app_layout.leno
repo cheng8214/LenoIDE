@@ -17,6 +17,7 @@ import "../ui/title_bar.leno" as titlebar
 import "../ui/toolbar.leno" as toolbar
 import "../ui/activity_bar.leno" as activity
 import "../ui/explorer.leno" as explorer
+import "../ui/toolbox.leno" as toolbox
 import "../ui/editor.leno" as editor
 import "../ui/console.leno" as console
 import "../ui/side_panel.leno" as side
@@ -66,13 +67,22 @@ export func build(IdeApp app) {
         eif id == "lsp_refs" { act.find_references(a) }
     })
 
-    // 外栏：左侧资源管理器 | 内栏
+    // 左栏内部：资源管理器 / 控件工具箱（纵向 splitter；工具箱由视图菜单显隐）
+    app.leftSplit = SDL3.createSplitter({
+        orientation: 1, ratio: st.rLeft,
+        min_first: 120, min_second: 120,
+        sep_width: 2, hit_pad: 3
+    })
+    app.leftSplit.set_first(explorer.build_explorer(app))
+    app.leftSplit.set_second(toolbox.build_toolbox(app))
+
+    // 外栏：左栏 | 内栏
     app.outer = SDL3.createSplitter({
         orientation: 0, ratio: st.rOuter,
         min_first: 180, min_second: 420,
         sep_width: 2, hit_pad: 3
     })
-    app.outer.set_first(explorer.build_explorer(app))
+    app.outer.set_first(app.leftSplit)
     app.outer.set_second(app.inner)
 
     var body = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0})
@@ -85,7 +95,7 @@ export func build(IdeApp app) {
     app.win.setRootAt(root, 0, titleH)
 
     // 面板显隐 / 底部页签：按上次保存的状态恢复（build 里创建完才能设）
-    app.outer.set_first_visible(app.showExplorer)
+    act.apply_left_visibility(app)
     app.inner.set_second_visible(app.showInspector)
     if st.bottomTab >= 0 and st.bottomTab <= 2 { app.bottomTabs.set_active(st.bottomTab) }
     act.sync_menu_checks(app)

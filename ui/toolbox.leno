@@ -1,16 +1,147 @@
 // ui/toolbox.leno —— 控件工具箱（左栏下）
 //
-// 参考界面是"搜索框 + 3 列图标格"；这里先用文字按钮，保证盲点也能用，
-// 图标（LenoImage / 内嵌资源）后续替换文字。
+// ★ 2026-12-06：从"只回状态"升级为**真正插入代码**：
+//   · 每个按钮在光标处插入一条 `var xxx = SDL3.createYyy({…})`（唯一变量名 + 跟随当前缩进）
+//   · 文件里没有 `import "SDL3"` 时顺带补一行 import
+//   · 搜索框真正过滤控件目录
 import "SDL3" as SDL3
 use SDL3.(GroupBox, VBox, GridLayout, Edit, Button)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
+import "../app/app_actions.leno" as act
 import "theme.leno" as th
 
-// 控件目录（原先是 data/sample.leno 里的演示数据；示例工程删掉后收到这里）
-func toolbox_items(): Array[string] {
-    return ["按钮", "文本", "输入框", "复选框", "单选框", "下拉框", "滑块", "进度条", "图片"]
+// 目录项：中文名 + Leno 工厂 + 变量名前缀 + 默认 opts 片段
+struct ToolDef {
+    string id = ""
+    string label = ""
+    string typ = ""
+    string base = ""
+    string opts = ""
+}
+
+// 控件目录（顺序即界面顺序）
+func toolbox_defs(): Array[ToolDef] {
+    Array[ToolDef] out = []
+    out.add(new ToolDef(id = "button", label = "按钮", typ = "createButton", base = "btn",
+        opts = "text: \"按钮\", x: 20, y: 20, w: 100, h: 34"))
+    out.add(new ToolDef(id = "label", label = "文本", typ = "createLabel", base = "lbl",
+        opts = "text: \"文本\""))
+    out.add(new ToolDef(id = "edit", label = "输入框", typ = "createEdit", base = "edit",
+        opts = "placeholder: \"请输入\", w: 220, h: 32"))
+    out.add(new ToolDef(id = "checkbox", label = "复选框", typ = "createCheckBox", base = "chk",
+        opts = "text: \"复选框\", checked: true"))
+    out.add(new ToolDef(id = "radio", label = "单选框", typ = "createRadioButton", base = "rdo",
+        opts = "text: \"单选框\", group: \"group1\", checked: true"))
+    out.add(new ToolDef(id = "combo", label = "下拉框", typ = "createComboBox", base = "cbo",
+        opts = "items: [\"选项 1\", \"选项 2\"], selected: 0, w: 180, h: 32"))
+    out.add(new ToolDef(id = "slider", label = "滑块", typ = "createSlider", base = "sld",
+        opts = "min: 0, max: 100, value: 50, w: 200, h: 24"))
+    out.add(new ToolDef(id = "progress", label = "进度条", typ = "createProgressBar", base = "prg",
+        opts = "min: 0, max: 100, value: 60, w: 200, h: 16"))
+    out.add(new ToolDef(id = "image", label = "图片", typ = "createImageView", base = "img",
+        opts = "image_path: \"\", w: 160, h: 120"))
+    return out
+}
+
+// ==================== 插入代码 ====================
+
+func _is_ident_char(string c): bool {
+    if c == "" { return false }
+    int b = c.byte(0)
+    if b >= 48 and b <= 57 { return true }       // 0-9
+    if b >= 65 and b <= 90 { return true }       // A-Z
+    if b >= 97 and b <= 122 { return true }      // a-z
+    return b == 95                               // _
+}
+
+// text 里是否已有完整标识符 word（避免 btn 把 btn2 当成已存在）
+func _has_ident(string text, string word): bool {
+    int n = text.len()
+    int m = word.len()
+    if m == 0 { return false }
+    int i = 0
+    while i + m <= n {
+        if text.slice(i, i + m - 1) == word {
+            bool leftOk = i == 0 or not _is_ident_char(text[i - 1])
+            int e = i + m
+            bool rightOk = e >= n or not _is_ident_char(text[e])
+            if leftOk and rightOk { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func _unique_name(string text, string base): string {
+    string name = base
+    int k = 2
+    while _has_ident(text, name) {
+        name = base + _str(k)
+        k = k + 1
+    }
+    return name
+}
+
+func _blank_line(string s): bool {
+    int i = 0
+    while i < s.len() {
+        string c = s[i]
+        if c != " " and c != "\t" { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// 在光标处插入一条控件创建代码
+func insert_widget(IdeApp app, string id) {
+    var defs = toolbox_defs()
+    int di = -1
+    for defs.len() to i {
+        if defs[i].id == id { di = i; break }
+    }
+    if di < 0 { return }
+
+    string text = app.editor.get_text()
+    string name = _unique_name(text, defs[di].base)
+    int line = app.editor.get_cursor_line()
+    int col = app.editor.get_cursor_col()
+    string indent = ""
+    string lt = app.editor.get_line(line)
+    if col == 0 and _blank_line(lt) {
+        // 空行：保留缩进、插到行尾（避免留下行尾空格）
+        indent = lt
+        app.editor.set_cursor(line, lt.len())
+    }
+    string code = indent + "var " + name + " = SDL3." + defs[di].typ
+                  + "({" + defs[di].opts + "})"
+    // 新文件没有 SDL3 时补 import，保证插完就能编
+    if text.find("import \"SDL3\"") < 0 and text.find("import SDL3") < 0 {
+        code = "import \"SDL3\" as SDL3\n" + code
+    }
+    act.insert_code_at_cursor(app, code, defs[di].label + "代码")
+}
+
+// ==================== 界面 ====================
+
+// 按过滤词重建按钮格，返回可见数量
+func fill_grid(IdeApp app, GridLayout grid, string filter): int {
+    grid.clear()
+    int n = 0
+    for toolbox_defs() to d {
+        if filter != "" and d.label.find(filter) < 0 and d.typ.find(filter) < 0
+           and d.base.find(filter) < 0 {
+            continue
+        }
+        string id = d.id
+        var b = SDL3.createButton({text: d.label, w: 76, h: 28, font_size: 12,
+                                   bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                   border_color: th.LINE, tip: "插入 " + d.typ})
+        b.on_click(func() { insert_widget(app, id) })
+        grid.add(b, {})
+        n = n + 1
+    }
+    return n
 }
 
 export func build_toolbox(IdeApp app): GroupBox {
@@ -21,23 +152,18 @@ export func build_toolbox(IdeApp app): GroupBox {
 
     var search = SDL3.createEdit({h: 26, font_size: 12, placeholder: "搜索控件（按钮 / 文本）",
                                  bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
+    var grid = SDL3.createGridLayout({cols: 3, spacing: 6, pad_x: 0, pad_y: 0,
+                                      col_spacing: 6, row_spacing: 6})
     search.on_change(func() {
-        // v1：搜索只改提示，过滤逻辑随控件目录一起接
-        app.set_status("工具箱搜索：" + search.get_text())
+        int n = fill_grid(app, grid, search.get_text())
+        app.set_status("工具箱：匹配 " + _str(n) + " 个控件")
     })
     vb.add(search, {basis: 26, shrink: 0, align: 3})
 
-    var grid = SDL3.createGridLayout({cols: 3, spacing: 6, pad_x: 0, pad_y: 0,
-                                      col_spacing: 6, row_spacing: 6})
-    for toolbox_items() to name {
-        var b = SDL3.createButton({text: name, w: 76, h: 28, font_size: 12,
-                                   bg_color: th.BG_PANEL2, text_color: th.TEXT,
-                                   border_color: th.LINE})
-        b.on_click(func() { app.set_status("插入 " + name + "：可视化设计器下一阶段接入") })
-        grid.add(b, {})
-    }
+    fill_grid(app, grid, "")
     vb.add(grid, {grow: 1, shrink: 1, align: 3})
 
     box.setLayoutPadded(vb, 6)
+    app.toolbox = box
     return box
 }

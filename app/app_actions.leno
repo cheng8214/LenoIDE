@@ -167,11 +167,22 @@ export func restore_session(IdeApp app) {
 
 // 「视图」菜单里那些开关项的勾，与 IdeApp 的布尔状态对齐。
 // 每次切换后（以及构建菜单时）调一次 —— MenuBar 的勾是绘制态，不会自己去看 app。
+// 左栏整体显隐：资源管理器 / 工具箱都关 ⇒ 整列收起（编辑区占满）；
+// 否则整列显示，内部再按各自开关收起对应半栏。
+export func apply_left_visibility(IdeApp app) {
+    bool showLeft = app.showExplorer or app.showToolbox
+    app.outer.set_first_visible(showLeft)
+    if not showLeft { return }
+    app.leftSplit.set_first_visible(app.showExplorer)
+    app.leftSplit.set_second_visible(app.showToolbox)
+}
+
 export func sync_menu_checks(IdeApp app) {
     refresh_recent_menu(app)
     int vi = app.menu.menuIndex("视图")
     if vi < 0 { return }
     app.menu.setItemChecked(vi, "panel_explorer", app.showExplorer)
+    app.menu.setItemChecked(vi, "panel_toolbox", app.showToolbox)
     app.menu.setItemChecked(vi, "panel_inspector", app.showInspector)
     app.menu.setItemChecked(vi, "toggle_wrap", app.wordWrap)
     app.menu.setItemChecked(vi, "toggle_guides", app.indentGuides)
@@ -296,7 +307,7 @@ export func menu(IdeApp app, string menuName, string id) {
     // ⚠ 这些开关都即时落盘（settings.save）：重启后保持上次的选择
     if id == "panel_explorer" {
         app.showExplorer = not app.showExplorer
-        app.outer.set_first_visible(app.showExplorer)
+        apply_left_visibility(app)
         sync_menu_checks(app)
         settings.save(app)
         app.set_status(if app.showExplorer then "显示 工程资源管理器" else "隐藏 工程资源管理器")
@@ -310,7 +321,14 @@ export func menu(IdeApp app, string menuName, string id) {
         app.set_status(if app.showInspector then "显示 属性面板" else "隐藏 属性面板")
         return
     }
-    if id == "panel_toolbox" { app.set_status("控件工具箱：左侧面板下一阶段接入"); return }
+    if id == "panel_toolbox" {
+        app.showToolbox = not app.showToolbox
+        apply_left_visibility(app)
+        sync_menu_checks(app)
+        settings.save(app)
+        app.set_status(if app.showToolbox then "显示 控件工具箱" else "隐藏 控件工具箱")
+        return
+    }
     if id == "toggle_colors" {
         app.colorSwatches = not app.colorSwatches
         for app.editors to ed { ed.set_color_swatches(app.colorSwatches) }
@@ -1254,6 +1272,19 @@ export func close_all_tabs(IdeApp app) {
     editor.close_all(app)
 }
 
+// 在光标处插入一段代码（编辑菜单 / 控件工具箱共用）；插完顺手刷新控件树
+export func insert_code_at_cursor(IdeApp app, string code, string label) {
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+    if code == "" { return }
+    if app.editor.insert_text(code) {
+        focus_editor(app)
+        side.refresh_widget_tree(app)
+        app.set_status("已插入" + label)
+    } else {
+        app.set_status("插入失败（只读文件?）")
+    }
+}
+
 // 在光标处插入一段代码（编辑 → 插入窗口 / 按钮 / 文本）
 func insert_snippet(IdeApp app, string kind) {
     if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
@@ -1270,12 +1301,7 @@ func insert_snippet(IdeApp app, string kind) {
         name = "文本"
     }
     if s == "" { return }
-    if app.editor.insert_text(s) {
-        focus_editor(app)
-        app.set_status("已插入" + name + "代码")
-    } else {
-        app.set_status("插入失败（只读文件?）")
-    }
+    insert_code_at_cursor(app, s, name + "代码")
 }
 
 // 清理工程缓存（.lenocache / .lenocache_lsp 都是按目录生成的，删掉即强制全量重编）
@@ -1820,8 +1846,9 @@ export func reset_layout(IdeApp app) {
     app.outer.set_ratio(st.rOuter)
     app.inner.set_ratio(st.rInner)
     app.mid.set_ratio(st.rMid)
+    app.leftSplit.set_ratio(st.rLeft)
     // 重置布局顺带把被隐藏的侧栏恢复（不然"重置"之后还是空的）
-    app.outer.set_first_visible(app.showExplorer)
+    apply_left_visibility(app)
     app.inner.set_second_visible(app.showInspector)
     sync_menu_checks(app)
     app.set_status("布局已重置")

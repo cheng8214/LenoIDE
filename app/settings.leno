@@ -4,8 +4,8 @@
 //   不放进工程目录：这些是"这台机器上的编辑器偏好"，跟着工程走反而会在切工程时被覆盖。
 //
 // 存什么（"所有选项"）：
-//   · 布局：三根 splitter 的比例（左栏 / 右栏 / 底部面板）
-//   · 面板显隐：工程资源管理器、属性面板
+//   · 布局：四根 splitter 的比例（左栏内外 / 右栏 / 底部面板）
+//   · 面板显隐：工程资源管理器、控件工具箱、属性面板
 //   · 编辑器：自动换行 / 缩进参考线 / 当前行高亮 / 颜色色块
 //   · 界面：底部页签选中项（终端 / 日志 / 问题）
 //   · 窗口尺寸
@@ -24,7 +24,9 @@ export struct Settings {
     float rOuter = 0.20          // 左栏占比
     float rInner = 0.80          // 中栏占比（右侧余下给属性面板）
     float rMid = 0.78            // 编辑区占比（下方余下给底部面板）
+    float rLeft = 0.62           // 左栏内部：资源管理器占比（余下给工具箱）
     bool showExplorer = true
+    bool showToolbox = true
     bool showInspector = true
     bool wordWrap = false
     bool indentGuides = true
@@ -70,11 +72,13 @@ export func load() {
         g_s.rOuter = _float(l.get("outer", g_s.rOuter))
         g_s.rInner = _float(l.get("inner", g_s.rInner))
         g_s.rMid = _float(l.get("mid", g_s.rMid))
+        g_s.rLeft = _float(l.get("left", g_s.rLeft))
     }
     var pn = d.get("panels", null)
     if pn is Dict {
         Dict q = pn as Dict
         g_s.showExplorer = _bool(q.get("explorer", g_s.showExplorer))
+        g_s.showToolbox = _bool(q.get("toolbox", g_s.showToolbox))
         g_s.showInspector = _bool(q.get("inspector", g_s.showInspector))
     }
     var ed = d.get("editor", null)
@@ -133,6 +137,7 @@ export func load() {
 export func apply_to_app(IdeApp app) {
     var s = g_s
     app.showExplorer = s.showExplorer
+    app.showToolbox = s.showToolbox
     app.showInspector = s.showInspector
     app.wordWrap = s.wordWrap
     app.autoSave = s.autoSave
@@ -147,7 +152,9 @@ export func save(IdeApp app) {
     g_s.rOuter = app.outer.get_ratio()
     g_s.rInner = app.inner.get_ratio()
     g_s.rMid = app.mid.get_ratio()
+    g_s.rLeft = app.leftSplit.get_ratio()
     g_s.showExplorer = app.showExplorer
+    g_s.showToolbox = app.showToolbox
     g_s.showInspector = app.showInspector
     g_s.wordWrap = app.wordWrap
     g_s.autoSave = app.autoSave
@@ -207,8 +214,10 @@ export func write() {
         string p = path()
         dirs.mkdir_p(dirs.dirname(p))
         Dict d = {
-            "layout": {"outer": g_s.rOuter, "inner": g_s.rInner, "mid": g_s.rMid},
-            "panels": {"explorer": g_s.showExplorer, "inspector": g_s.showInspector},
+            "layout": {"outer": g_s.rOuter, "inner": g_s.rInner, "mid": g_s.rMid,
+                       "left": g_s.rLeft},
+            "panels": {"explorer": g_s.showExplorer, "toolbox": g_s.showToolbox,
+                       "inspector": g_s.showInspector},
             "editor": {"wrap": g_s.wordWrap, "guides": g_s.indentGuides,
                        "curline": g_s.curLine, "colors": g_s.colorSwatches,
                        "autosave": g_s.autoSave},

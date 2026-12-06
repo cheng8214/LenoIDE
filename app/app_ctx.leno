@@ -3,7 +3,7 @@
 // 约定：ui/*.leno 里的 build_xxx(app) 负责创建控件并写回这里；
 //       app/app_actions.leno 只通过这里的引用改状态，不创建控件。
 import "SDL3" as SDL3
-use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel, MenuBar)
+use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel, MenuBar, GroupBox)
 
 export struct IdeApp {
     Window win
@@ -14,9 +14,11 @@ export struct IdeApp {
     Splitter outer      // 左栏 | 中+右
     Splitter inner      // (编辑区/底部) | 右栏
     Splitter mid        // 编辑区 | 底部面板
+    Splitter leftSplit  // 左栏内部：资源管理器 | 控件工具箱
 
     Array[Button] activity
     TreeView explorer
+    GroupBox toolbox                // 控件工具箱（视图菜单显隐用）
     TabControl tabs
     Edit editor
     Array[Edit] editors
@@ -40,7 +42,8 @@ export struct IdeApp {
     TreeView refsTree               // 引用页：查找引用结果（点击跳转）
 
     bool wantQuit = false
-    bool showExplorer = true         // 视图 → 工程资源管理器（左栏显隐）
+    bool showExplorer = true         // 视图 → 工程资源管理器（左栏上半）
+    bool showToolbox = true          // 视图 → 控件工具箱（左栏下半）
     bool showInspector = true        // 视图 → 属性面板（右栏显隐）
     int recentMenuIdx = -1           // 「文件」菜单索引（最近工程子菜单挂这里）
     int recentItemIdx = -1           // 「最近工程」项索引（启动时由 title_bar 填）
