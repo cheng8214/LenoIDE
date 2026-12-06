@@ -1984,6 +1984,7 @@ export func reset_layout(IdeApp app) {
     app.outer.set_ratio(st.rOuter)
     app.inner.set_ratio(st.rInner)
     app.mid.set_ratio(st.rMid)
+    app.sideSplit.set_ratio(st.rSide)
     // 重置布局顺带把被隐藏的侧栏恢复（不然"重置"之后还是空的）
     apply_left_visibility(app)
     app.inner.set_second_visible(app.showInspector)

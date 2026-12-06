@@ -3,11 +3,23 @@
 // 设计稿（2026-12-06）：顶部两个页签占满面板宽度（属性 / AI 助手，激活页蓝字 + 下划线），
 // 属性页里是「控件树」（空态显示"还没有工程"）。原来的 代码结构 / 属性 / AI 三段竖排已去掉。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, TabControl, TreeView, Label, Button, ComboBox, Edit)
+use SDL3.(VBox, HBox, TabControl, TreeView, Label, Button, ComboBox, Edit, Splitter)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
+import "../app/settings.leno" as settings
 import "../data/widget_tree.leno" as wt
 import "theme.leno" as th
+
+// ---- .ui 设计标签：属性页交给 designer 接管（窗口属性 / 控件属性）----
+// 为什么要绕一道：designer 已经 import 了本文件（要用属性表单和控件树），
+// 本文件再 import designer 就成环。⇒ 由 designer 在打开设计页时把两个回调注册进来：
+//   · refresh：当前标签是 .ui 设计页 ⇒ 自己把标题/树/表单铺好并返回 true
+//   · click  ：控件树里点了 .ui 节点 ⇒ 选中画布上的控件（返回 true 表示已处理）
+var g_uiRefresh = func(IdeApp app): bool { return false }
+var g_uiClick = func(IdeApp app, Dict d): bool { return false }
+
+export func on_ui_refresh(func(IdeApp): bool cb) { g_uiRefresh = cb }
+export func on_ui_click(func(IdeApp, Dict): bool cb) { g_uiClick = cb }
 
 // 属性名 → 中文（没列到的直接显示原文，比如以后新增的键）
 func prop_label(string key): string {
@@ -257,6 +269,10 @@ export func show_widget_data(IdeApp app, Dict d) {
 // 控件树里点一个节点 ⇒ 下方属性表单显示可编辑属性，同时光标跳到源码那一行
 func goto_widget(IdeApp app, int id) {
     Dict d = app.sideTree.get_data(id)
+    // .ui 设计标签：节点来自 .ui 文档（data.kind = "ui"），交给 designer 选中画布控件
+    if _str(d.get("kind", "")) == "ui" {
+        if g_uiClick(app, d) { return }
+    }
     if _str(d.get("kind", "")) != "widget" { return }
     int line = _int(d.get("line", 0))
     string typ = _str(d.get("type", ""))
@@ -271,6 +287,9 @@ func goto_widget(IdeApp app, int id) {
 
 // 重新扫描当前文本标签 ⇒ 刷新右侧控件树（切标签 / 保存 / 手动刷新时调）
 export func refresh_widget_tree(IdeApp app) {
+    // ★ 2026-12-06：.ui 设计标签没有"源码控控件树"（它不是文本文件），
+    //   右栏改由 designer 画窗口属性 / 选中控件的属性（见文件头回调说明）。
+    if g_uiRefresh(app) { return }
     app.sideTitle.set_text("控件树")
     if app.activeTab < 0 or app.activeTab >= app.tabNames.len() {
         app.sideTree.set_placeholder("还没有工程")
@@ -344,7 +363,6 @@ export func build_side(IdeApp app): TabControl {
         arrow_color: th.MUTED,
         placeholder: "还没有工程"
     })
-    propPage.add(app.sideTree, {grow: 1, shrink: 1, align: 3})
     app.sideTree.on_click(func(int id) { goto_widget(app, id) })
 
     // 树下方：选中控件的属性表单（可编辑；固定高度 + 内部滚动）
@@ -353,7 +371,19 @@ export func build_side(IdeApp app): TabControl {
     })
     app.sidePropsBox = SDL3.createVBox({pad_x: 10, pad_y: 6, spacing: 4})
     app.sideProps.set_content(app.sidePropsBox)
-    propPage.add(app.sideProps, {basis: 200, shrink: 0, align: 3})
+    // ★ 2026-12-06：树与表单之间补一根**可上下拖动**的分割条（用户："这里面怎么没有分割条"）。
+    //   原来是死高度（树 grow + 表单 basis 200）⇒ 控件多了表单挤、控件少了树浪费空间。
+    //   比例持久化到设置里（退出时 settings.save 会读 get_ratio）。
+    var sp = SDL3.createSplitter({
+        orientation: 1, ratio: settings.get().rSide,
+        min_first: 120, min_second: 120,
+        sep_width: 3, hit_pad: 4,
+        sep_color: th.LINE, hover_color: th.ACCENT_SOLID   // 默认色太浅，浅色主题下几乎看不见
+    })
+    sp.set_first(app.sideTree)
+    sp.set_second(app.sideProps)
+    propPage.add(sp, {grow: 1, shrink: 1, align: 3})
+    app.sideSplit = sp
     tabs.setPageLayout(0, propPage)
 
     // ==================== 页 1：引用（查找引用结果）====================

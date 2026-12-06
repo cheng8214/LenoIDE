@@ -24,6 +24,7 @@ export struct Settings {
     float rOuter = 0.20          // 左栏占比
     float rInner = 0.80          // 中栏占比（右侧余下给属性面板）
     float rMid = 0.78            // 编辑区占比（下方余下给底部面板）
+    float rSide = 0.60           // 属性页：控件树占比（下面余下给属性表单）
     bool showExplorer = true
     bool showToolbox = true
     bool showInspector = true
@@ -71,6 +72,7 @@ export func load() {
         g_s.rOuter = _float(l.get("outer", g_s.rOuter))
         g_s.rInner = _float(l.get("inner", g_s.rInner))
         g_s.rMid = _float(l.get("mid", g_s.rMid))
+        g_s.rSide = _float(l.get("side", g_s.rSide))
     }
     var pn = d.get("panels", null)
     if pn is Dict {
@@ -150,6 +152,7 @@ export func save(IdeApp app) {
     g_s.rOuter = app.outer.get_ratio()
     g_s.rInner = app.inner.get_ratio()
     g_s.rMid = app.mid.get_ratio()
+    g_s.rSide = app.sideSplit.get_ratio()
     g_s.showExplorer = app.showExplorer
     g_s.showToolbox = app.showToolbox
     g_s.showInspector = app.showInspector
@@ -211,7 +214,8 @@ export func write() {
         string p = path()
         dirs.mkdir_p(dirs.dirname(p))
         Dict d = {
-            "layout": {"outer": g_s.rOuter, "inner": g_s.rInner, "mid": g_s.rMid},
+            "layout": {"outer": g_s.rOuter, "inner": g_s.rInner, "mid": g_s.rMid,
+                       "side": g_s.rSide},
             "panels": {"explorer": g_s.showExplorer, "toolbox": g_s.showToolbox,
                        "inspector": g_s.showInspector},
             "editor": {"wrap": g_s.wordWrap, "guides": g_s.indentGuides,

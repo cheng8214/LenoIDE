@@ -6,7 +6,8 @@
 //   · 点预览里的控件 ⇒ 右侧属性表单同步选中；拖非容器控件 ⇒ 松手后把 x/y 写回源码
 //   · 编辑器文本一变（打字 / 属性编辑）⇒ 下一帧自动重解析，预览跟着更新
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, Label, Button, Canvas, Font, Renderer, Widget, Panel, Color, SDL_Rect)
+use SDL3.(VBox, HBox, Label, Button, Canvas, Font, Renderer, Widget, Panel, Color, SDL_Rect,
+         ComboBox, Edit)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../data/widget_tree.leno" as wt
@@ -106,6 +107,12 @@ func pend_tick(IdeApp app) {
             if dx > g_winW - 8.0 { dx = g_winW - 8.0 }
             if dy > g_winH - 8.0 { dy = g_winH - 8.0 }
             ui_add(pid, dx, dy)
+            // 新控件直接选中，右栏显示它的属性（省得再去画布上点一下）
+            if g_nodes.len() > 0 {
+                g_sel = g_nodes.len() - 1
+                g_texDirty = true
+                side.refresh_widget_tree(app)
+            }
         }
         SDL3.requestRedraw()
         return
@@ -129,8 +136,10 @@ export func draw_drag_ghost(Renderer r) {
 // .ui 设计页（主区标签）模式：数据源是 .ui 文件而不是编辑器文本
 bool g_uiMode = false
 string g_uiPath = ""
-Dict g_uiDoc = {}
-Array[Dict] g_docs = []      // 与 g_nodes 平行：指向 .ui 里的节点 dict（写回用）     // 上一次重解析的时间（节流用）
+// ⚠ 必须是 `Dict[string, any]`：窗口/控件里既有数字（w/h/x/y）又有字符串（title/text/style），
+//   裸 `Dict` 会被**第一次写入**定死值类型 ⇒ 后面写别的类型直接编译报错。
+Dict[string, any] g_uiDoc = {}
+Array[Dict[string, any]] g_docs = []   // 与 g_nodes 平行：指向 .ui 里的节点 dict（写回用）
 // 窗口底色：从源码里 `r.clearColor(#xxxxxx)` 抠出来（深色主题的应用预览才不会一片白）
 Color g_winBg = #FFFFFFFF
 
@@ -1062,7 +1071,8 @@ func _show_selected(IdeApp app) {
     if g_sel < 0 or g_sel >= g_nodes.len() { return }
     var n = g_nodes[g_sel]
     if g_uiMode {
-        // .ui 设计页：没有源码行可跳，只更新状态栏
+        // .ui 设计页：没有源码行可跳 ⇒ 右栏换成「窗口属性 / 控件属性」
+        side.refresh_widget_tree(app)
         app.set_status("设计：" + n.typ + " " + n.name + "  x=" + _str(_int(n.x))
                        + ", y=" + _str(_int(n.y)))
         return
@@ -1326,26 +1336,12 @@ func _json_props(Dict d): string {
     return strings.join(out, "\n")
 }
 
+// .ui 节点 → 控件 opts
+// ★ 2026-12-06：**不再自己抄一份键表**。原来这里和框架 `sdl_ui.leno` 各有一份，
+//   必然漂移（设计器能改的键，运行时可能根本不认 ⇒ "改了没反应"）。
+//   现在统一走 `SDL3.ui_opts`（框架那份，键表已按 SDL3.leno 的 @optkeys 放宽）⇒ 预览 = 运行时。
 func _opts_from_json(Dict d): Dict[string, any] {
-    Dict[string, any] o = {}
-    for ["x", "y", "font_size", "radius", "spacing", "pad_x", "pad_y",
-         "min", "max", "value"] to k {
-        if d.has(k) { o.set(k, _vnum(d.get(k, null), 0.0)) }
-    }
-    for ["text", "title", "placeholder", "tip", "image_path"] to k {
-        if d.has(k) { o.set(k, _str(d.get(k, ""))) }
-    }
-    for ["checked", "wrap", "readonly", "multiline", "password"] to k {
-        if d.has(k) and d.get(k, false) is bool { o.set(k, d.get(k, false) as bool) }
-    }
-    if d.has("style") { o.set("type", _str(d.get("style", ""))) }
-    for ["bg_color", "text_color", "border_color", "hover_color"] to k {
-        if d.has(k) {
-            Color c = _hex(_str(d.get(k, "")), 0)
-            if c != 0 { o.set(k, c) }
-        }
-    }
-    return o
+    return SDL3.ui_opts(d)
 }
 
 func _ui_walk(Array kids, int depth) {
@@ -1501,9 +1497,501 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     }
 }
 
+// ==================== 右栏：.ui 模式下的「窗口属性 / 控件属性」====================
+// 背景：.ui 设计页不是一个文本标签，右边原来照文本模式去扫"createXxx"控件树 ⇒ 空树 +
+//   "当前标签不是文本文件"。用户："这里 ui 文件窗口是没有控件树的，改成窗口属性、按钮属性配置"。
+// 现在：整棵 .ui 文档结构进控件树（窗口 + 各控件），下面表单直接改 .ui JSON 并写盘。
+func ui_prop_label(string key): string {
+    if key == "title" { return "标题" }
+    if key == "w" { return "宽" }
+    if key == "h" { return "高" }
+    if key == "bg" { return "背景色" }
+    if key == "bg_color" { return "背景色" }
+    if key == "x" { return "X" }
+    if key == "y" { return "Y" }
+    if key == "text" { return "文本" }
+    if key == "style" { return "风格" }
+    if key == "placeholder" { return "占位" }
+    if key == "font_size" { return "字号" }
+    if key == "text_color" { return "文字色" }
+    if key == "border_color" { return "边框色" }
+    if key == "radius" { return "圆角" }
+    if key == "spacing" { return "间距" }
+    if key == "pad_x" { return "内边距X" }
+    if key == "pad_y" { return "内边距Y" }
+    if key == "hover_color" { return "悬停色" }
+    if key == "image_path" { return "图片路径" }
+    if key == "image_size" { return "图标尺寸" }
+    if key == "visible" { return "可见" }
+    if key == "enabled" { return "启用" }
+    if key == "tip" { return "悬停提示" }
+    if key == "wrap" { return "自动换行" }
+    if key == "align" { return "对齐" }
+    if key == "min" { return "最小值" }
+    if key == "max" { return "最大值" }
+    if key == "value" { return "当前值" }
+    if key == "step" { return "步长" }
+    if key == "item_h" { return "行高" }
+    if key == "bar_w" { return "滚动条宽" }
+    if key == "tab_h" { return "页签高" }
+    if key == "active" { return "选中页" }
+    if key == "active_color" { return "激活色" }
+    if key == "tab_color" { return "页签底色" }
+    if key == "underline" { return "下划线" }
+    if key == "closable" { return "可关闭" }
+    if key == "shadow" { return "阴影" }
+    if key == "border" { return "边框" }
+    if key == "url" { return "链接" }
+    if key == "subtitle" { return "副标题" }
+    if key == "group" { return "分组" }
+    return key
+}
+
+// 每种控件在 .ui 里**能写**的标量键（键名逐一对照 SDL3.leno 各 createXxx 的 @optkeys）。
+// 数组键（items / tabs / col_widths …）不在表里 —— 一个输入框塞不下，等专门的列表编辑器；
+// 也不收只能写代码的键（text_fn / on_click 之类）。
+func ui_allowed_keys(string typ): Array[string] {
+    if typ == "Window" { return ["title", "w", "h", "bg"] }
+    if typ == "Button" {
+        return ["text", "style", "x", "y", "w", "h", "font_size", "text_color",
+                "bg_color", "hover_color", "border_color", "radius", "align",
+                "visible", "enabled", "tip", "image_path", "image_size", "shadow", "border"]
+    }
+    if typ == "Label" {
+        return ["text", "x", "y", "w", "h", "font_size", "text_color", "align",
+                "wrap", "max_w", "tip", "truncate", "visible"]
+    }
+    if typ == "Edit" {
+        return ["text", "placeholder", "x", "y", "w", "h", "font_size", "text_color",
+                "bg_color", "border_color", "radius", "pad_x", "multiline", "readonly",
+                "password", "placeholder_color", "tip", "visible"]
+    }
+    if typ == "CheckBox" {
+        return ["text", "x", "y", "font_size", "text_color", "checked", "checked_color",
+                "unchecked_color", "border_color", "gap", "tip", "visible", "enabled"]
+    }
+    if typ == "RadioButton" {
+        return ["text", "x", "y", "font_size", "text_color", "checked", "checked_color",
+                "unchecked_color", "group", "tip"]
+    }
+    if typ == "Toggle" {
+        return ["text", "x", "y", "w", "h", "font_size", "text_color", "on",
+                "on_color", "off_color", "anim_speed", "tip"]
+    }
+    if typ == "LinkButton" {
+        return ["text", "url", "color", "hover_color", "font_size",
+                "underline", "underline_hover", "visited", "x", "y"]
+    }
+    if typ == "ComboBox" {
+        return ["x", "y", "w", "h", "font_size", "text_color", "bg_color",
+                "border_color", "radius", "placeholder", "item_h", "pad_x",
+                "show_arrow", "visible"]
+    }
+    if typ == "ListBox" {
+        return ["x", "y", "w", "h", "item_h", "font_size", "text_color", "bg_color",
+                "sel_color", "hover_color", "border_color", "radius", "visible"]
+    }
+    if typ == "Slider" {
+        return ["x", "y", "w", "h", "min", "max", "value", "step", "vertical",
+                "show_value", "track_color", "fill_color", "thumb_color", "text_color"]
+    }
+    if typ == "ProgressBar" {
+        return ["x", "y", "w", "h", "min", "max", "value", "step", "show_text",
+                "track_color", "fill_color", "text_color"]
+    }
+    if typ == "SpinBox" {
+        return ["x", "y", "w", "h", "min", "max", "step", "value", "int_mode",
+                "decimals", "placeholder", "font_size"]
+    }
+    if typ == "Separator" {
+        return ["x", "y", "w", "h", "color", "thickness", "dir", "margin"]
+    }
+    if typ == "ImageView" {
+        return ["x", "y", "w", "h", "image_path", "image_mode", "radius", "bg_color",
+                "border_color", "border", "alpha", "upscale", "tip"]
+    }
+    if typ == "Canvas" {
+        return ["x", "y", "w", "h", "bg_color", "border_color", "border", "radius",
+                "clip", "pad"]
+    }
+    if typ == "RingProgress" {
+        return ["x", "y", "size", "value", "thickness", "track_color", "fill_color",
+                "text_color", "bg_color", "show_text"]
+    }
+    if typ == "Panel" {
+        return ["x", "y", "w", "h", "bg_color", "border_color", "border", "radius", "clip"]
+    }
+    if typ == "GroupBox" {
+        return ["x", "y", "w", "h", "title", "title_color", "title_pad", "bg_color",
+                "border_color", "font_size", "radius"]
+    }
+    if typ == "Card" {
+        return ["x", "y", "w", "h", "title", "subtitle", "title_size", "subtitle_size",
+                "bg_color", "border_color", "radius", "image_path", "image_h"]
+    }
+    if typ == "HBox" or typ == "VBox" {
+        return ["x", "y", "w", "h", "spacing", "pad_x", "pad_y", "visible", "bg_color"]
+    }
+    if typ == "ScrollView" {
+        return ["x", "y", "w", "h", "bg_color", "border", "border_color", "radius",
+                "bar_w", "fit_w", "fit_h", "bar_auto_hide"]
+    }
+    if typ == "TabControl" {
+        return ["x", "y", "w", "h", "active", "font_size", "tab_h", "tab_color",
+                "active_color", "text_color", "active_text_color", "bar_color",
+                "underline", "tab_radius", "closable"]
+    }
+    return ["x", "y", "w", "h", "visible"]
+}
+
+// 键的类型分类：决定写进 .ui 的是数字 / 布尔 / 字符串
+func ui_key_is_num(string k): bool {
+    for ["x", "y", "w", "h", "font_size", "font_style", "radius", "spacing",
+         "pad_x", "pad_y", "align", "min", "max", "value", "step", "decimals",
+         "item_h", "bar_w", "tab_h", "active", "thickness", "margin", "size",
+         "alpha", "gap", "pad", "title_pad", "image_h", "title_size",
+         "subtitle_size", "border_alpha", "max_w", "image_mode", "image_size",
+         "tab_radius", "anim_speed"] to n {
+        if k == n { return true }
+    }
+    return false
+}
+
+func ui_key_is_bool(string k): bool {
+    for ["visible", "enabled", "wrap", "truncate", "checked", "multiline",
+         "readonly", "password", "underline", "underline_hover", "visited",
+         "closable", "tab_fill", "show_text", "show_value", "show_arrow",
+         "vertical", "int_mode", "fit_w", "fit_h", "bar_auto_hide", "border",
+         "shadow", "clip", "on", "anim", "upscale", "scroll_always"] to b {
+        if k == b { return true }
+    }
+    return false
+}
+
+// 新增属性时的默认值（颜色/文本都给一个能直接用的样例）
+func ui_key_default(string k): string {
+    if k == "text" { return "文本" }
+    if k == "title" { return "标题" }
+    if k == "subtitle" { return "副标题" }
+    if k == "style" { return "primary" }
+    if k == "placeholder" { return "请输入" }
+    if k == "url" { return "https://" }
+    if k == "image_path" { return "" }
+    if k == "tip" { return "" }
+    if k == "bg" or k == "bg_color" { return "#FFFFFFFF" }
+    if k == "text_color" { return "#FF202020" }
+    if k == "border_color" { return "#FFD0D5DD" }
+    if k == "hover_color" { return "#FFF0F4FB" }
+    if ui_key_is_bool(k) { return "false" }
+    if k == "font_size" { return "14" }
+    if k == "radius" { return "4" }
+    if k == "w" { return "120" }
+    if k == "h" { return "32" }
+    if k == "x" or k == "y" { return "20" }
+    if k == "image_mode" { return "0" }
+    if ui_key_is_num(k) { return "0" }
+    return ""
+}
+
+// 某个节点（-1 = 窗口）是否已经写了这个键
+func _ui_has_key(int idx, string k): bool {
+    if idx < 0 { return g_uiDoc.has(k) }
+    if idx >= g_docs.len() { return false }
+    var d = g_docs[idx]
+    if d == null { return false }
+    return d.has(k)
+}
+
+// 还没写在 .ui 里、且该类型支持的键
+func _ui_missing(int idx, string typ): Array[string] {
+    Array[string] out = []
+    for ui_allowed_keys(typ) to k {
+        if not _ui_has_key(idx, k) { out.add(k) }
+    }
+    return out
+}
+
+// 新增一个属性：先校验该类型支不支持，再按类型写进 .ui（数字/布尔/字符串），
+// 然后重建预览 + 右栏。属性页「添加」按钮和脚本/自测都走这里。
+export func ui_add_field(IdeApp app, int idx, string key, string value) {
+    if g_uiPath == "" { return }
+    if value == "" {
+        app.set_status("请输入 " + ui_prop_label(key) + " 的值")
+        return
+    }
+    string typ = ""
+    if idx < 0 {
+        typ = "Window"
+    } eif idx < g_nodes.len() {
+        typ = g_nodes[idx].typ
+    }
+    if typ == "" { return }
+    // 只收该控件支持的键（SDL3.leno @optkeys 表里的）—— 否则写进 .ui 运行时也不认
+    bool allowed = false
+    for ui_allowed_keys(typ) to k { if k == key { allowed = true; break } }
+    if not allowed {
+        app.set_status(typ + " 不支持属性 " + key)
+        return
+    }
+    if idx < 0 {
+        if ui_key_is_num(key) { g_uiDoc.set(key, _int(value)) } else { g_uiDoc.set(key, value) }
+    } else {
+        if idx >= g_docs.len() { return }
+        var doc = g_docs[idx]
+        if doc == null { return }
+        if ui_key_is_num(key) {
+            doc.set(key, _int(value))
+        } eif ui_key_is_bool(key) {
+            doc.set(key, value == "true" or value == "1" or value == "是")
+        } else {
+            doc.set(key, value)
+        }
+    }
+    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    ui_load(g_uiPath)
+    g_sel = idx
+    g_texDirty = true
+    SDL3.requestRedraw()
+    app.win.addTimerOnce(1, func() { side.refresh_widget_tree(app) })
+    app.set_status("已新增 " + ui_prop_label(key) + " = " + value)
+}
+
+// 属性页「添加」按钮：从下拉里取键、输入框取值，转给 ui_add_field
+func _ui_add_prop(IdeApp app, int idx, Array[string] keys, ComboBox combo, Edit val) {
+    int ci = combo.get_selected()
+    if ci < 0 or ci >= keys.len() { return }
+    ui_add_field(app, idx, keys[ci], val.get_text())
+}
+
+// 「新增属性」行：下拉（该类型还没写的键）+ 输入框 + 添加按钮
+func _ui_add_row(IdeApp app, int idx, Array[string] miss) {
+    Array[string] labels = []
+    for miss to k { labels.add(ui_prop_label(k)) }
+    var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
+    var combo = SDL3.createComboBox({
+        items: labels, selected: 0, h: 24, w: 74, font_size: 12.0,
+        bg_color: th.BG_INPUT, text_color: th.TEXT, border_color: th.LINE
+    })
+    var val = SDL3.createEdit({
+        h: 24, font_size: 12.0, text: ui_key_default(miss[0]),
+        bg_color: th.BG_INPUT, text_color: th.TEXT, border: false
+    })
+    combo.on_change(func(int ci) {
+        if ci >= 0 and ci < miss.len() { val.set_text(ui_key_default(miss[ci])) }
+    })
+    val.on_enter(func() { _ui_add_prop(app, idx, miss, combo, val) })
+    var btn = SDL3.createButton({
+        text: "添加", w: 44, h: 24, font_size: 12.0,
+        bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
+        text_color: th.TEXT, border_color: th.LINE, shadow: false, radius: 4
+    })
+    btn.on_click(func() { _ui_add_prop(app, idx, miss, combo, val) })
+    row.add(combo, {basis: 74, shrink: 0, align: 3})
+    row.add(val, {grow: 1, shrink: 1, align: 3})
+    row.add(btn, {basis: 44, shrink: 0, align: 3})
+    app.sidePropsBox.add(row, {basis: 26, shrink: 0, align: 3})
+}
+
+// 树节点递归：g_nodes 是按深度优先排好的扁平表，按 depth 还原嵌套
+int g_walkI = 0
+func _ui_items(int depth): Array[Dict] {
+    Array[Dict] out = []
+    while g_walkI < g_nodes.len() {
+        if g_nodes[g_walkI].depth < depth { break }
+        if g_nodes[g_walkI].depth > depth { break }   // 防御：不该出现
+        int i = g_walkI
+        g_walkI = g_walkI + 1
+        var nd = g_nodes[i]
+        Dict it = {"text": nd.typ + "  " + nd.name, "image": "",
+                   "badge": _str(_int(nd.w)) + "×" + _str(_int(nd.h)),
+                   "tip": nd.typ + " " + nd.name + "（.ui 节点）",
+                   "expanded": true,
+                   "data": {"kind": "ui", "idx": i, "type": nd.typ, "id": nd.name}}
+        if g_walkI < g_nodes.len() and g_nodes[g_walkI].depth > depth {
+            var kids = _ui_items(depth + 1)
+            if kids.len() > 0 { it.set("children", kids) }
+        }
+        out.add(it)
+    }
+    return out
+}
+
+// 控件树数据源：根是窗口（data.idx = -1），子节点是 .ui 里的控件
+export func ui_nodes_tree(): Array[Dict] {
+    g_walkI = 0
+    var kids = _ui_items(0)
+    Dict root = {"text": "窗口  " + g_title, "image": "",
+                 "badge": _str(_int(g_winW)) + "×" + _str(_int(g_winH)),
+                 "tip": "窗口属性（标题 / 尺寸 / 背景色）",
+                 "expanded": true,
+                 "data": {"kind": "ui", "idx": -1, "type": "Window", "id": ""}}
+    if kids.len() > 0 { root.set("children", kids) }
+    return [root]
+}
+
+// 选中 .ui 里的控件（-1 = 窗口）：画布点击 / 控件树点击都走这里
+export func ui_select(int idx) {
+    if idx < -1 or idx >= g_nodes.len() { return }
+    g_sel = idx
+    g_texDirty = true
+    SDL3.requestRedraw()
+}
+
+// 一行「中文名 + 输入框」：回车或失焦写回 .ui（和文本模式的属性表单同一套手感）
+func _ui_row(IdeApp app, int idx, string key, string shown) {
+    int rowIdx = idx
+    string rowKey = key
+    string rowShown = shown
+    var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
+    row.add(SDL3.createLabel({text: ui_prop_label(key), font_size: 12.0,
+                              text_color: th.MUTED}), {basis: 64, shrink: 0, align: 3})
+    var e = SDL3.createEdit({h: 24, font_size: 12.0, text: shown,
+                             bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
+    e.on_enter(func() { ui_set_field(app, rowIdx, rowKey, e.get_text()) })
+    e.on_blur(func() {
+        if e.get_text() != rowShown { ui_set_field(app, rowIdx, rowKey, e.get_text()) }
+    })
+    row.add(e, {grow: 1, shrink: 1, align: 3})
+    app.sidePropsBox.add(row, {basis: 26, shrink: 0, align: 3})
+}
+
+// 属性表单：idx = -1 ⇒ 窗口；否则是 .ui 控件
+func _ui_form(IdeApp app, int idx) {
+    app.sidePropsBox.reset()
+    if idx < 0 or idx >= g_nodes.len() {
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "窗口 · " + _str(_int(g_winW)) + " × " + _str(_int(g_winH)),
+            font_size: 12.0, text_color: th.MUTED}), {basis: 20, shrink: 0, align: 3})
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "改完按回车或点别处写回 .ui", font_size: 11.0, text_color: th.DIM
+        }), {basis: 16, shrink: 0, align: 3})
+    } else {
+        var nd = g_nodes[idx]
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: nd.typ + " · " + nd.name, font_size: 12.0, text_color: th.MUTED
+        }), {basis: 20, shrink: 0, align: 3})
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "改完按回车或点别处写回 .ui", font_size: 11.0, text_color: th.DIM
+        }), {basis: 16, shrink: 0, align: 3})
+    }
+
+    // 「新增属性」放在**表单最上面**：键一多，追加行会被挤到滚动区外（用户得滚到底才能加）
+    string typ = if idx < 0 then "Window" else g_nodes[idx].typ
+    var miss = _ui_missing(idx, typ)
+    if miss.len() == 0 {
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "常用属性已全部添加", font_size: 12.0, text_color: th.DIM
+        }), {basis: 20, shrink: 0, align: 3})
+    } else {
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "新增属性", font_size: 12.0, text_color: th.MUTED
+        }), {basis: 20, shrink: 0, align: 3})
+        _ui_add_row(app, idx, miss)
+    }
+
+    // ---- 已有属性 ----
+    if idx < 0 or idx >= g_nodes.len() {
+        _ui_row(app, -1, "title", g_title)
+        _ui_row(app, -1, "w", _str(_int(g_winW)))
+        _ui_row(app, -1, "h", _str(_int(g_winH)))
+        _ui_row(app, -1, "bg", _str(g_uiDoc.get("bg", "")))
+    } else {
+        var nd2 = g_nodes[idx]
+        _ui_row(app, idx, "x", _str(_int(nd2.x)))
+        _ui_row(app, idx, "y", _str(_int(nd2.y)))
+        _ui_row(app, idx, "w", _str(_int(nd2.w)))
+        _ui_row(app, idx, "h", _str(_int(nd2.h)))
+        // 文档里**写了**的键都列出来（键表按该控件类型取，见 ui_allowed_keys）
+        for ui_allowed_keys(nd2.typ) to k {
+            if k == "x" or k == "y" or k == "w" or k == "h" { continue }   // 上面已有
+            if idx < g_docs.len() {
+                var doc = g_docs[idx]
+                if doc != null and doc.has(k) { _ui_row(app, idx, k, _str(doc.get(k, ""))) }
+            }
+        }
+    }
+    app.sideProps.set_scroll(0.0, 0.0)
+}
+
+// 改一个字段 ⇒ 写回 .ui 并重建预览（文字/颜色/尺寸都立刻反映）
+export func ui_set_field(IdeApp app, int idx, string key, string value) {
+    if g_uiPath == "" { return }
+    if idx < 0 {
+        if key == "w" or key == "h" {
+            int v = _int(value)
+            if v < 40 { v = 40 }
+            g_uiDoc.set(key, v)
+        } else {
+            g_uiDoc.set(key, value)
+        }
+    } else {
+        if idx >= g_docs.len() { return }
+        var doc = g_docs[idx]
+        if doc == null { return }
+        // 数字 / 布尔 / 字符串分开写：JSON 里类型错了运行时 _num/_str 都取不到
+        if ui_key_is_num(key) {
+            int v = _int(value)
+            if key == "w" or key == "h" { if v < 4 { v = 4 } }
+            doc.set(key, v)
+        } eif ui_key_is_bool(key) {
+            doc.set(key, value == "true" or value == "1" or value == "是")
+        } else {
+            doc.set(key, value)
+        }
+    }
+    // ⚠ 先写盘再 ui_load（ui_load 是从文件重读的，顺序反了改动会被旧内容覆盖）
+    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    ui_load(g_uiPath)
+    g_sel = idx
+    g_texDirty = true
+    SDL3.requestRedraw()
+    // 表单要按新值重建，但当前 Edit 正在处理回车/失焦 ⇒ 不能就地 dispose 自己
+    app.win.addTimerOnce(1, func() { side.refresh_widget_tree(app) })
+    app.set_status("已修改 " + ui_prop_label(key) + " = " + value)
+}
+
+// 右栏刷新（side_panel 通过回调转进来）：当前标签不是 .ui 设计页就返回 false 交回原逻辑
+func _ui_side_refresh(IdeApp app): bool {
+    if app.activeTab < 0 or app.activeTab >= app.tabNames.len() { return false }
+    if not app.tabNames[app.activeTab].ends_with("（设计）") { return false }
+    string p = ""
+    if app.activeTab < app.tabPaths.len() { p = app.tabPaths[app.activeTab] }
+    if p == "" { return false }
+    // 切到另一个 .ui 标签（或刚从源码模式过来）⇒ 先把设计器状态换成这个文件
+    if p != g_uiPath or not g_uiMode { ui_load(p) }
+    app.sideTitle.set_text(if g_sel >= 0 then "控件属性 · " + dirs.basename(p)
+                                        else "窗口属性 · " + dirs.basename(p))
+    app.sideTree.set_placeholder("")
+    app.sideTree.set_items(ui_nodes_tree())
+    _ui_form(app, g_sel)
+    return true
+}
+
+// 控件树里点了 .ui 节点 ⇒ 在画布上选中它
+func _ui_side_click(IdeApp app, Dict d): bool {
+    if _str(d.get("kind", "")) != "ui" { return false }
+    int idx = _int(d.get("idx", -1))
+    if idx >= g_nodes.len() { return true }
+    ui_select(idx)
+    _ui_form(app, idx)
+    app.sideTitle.set_text(if idx >= 0 then "控件属性 · " + dirs.basename(g_uiPath)
+                                       else "窗口属性 · " + dirs.basename(g_uiPath))
+    if idx < 0 {
+        app.set_status("窗口 " + g_title + "  " + _str(_int(g_winW)) + "×" + _str(_int(g_winH)))
+    } else {
+        var nd = g_nodes[idx]
+        app.set_status("设计：" + nd.typ + " " + nd.name
+                       + "  x=" + _str(_int(nd.x)) + ", y=" + _str(_int(nd.y)))
+    }
+    return true
+}
+
 // 主区的 .ui 设计页：画布 + 底部工具箱条
 export func build_ui_page(IdeApp app, string path): VBox {
     ui_load(path)
+    // 右栏改由本文件接管（窗口属性 / 控件属性）；side_panel 不反向 import，避免成环
+    side.on_ui_refresh(func(IdeApp a): bool { return _ui_side_refresh(a) })
+    side.on_ui_click(func(IdeApp a, Dict d): bool { return _ui_side_click(a, d) })
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     var bar = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 6})
     bar.add(SDL3.createLabel({

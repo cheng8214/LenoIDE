@@ -41,6 +41,7 @@ export struct IdeApp {
     Label sideTitle
     TabControl sideTabs             // 右侧面板页签：属性 / 引用 / AI 助手
     TreeView sideTree               // 属性页：控件树
+    Splitter sideSplit              // 属性页：控件树 ⇄ 属性表单 的上下分割条（可拖动）
     ScrollView sideProps            // 属性页：选中控件的属性表单（可滚动）
     VBox sidePropsBox               // 属性表单内容（每次选中重建）
     TreeView refsTree               // 引用页：查找引用结果（点击跳转）
