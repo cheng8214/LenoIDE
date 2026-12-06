@@ -375,8 +375,9 @@ func _opts_for(Dict p, float dw, float dh, string typ): Dict {
         if typ == "Button" { o.set("bg_color", if pDark then #3A3D41FF else #F3F5F9FF) }
         eif typ == "Edit" or typ == "ComboBox" { o.set("bg_color", if pDark then #3C3C3CFF else #FFFFFFFF) }
     }
-    o.set("w", dw)
-    o.set("h", dh)
+    // ⚠ 不能把 w/h 塞进 createXxx 的 opts：Label/Button 会报
+    //   "「w」不生效 —— 布局尺寸请写在 add(...) 里"（父容器决定尺寸）。
+    //   预览里控件是独立摆放的，所以创建后直接 set_size。
     return o
 }
 
@@ -437,6 +438,7 @@ func _make_node(Dict item, RBox? parent, string parentType, int depth) {
         po.set("h", dh)
         rb.pn = SDL3.createPanel(po)                     // 几何占位：布局/命中/选框都用它
         rb.w = _make_widget(typ, _opts_for(p, dw, dh, typ))   // 真控件：离屏渲染用
+        if rb.w != null { rb.w.set_size(dw, dh) }
     }
 
     int widx = g_rw.len()
