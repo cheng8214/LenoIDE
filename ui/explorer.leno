@@ -55,6 +55,13 @@ export func build_explorer(IdeApp app): VBox {
     app.explorer.on_context(func(int id, float mx, float my) {
         act.explorer_context(app, id, mx, my)
     })
+    // ★ 2026-12-06：行内编辑（重命名 / 新建的命名）—— 不再弹 inputbox 浮层，直接在树里输入
+    app.explorer.on_edit_commit(func(int id, string text) {
+        act.explorer_edit_commit(app, id, text)
+    })
+    app.explorer.on_edit_cancel(func(int id) {
+        act.explorer_edit_cancel(app, id)
+    })
     app.explorer.set_items([])   // 没有打开的工程 ⇒ 空（占位文案见 placeholder）
     // 用 on_click 而不是 on_change：后者只在"选中项变化"时回调 ⇒ 关掉标签后再点同一个文件
     // 选中项没变、回调不触发，看起来就是"点了没反应"（用户实测）。on_click 每次点中都回调。

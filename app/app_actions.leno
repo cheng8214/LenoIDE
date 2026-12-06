@@ -8,7 +8,6 @@ import "new_project.leno" as newproj
 use newproj.NewProjectDialog
 import "about.leno" as about
 import "confirm.leno" as confirm
-import "input_box.leno" as inputbox
 import "project_props.leno" as props
 import "../ui/editor.leno" as editor
 import "../data/tree.leno" as tree
@@ -22,11 +21,17 @@ import strings
 import times
 
 export NewProjectDialog? g_newDialog = null       // 模块级单例（不放 IdeApp struct，避免跨模块字段错位）
-string g_projectRoot = "D:\\CLeno"                // 最近一次使用的工程父目录 / 已打开工程
+// 已打开工程的根目录（**"" = 没有打开工程**）。
+// ★ 2026-12-06 拆分：以前默认值写成 "D:\\CLeno"，它同时被当"新建/打开工程对话框的默认目录"用
+//   ⇒ 刚启动没开工程时点「刷新」，`ctx_rebuild_tree` 看到非空就列目录，资源管理器直接列出
+//   整个 D:\CLeno（用户实测："我点击刷新居然出现这个，好怪"）。
+//   现在默认目录单独放 g_lastDir，g_projectRoot 只为"真的打开了工程"赋值。
+string g_projectRoot = ""
+string g_lastDir = "D:\\CLeno"                    // 新建 / 打开工程对话框的默认目录（不参与工程判定）
 
 export func new_project(IdeApp app) {
     if g_newDialog == null {
-        var d = newproj.create_dialog(app.win, g_projectRoot,
+        var d = newproj.create_dialog(app.win, g_lastDir,
             // 创建成功后进入**真实工程**：标题/资源树/打开生成的文件（不再只是开个标签）
             func(string projDir, string filePath, int tmpl) {
                 open_project_dir(app, projDir)
@@ -44,7 +49,7 @@ export func new_project(IdeApp app) {
 export func open_project(IdeApp app) {
     SDL3.showOpenFolderDialog(app.win, func(Array[string] paths, int filter) {
         if paths.len() > 0 { open_project_dir(app, paths[0]) }
-    }, {default_location: g_projectRoot})
+    }, {default_location: g_lastDir})
 }
 
 // 载入工程：关掉旧标签，刷资源树 + 工程名/标题，有 main.leno 就顺手打开
@@ -53,8 +58,10 @@ export func open_project_dir(IdeApp app, string dir) {
         app.set_status("打开工程失败: " + dir)
         return
     }
+    g_editMode = 0                   // 切工程：行内编辑状态作废（set_items 会静默结束编辑）
     string root = dirs.abspath(dir)
     g_projectRoot = root
+    g_lastDir = root                 // 下次「新建/打开工程」对话框仍从当前工程开始（与拆分前一致）
     lsp.cancel()                      // 切工程：把上一次的检查收掉
     lsp.set_root(root)                // initialize 的 rootUri（跨文件诊断要它）
     editor.close_all(app)             // 切换工程：旧工程的标签不再保留
@@ -1027,14 +1034,22 @@ export func goto_problem(IdeApp app, int id) {
 //   这里只负责"弹之前按节点类型重建菜单"：目录与文件的菜单项不同，每项都带图标。
 string g_ctxPath = ""
 bool g_ctxIsDir = false
+int g_ctxNodeId = -1          // 右击命中的节点 id（-1 = 空白处）
 string g_clipPath = ""        // 应用内文件剪贴板（SDL 剪贴板只有文本，文件路径自己存）
 bool g_clipCut = false        // true = 剪切（粘贴时删除源），false = 复制
+
+// ★ 2026-12-06：行内编辑（树内 Edit，不再弹 inputbox 浮层）
+//   0=无 1=重命名 2=新建文件 3=新建文件夹
+int g_editMode = 0
+string g_editDir = ""         // 新建的目标目录
+bool g_editNewIsDir = false
 
 func ctx_rebuild_tree(IdeApp app) {
     if g_projectRoot != "" { app.explorer.set_items(tree.dir_nodes(g_projectRoot)) }
 }
 
 export func explorer_context(IdeApp app, int id, float mx, float my) {
+    g_ctxNodeId = id
     // ★ 空白处右击（id = -1）：给"新建文件 / 新建文件夹 / 刷新 / 粘贴"，
     //   目标是工程根目录（框架现在会把空白处右键也上报，见 sdl_treeview）
     var mb0 = app.explorer.get_context_menu()
@@ -1139,41 +1154,107 @@ func copy_dir_rec(string src, string dst) {
 }
 
 // ---- 新建文件 / 文件夹 / 刷新 ----
-// 工具栏按钮用工程根；右键菜单用 g_ctxPath（选中项目录，空白时为工程根）
-func explorer_make_file(IdeApp app, string dir) {
+// ★ 2026-12-06：不再弹 inputbox 浮层 —— 在树里插一行"空文本占位节点"，
+//   用框架 TreeView 的行内 Edit（begin_rename）输入名字，Enter 落盘 / Esc 取消。
+//   parentId：右键命中的文件夹节点（根层传 -1）；dir：新文件落到哪个磁盘目录。
+func begin_inline_new(IdeApp app, string dir, int parentId, bool isFolder) {
     if dir == "" { app.set_status("请先打开工程"); return }
-    inputbox.ask(app, "新建文件", "new.leno", func(string name) {
-        string np = dirs.join(dir, name)
-        if dirs.exists(np) { app.set_status("已存在: " + name); return }
-        files.write(np, "")
-        ctx_rebuild_tree(app)
-        open_path(app, np)
-        app.set_status("已新建文件: " + name)
+    string ico = if isFolder then th.icon_path("new_folder") else th.icon_path("file")
+    Dict d = {"text": "", "image": ico, "data": {"path": "", "is_dir": isFolder}}
+    int nid = -1
+    if parentId >= 0 { nid = app.explorer.add_child(parentId, d) }
+    else { nid = app.explorer.add_root(d) }
+    if nid < 0 { app.set_status("新建失败：找不到目标目录"); return }
+    g_editMode = if isFolder then 3 else 2
+    g_editDir = dir
+    g_editNewIsDir = isFolder
+    if parentId >= 0 { app.explorer.expand(parentId, true) }
+    app.explorer.select(nid)
+    // ⚠ 推迟 1ms 再进编辑：按钮/菜单是在 mouse down 里回调的，这一条事件还会继续广播给树；
+    //   若同步进入编辑态，树会把它当成"点了编辑框外面"⇒ 立刻提交（空名 = 取消）。
+    //   与 focus_term 的 1ms 推迟同因（见上面注释）。
+    app.win.addTimerOnce(1, func() {
+        if not app.explorer.begin_rename(nid) {
+            // 这一拍里树被重建/节点没了（如切工程）⇒ 占位行作废
+            app.explorer.remove_node(nid)
+            g_editMode = 0
+        }
     })
+    string hint = if isFolder then "输入文件夹名，Enter 确认 / Esc 取消" else "输入文件名，Enter 确认 / Esc 取消"
+    app.set_status(hint)
 }
 
-func explorer_make_folder(IdeApp app, string dir) {
-    if dir == "" { app.set_status("请先打开工程"); return }
-    inputbox.ask(app, "新建文件夹", "new_folder", func(string name) {
-        string np = dirs.join(dir, name)
-        if dirs.exists(np) { app.set_status("已存在: " + name); return }
-        dirs.mkdir(np)
-        ctx_rebuild_tree(app)
-        app.set_status("已新建文件夹: " + name)
-    })
+func explorer_make_file(IdeApp app, string dir, int parentId) {
+    begin_inline_new(app, dir, parentId, false)
 }
 
-export func explorer_new_file(IdeApp app) { explorer_make_file(app, g_projectRoot) }
-export func explorer_new_folder(IdeApp app) { explorer_make_folder(app, g_projectRoot) }
+func explorer_make_folder(IdeApp app, string dir, int parentId) {
+    begin_inline_new(app, dir, parentId, true)
+}
+
+export func explorer_new_file(IdeApp app) { explorer_make_file(app, g_projectRoot, -1) }
+export func explorer_new_folder(IdeApp app) { explorer_make_folder(app, g_projectRoot, -1) }
 export func explorer_refresh(IdeApp app) {
+    if g_projectRoot == "" { app.set_status("没有打开工程"); return }
     ctx_rebuild_tree(app)
     app.set_status("资源管理器已刷新")
 }
 
+// 行内编辑提交（框架回调时已退出编辑态）：mode 1 = 重命名；2/3 = 新建文件/文件夹
+export func explorer_edit_commit(IdeApp app, int nid, string raw) {
+    int mode = g_editMode
+    g_editMode = 0
+    string name = strings.trim(raw)
+    if mode == 1 {
+        var n = app.explorer.get_node(nid)
+        string p = _str(n.data.get("path", ""))
+        if p == "" { ctx_rebuild_tree(app); return }
+        if name == "" or name == dirs.basename(p) { ctx_rebuild_tree(app); return }
+        string np = dirs.join(dirs.dirname(p), name)
+        if dirs.exists(np) { app.set_status("已存在: " + name); ctx_rebuild_tree(app); return }
+        if dirs.rename(p, np) {
+            ctx_rebuild_tree(app)
+            app.set_status("已重命名为: " + name)
+        } else {
+            ctx_rebuild_tree(app)
+            app.set_status("重命名失败: " + p)
+        }
+        return
+    }
+    if mode != 2 and mode != 3 { return }
+    string dir = g_editDir
+    if name == "" {
+        ctx_rebuild_tree(app)      // 空名 = 取消；重建树顺带去掉占位行、父目录箭头也回正
+        app.set_status("已取消新建")
+        return
+    }
+    string np = dirs.join(dir, name)
+    if dirs.exists(np) { app.set_status("已存在: " + name); ctx_rebuild_tree(app); return }
+    if g_editNewIsDir {
+        dirs.mkdir(np)
+        ctx_rebuild_tree(app)
+        app.set_status("已新建文件夹: " + name)
+    } else {
+        files.write(np, "")
+        ctx_rebuild_tree(app)
+        open_path(app, np)
+        app.set_status("已新建文件: " + name)
+    }
+}
+
+// 行内编辑取消（Esc）：重命名恢复原标题；新建撤掉占位行 —— 都靠重建树落地
+export func explorer_edit_cancel(IdeApp app, int nid) {
+    int mode = g_editMode
+    g_editMode = 0
+    if mode == 2 or mode == 3 { app.set_status("已取消新建") }
+    ctx_rebuild_tree(app)
+}
+
 export func explorer_context_action(IdeApp app, string id) {
     string dir = if g_ctxIsDir and g_ctxPath != "" then g_ctxPath else g_projectRoot
-    if id == "ctx_new_file" { explorer_make_file(app, dir); return }
-    if id == "ctx_new_folder" { explorer_make_folder(app, dir); return }
+    int par = if g_ctxIsDir then g_ctxNodeId else -1
+    if id == "ctx_new_file" { explorer_make_file(app, dir, par); return }
+    if id == "ctx_new_folder" { explorer_make_folder(app, dir, par); return }
     if id == "ctx_refresh" { explorer_refresh(app); return }
     string p = g_ctxPath
     if p == "" { return }
@@ -1232,17 +1313,15 @@ export func explorer_context_action(IdeApp app, string id) {
         return
     }
     if id == "ctx_rename" {
-        inputbox.ask(app, "重命名", dirs.basename(p), func(string name) {
-            string np = dirs.join(dirs.dirname(p), name)
-            if np == p { return }
-            if dirs.exists(np) { app.set_status("目标已存在: " + name); return }
-            if dirs.rename(p, np) {
-                ctx_rebuild_tree(app)
-                app.set_status("已重命名为: " + name)
-            } else {
-                app.set_status("重命名失败: " + p)
-            }
+        // ★ 行内重命名（树里的 Edit），不再弹浮层
+        if g_ctxNodeId < 0 { return }
+        g_editMode = 1
+        int rid = g_ctxNodeId
+        // 同 begin_inline_new：推迟 1ms，避开"这条 mouse down 还会广播给树"⇒ 立刻被判成点外面
+        app.win.addTimerOnce(1, func() {
+            if not app.explorer.begin_rename(rid) { g_editMode = 0 }
         })
+        app.set_status("重命名，Enter 确认 / Esc 取消")
         return
     }
     if id == "ctx_delete" {
