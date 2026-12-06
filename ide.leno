@@ -126,7 +126,7 @@ main() {
     )
 
     // 退出前落盘一次：捕捉拖动 splitter / 切页签 / 改窗口大小这些"没有回调"的变化
-    settings.capture_session(app)
+    settings.capture_session(app, act.project_root())
     settings.save(app)
 
     SDL3.ttfQuit()

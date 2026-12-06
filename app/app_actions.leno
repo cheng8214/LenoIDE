@@ -215,11 +215,18 @@ export func open_ui_design(IdeApp app, string path) {
     app.set_status("设计 " + path)
 }
 
-// 恢复上次会话：重开标签 + 活动文件 + 光标位置（ide.leno 启动时调）
+// 恢复上次会话：连同工程一起恢复（ide.leno 启动时调）
+// ★ 2026-12-06：早期只在 session 里存了文件路径，于是"没打开工程"时也会冒出几个孤儿标签，
+//   资源管理器却仍显示"没有打开的工程"（用户实测：启动时凭空出现两个文件）。
+//   现在会话必须带工程根：
+//   · 有有效工程根 ⇒ 先 open_project_dir（资源树 / 标题 / LSP 根 / 终端目录一起恢复），再开标签
+//   · 旧配置没有 root（或目录已不存在）⇒ 一个标签都不恢复，绝不造出"有文件没工程"的状态
 export func restore_session(IdeApp app) {
+    string root = settings.session_root()
     Array[string] filesToOpen = settings.session_files()
-    if filesToOpen.len() == 0 { return }
+    if root == "" or not dirs.is_dir(root) { return }
     g_restoringSession = true
+    open_project_dir(app, root)     // 入口文件由它顺手打开；下面再按会话补齐其余标签
     for filesToOpen to p {
         if files.exists(p) { open_path(app, p) }
     }
@@ -235,6 +242,10 @@ export func restore_session(IdeApp app) {
             }
         }
     }
+    // 程序化 set_active 不走 open_file ⇒ activeFile / 左下角状态还停在"最后打开的标签"
+    if app.activeTab >= 0 and app.activeTab < app.tabNames.len() {
+        app.activeFile = app.tabNames[app.activeTab]
+    }
     if editor.is_text_tab(app) {
         int ln = settings.session_line()
         int c0 = settings.session_col()
@@ -242,10 +253,13 @@ export func restore_session(IdeApp app) {
             app.editor.set_cursor(ln, c0)
             app.editor.scroll_to_line(ln)
         }
+        app.statusLeft.set_text(app.activeFile + "   行 " + _str(app.editor.get_cursor_line() + 1) + "，列 " + _str(app.editor.get_cursor_col() + 1))
         string ap = editor.active_path(app)
         if ap != "" and is_leno_file(ap) { app.win.addTimerOnce(250, func() { lsp.check(app, ap) }) }
+    } eif app.activeFile != "" {
+        app.statusLeft.set_text(app.activeFile)
     }
-    app.set_status("已恢复上次会话（" + _str(app.tabNames.len()) + " 个标签）")
+    app.set_status("已恢复上次工程会话（" + _str(app.tabNames.len()) + " 个标签）")
 }
 
 // 「视图」菜单里那些开关项的勾，与 IdeApp 的布尔状态对齐。

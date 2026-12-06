@@ -37,8 +37,9 @@ export struct Settings {
     int winW = 1440
     int winH = 880
     Array[string] recent = []    // 最近打开的工程根目录（最新在前）
-    // 会话：退出时记下打开的标签与活动文件，下次启动恢复
+    // 会话：退出时记下工程根 + 打开的标签 + 活动文件，下次启动一起恢复
     Array[string] sessionFiles = []
+    string sessionRoot = ""          // 工程根；"" = 没有工程（旧配置没有这个字段 ⇒ 不恢复孤立标签）
     string sessionActive = ""
     int sessionLine = 0
     int sessionCol = 0
@@ -118,6 +119,8 @@ export func load() {
             }
             g_s.sessionFiles = keep2
         }
+        // 老版本设置没有 root：留空即可，restore_session 会跳过这些孤立标签
+        g_s.sessionRoot = _str(sd.get("root", ""))
         g_s.sessionActive = _str(sd.get("active", ""))
         g_s.sessionLine = _int(sd.get("line", 0))
         g_s.sessionCol = _int(sd.get("col", 0))
@@ -185,16 +188,19 @@ export func clear_recent() { g_s.recent = [] }
 
 // ==================== 会话（退出时记、启动时恢复）====================
 export func session_files(): Array[string] { return g_s.sessionFiles }
+export func session_root(): string { return g_s.sessionRoot }
 export func session_active(): string { return g_s.sessionActive }
 export func session_line(): int { return g_s.sessionLine }
 export func session_col(): int { return g_s.sessionCol }
 
-export func capture_session(IdeApp app) {
+// projectRoot 由 ide.leno 退出时从 act.project_root() 传入：settings 不反向 import app_actions（会成环）
+export func capture_session(IdeApp app, string projectRoot) {
     Array[string] keep = []
     for app.tabPaths.len() to i {
         string p = app.tabPaths[i]
         if p != "" and keep.len() < 20 { keep.add(p) }
     }
+    g_s.sessionRoot = projectRoot
     g_s.sessionFiles = keep
     g_s.sessionActive = ""
     g_s.sessionLine = 0
@@ -224,7 +230,8 @@ export func write() {
             "ui": {"bottomTab": g_s.bottomTab},
             "window": {"w": g_s.winW, "h": g_s.winH},
             "recent": g_s.recent,
-            "session": {"files": g_s.sessionFiles, "active": g_s.sessionActive,
+            "session": {"root": g_s.sessionRoot, "files": g_s.sessionFiles,
+                        "active": g_s.sessionActive,
                         "line": g_s.sessionLine, "col": g_s.sessionCol}
         }
         files.write(p, jsons.encode(d))
