@@ -3,7 +3,7 @@
 // 设计稿（2026-12-06）：顶部两个页签占满面板宽度（属性 / AI 助手，激活页蓝字 + 下划线），
 // 属性页里是「控件树」（空态显示"还没有工程"）。原来的 代码结构 / 属性 / AI 三段竖排已去掉。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, TabControl, TreeView, Label, Button)
+use SDL3.(VBox, HBox, TabControl, TreeView, Label, Button, ComboBox, Edit)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../data/widget_tree.leno" as wt
@@ -24,6 +24,61 @@ func prop_label(string key): string {
     if key == "border_color" { return "边框色" }
     if key == "radius" { return "圆角" }
     return key
+}
+
+func prop_is_string(string key): bool {
+    return key == "text" or key == "title" or key == "placeholder"
+}
+
+// 新增属性时的默认值（省得每次手打）
+func default_prop(string key): string {
+    if key == "text" { return "文本" }
+    if key == "title" { return "标题" }
+    if key == "placeholder" { return "请输入" }
+    if key == "x" { return "20" }
+    if key == "y" { return "20" }
+    if key == "w" { return "100" }
+    if key == "h" { return "32" }
+    if key == "align" { return "0" }
+    if key == "font_size" { return "12" }
+    if key == "bg_color" { return "#FFEEEEEE" }
+    if key == "border_color" { return "#FFCCCCCC" }
+    if key == "radius" { return "4" }
+    return ""
+}
+
+// 该类型真正支持的常用键（不做全量 optkeys 表，只保证"新增"不会塞进非法键）
+func allowed_keys(string typ): Array[string] {
+    if typ == "Button" {
+        return ["text", "x", "y", "w", "h", "align", "font_size",
+                "bg_color", "border_color", "radius"]
+    }
+    if typ == "Label" { return ["text", "x", "y", "align", "font_size"] }
+    if typ == "Edit" {
+        return ["placeholder", "x", "y", "w", "h", "font_size",
+                "bg_color", "border_color", "radius"]
+    }
+    if typ == "CheckBox" or typ == "RadioButton" { return ["text", "x", "y", "font_size"] }
+    if typ == "ComboBox" or typ == "Slider" or typ == "ProgressBar"
+       or typ == "ImageView" or typ == "Panel" or typ == "TreeView"
+       or typ == "TabControl" {
+        return ["x", "y", "w", "h"]
+    }
+    if typ == "Window" { return ["title", "x", "y", "w", "h"] }
+    return []
+}
+
+// props 文本里还没出现、且该控件类型支持的键
+func missing_keys(string props, string typ): Array[string] {
+    Array[string] out = []
+    for allowed_keys(typ) to key {
+        bool found = false
+        for props.lines() to ln {
+            if ln.find(key + " = ") == 0 { found = true; break }
+        }
+        if not found { out.add(key) }
+    }
+    return out
 }
 
 // 属性表单清空 + 提示（切标签 / 手动刷新时调；保存引起的刷新**不**清，避免打断输入）
@@ -56,7 +111,65 @@ func commit_prop(IdeApp app, int line, string key, string value, bool quoted) {
     app.set_status("已修改 " + key + " = " + raw)
 }
 
-// 选中控件 ⇒ 建属性表单：第一行身份，之后每个已有属性一行「中文名 + 输入框」
+// 一行「中文名 + 输入框」；回车写回源码
+func add_prop_row(IdeApp app, int line, string key, string raw) {
+    bool quoted = raw.len() >= 2 and raw[0] == "\"" and raw[raw.len() - 1] == "\""
+    string shown = raw
+    if quoted { shown = raw.slice(1, raw.len() - 2) }
+    // 闭包按引用捕获循环变量 ⇒ 先各自拷一份（同 activity_bar 的写法）
+    string propKey = key
+    bool propQuoted = quoted
+    int propLine = line
+    var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
+    row.add(SDL3.createLabel({text: prop_label(key), font_size: 12.0,
+                              text_color: th.MUTED}), {basis: 64, shrink: 0, align: 3})
+    var e = SDL3.createEdit({h: 24, font_size: 12.0, text: shown,
+                             bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
+    e.on_enter(func() { commit_prop(app, propLine, propKey, e.get_text(), propQuoted) })
+    row.add(e, {grow: 1, shrink: 1, align: 3})
+    app.sidePropsBox.add(row, {basis: 26, shrink: 0, align: 3})
+}
+
+// 新增属性：插到 opts 字典末尾；延迟一帧重建表单（不能在回调里 dispose 自己）
+func add_prop(IdeApp app, int line, string name, string typ, string props,
+              Array[string] keys, ComboBox combo, Edit val) {
+    int idx = combo.get_selected()
+    if idx < 0 or idx >= keys.len() { return }
+    string key = keys[idx]
+    string rawValue = val.get_text()
+    if rawValue == "" {
+        app.set_status("请输入 " + prop_label(key) + " 的值")
+        return
+    }
+    string value = rawValue
+    if prop_is_string(key)
+       and (value.len() < 2 or value[0] != "\"" or value[value.len() - 1] != "\"") {
+        value = "\"" + value + "\""
+    }
+    var loc = wt.new_prop_loc(app.editor.get_text(), line, key)
+    if loc.len() < 3 {
+        app.set_status("新增失败：属性已存在或找不到 opts")
+        return
+    }
+    string pre = ""
+    if loc[2] == 1 { pre = " " }
+    eif loc[2] == 2 { pre = ", " }
+    string ins = pre + key + ": " + value
+    if not app.editor.replace_range(loc[0], loc[1], loc[0], loc[1], ins) {
+        app.set_status("写回失败（只读文件?）")
+        return
+    }
+    app.sideTree.set_items(wt.build_items(app.editor.get_text()))
+    string newProps = if props == "" then key + " = " + value
+                      else props + "\n" + key + " = " + value
+    app.win.addTimerOnce(1, func() {
+        build_prop_form(app, {"kind": "widget", "name": name, "type": typ,
+                              "line": line, "props": newProps})
+    })
+    app.set_status("已新增属性 " + key + " = " + value)
+}
+
+// 选中控件 ⇒ 建属性表单：身份行 + 已有属性行 + 「新增属性」行
 func build_prop_form(IdeApp app, Dict d) {
     app.sidePropsBox.reset()
     int line = _int(d.get("line", 0))
@@ -75,25 +188,48 @@ func build_prop_form(IdeApp app, Dict d) {
         for props.lines() to ln {
             int eq = ln.find(" = ")
             if eq < 0 { continue }
-            string key = ln.slice(0, eq - 1)
-            string raw = ln.slice(eq + 3, ln.len() - 1)
-            bool quoted = raw.len() >= 2 and raw[0] == "\""
-                          and raw[raw.len() - 1] == "\""
-            string shown = raw
-            if quoted { shown = raw.slice(1, raw.len() - 2) }
-            // 闭包按引用捕获循环变量 ⇒ 先各自拷一份（同 activity_bar 的写法）
-            string propKey = key
-            bool propQuoted = quoted
-            int propLine = line
-            var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
-            row.add(SDL3.createLabel({text: prop_label(key), font_size: 12.0,
-                                      text_color: th.MUTED}), {basis: 64, shrink: 0, align: 3})
-            var e = SDL3.createEdit({h: 24, font_size: 12.0, text: shown,
-                                     bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
-            e.on_enter(func() { commit_prop(app, propLine, propKey, e.get_text(), propQuoted) })
-            row.add(e, {grow: 1, shrink: 1, align: 3})
-            app.sidePropsBox.add(row, {basis: 26, shrink: 0, align: 3})
+            add_prop_row(app, line, ln.slice(0, eq - 1), ln.slice(eq + 3, ln.len() - 1))
         }
+    }
+
+    Array[string] miss = missing_keys(props, typ)
+    if allowed_keys(typ).len() == 0 {
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "该控件没有可新增的常用属性", font_size: 12.0, text_color: th.DIM
+        }), {basis: 20, shrink: 0, align: 3})
+    } eif miss.len() == 0 {
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "常用属性已全部添加", font_size: 12.0, text_color: th.DIM
+        }), {basis: 20, shrink: 0, align: 3})
+    } else {
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "新增属性", font_size: 12.0, text_color: th.MUTED
+        }), {basis: 20, shrink: 0, align: 3})
+        Array[string] labels = []
+        for miss to k { labels.add(prop_label(k)) }
+        var addRow = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
+        var combo = SDL3.createComboBox({
+            items: labels, selected: 0, h: 24, w: 74, font_size: 12.0,
+            bg_color: th.BG_INPUT, text_color: th.TEXT, border_color: th.LINE
+        })
+        var val = SDL3.createEdit({
+            h: 24, font_size: 12.0, text: default_prop(miss[0]),
+            bg_color: th.BG_INPUT, text_color: th.TEXT, border: false
+        })
+        combo.on_change(func(int idx) {
+            if idx >= 0 and idx < miss.len() { val.set_text(default_prop(miss[idx])) }
+        })
+        val.on_enter(func() { add_prop(app, line, name, typ, props, miss, combo, val) })
+        var addBtn = SDL3.createButton({
+            text: "添加", w: 44, h: 24, font_size: 12.0,
+            bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
+            text_color: th.TEXT, border_color: th.LINE, shadow: false, radius: 4
+        })
+        addBtn.on_click(func() { add_prop(app, line, name, typ, props, miss, combo, val) })
+        addRow.add(combo, {basis: 74, shrink: 0, align: 3})
+        addRow.add(val, {grow: 1, shrink: 1, align: 3})
+        addRow.add(addBtn, {basis: 44, shrink: 0, align: 3})
+        app.sidePropsBox.add(addRow, {basis: 26, shrink: 0, align: 3})
     }
     app.sideProps.set_scroll(0.0, 0.0)
 }
@@ -197,7 +333,7 @@ export func build_side(IdeApp app): TabControl {
     })
     app.sidePropsBox = SDL3.createVBox({pad_x: 10, pad_y: 6, spacing: 4})
     app.sideProps.set_content(app.sidePropsBox)
-    propPage.add(app.sideProps, {basis: 150, shrink: 0, align: 3})
+    propPage.add(app.sideProps, {basis: 200, shrink: 0, align: 3})
     tabs.setPageLayout(0, propPage)
 
     // ==================== 页 1：引用（查找引用结果）====================

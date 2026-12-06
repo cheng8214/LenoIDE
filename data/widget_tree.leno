@@ -220,23 +220,17 @@ func _abs_to_line_col(Array[int] starts, Array[string] lines, int abs): Array[in
     return [li, col]
 }
 
-// 找 nodeLine 这一行 createXxx 调用里 key 的值范围（绝对偏移 [start, end)，end 不含）。
-//   · 只认第一层 opts 字典（`{ … }`，braceDepth == 1）里的键
-//   · 字符串返回**引号内**的范围，数字/颜色返回到 , } ) 为止
-//   · 找不到 ⇒ []
-func _prop_range(string text, int nodeLine, string key): Array[int] {
+// createXxx 调用的绝对范围 [左括号, 右括号]（配平括号时跳过字符串）
+func _call_bounds(string text, int nodeLine): Array[int] {
     Array[string] lines = text.lines()
     if nodeLine < 0 or nodeLine >= lines.len() { return [] }
     var c = _find_call(lines[nodeLine])
     if c.len() < 4 { return [] }
     Array[int] starts = _line_starts(lines)
     int openAbs = starts[nodeLine] + c[3]
-
-    // 配平右括号（跳过字符串），确定整个调用的范围
     int depth = 0
     bool inStr = false
     int i = openAbs
-    int closeAbs = -1
     while i < text.len() {
         string ch = text[i]
         if inStr {
@@ -247,18 +241,29 @@ func _prop_range(string text, int nodeLine, string key): Array[int] {
             eif ch == "(" { depth = depth + 1 }
             eif ch == ")" {
                 depth = depth - 1
-                if depth <= 0 { closeAbs = i; break }
+                if depth <= 0 { return [openAbs, i] }
             }
         }
         i = i + 1
     }
-    if closeAbs < 0 { return [] }
+    return []
+}
+
+// 找 nodeLine 这一行 createXxx 调用里 key 的值范围（绝对偏移 [start, end)，end 不含）。
+//   · 只认第一层 opts 字典（`{ … }`，braceDepth == 1）里的键
+//   · 字符串返回**引号内**的范围，数字/颜色返回到 , } ) 为止
+//   · 找不到 ⇒ []
+func _prop_range(string text, int nodeLine, string key): Array[int] {
+    var b = _call_bounds(text, nodeLine)
+    if b.len() < 2 { return [] }
+    int openAbs = b[0]
+    int closeAbs = b[1]
 
     // 在 opts 里找 `key:`
     int kl = key.len()
     int j = openAbs + 1
     int braceDepth = 0
-    inStr = false
+    bool inStr = false
     while j < closeAbs {
         string ch = text[j]
         if inStr {
@@ -320,6 +325,54 @@ export func locate_prop(string text, int nodeLine, string key): Array[int] {
     var a = _abs_to_line_col(starts, lines, r[0])
     var b = _abs_to_line_col(starts, lines, r[1])
     return [a[0], a[1], b[0], b[1]]
+}
+
+// 新增属性的插入点：返回 [line, col, mode]
+//   mode 0 = 空字典（紧贴 `{` 插）；1 = 末尾已有逗号（插在逗号后，前缀 "\u0020"）；2 = 末尾无逗号（前缀 ", "）
+// 该键已存在 / 找不到 opts 字典 ⇒ []
+export func new_prop_loc(string text, int nodeLine, string key): Array[int] {
+    if _prop_range(text, nodeLine, key).len() >= 2 { return [] }
+    var b = _call_bounds(text, nodeLine)
+    if b.len() < 2 { return [] }
+    int openAbs = b[0]
+    int closeAbs = b[1]
+    // 找第一层 opts 字典 `{ … }`（跳过字符串）
+    int braceDepth = 0
+    int optsOpen = -1
+    int optsClose = -1
+    bool inStr = false
+    int i = openAbs + 1
+    while i < closeAbs {
+        string ch = text[i]
+        if inStr {
+            if ch == "\\" { i = i + 2; continue }
+            if ch == "\"" { inStr = false }
+        } else {
+            if ch == "\"" { inStr = true }
+            eif ch == "{" {
+                if braceDepth == 0 and optsOpen < 0 { optsOpen = i }
+                braceDepth = braceDepth + 1
+            }
+            eif ch == "}" {
+                braceDepth = braceDepth - 1
+                if optsOpen >= 0 and braceDepth == 0 { optsClose = i; break }
+            }
+        }
+        i = i + 1
+    }
+    if optsOpen < 0 or optsClose < 0 { return [] }
+    // 插到最后一个非空白字符之后（多行 opts 不会插到 `}` 前面一行）
+    int last = optsClose - 1
+    while last > optsOpen and (text[last] == " " or text[last] == "\t" or text[last] == "\n") {
+        last = last - 1
+    }
+    int mode = 2
+    if last == optsOpen { mode = 0 }
+    eif text[last] == "," { mode = 1 }
+    Array[string] lines = text.lines()
+    Array[int] starts = _line_starts(lines)
+    var pos = _abs_to_line_col(starts, lines, last + 1)
+    return [pos[0], pos[1], mode]
 }
 
 // 把一次调用（可能跨多行）拼成一段文本：从 openPos 的左括号起配平括号，最多看 20 行。
