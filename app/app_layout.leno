@@ -14,7 +14,6 @@ use ctx.IdeApp
 import "app_actions.leno" as act
 import "settings.leno" as settings
 import "../ui/title_bar.leno" as titlebar
-import "../ui/toolbar.leno" as toolbar
 import "../ui/activity_bar.leno" as activity
 import "../ui/explorer.leno" as explorer
 import "../ui/toolbox.leno" as toolbox
@@ -33,7 +32,8 @@ export func build(IdeApp app) {
     float titleH = app.title.get_h()
 
     var root = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
-    root.add(toolbar.build_toolbar(app), {basis: 44, shrink: 0, align: 3})
+    // ★ 2026-12-06：去掉顶部工具栏（44px）—— 这些动作在菜单和快捷键里都有，
+    //   留着白占一行高度（用户："没用还占空间"）。ui/toolbar.leno 保留备用，不再挂载。
 
     // 中间：编辑区 / 底部控制台（纵向 splitter；比例来自持久化设置）
     app.mid = SDL3.createSplitter({
