@@ -48,6 +48,13 @@ float g_lastRefresh = 0.0
 // 工具箱拖放：当前"待放置"的控件类型（空 = 没有）
 string g_pendId = ""
 string g_pendLabel = ""
+
+// 工具箱（左栏）拖放：把"待放置的控件"告诉设计页（g_pendId 是模块私有的）
+export func arm_widget(string id, string label) {
+    g_pendId = id
+    g_pendLabel = label
+}
+export func is_pending(string id): bool { return g_pendId == id }
 // .ui 设计页（主区标签）模式：数据源是 .ui 文件而不是编辑器文本
 bool g_uiMode = false
 string g_uiPath = ""
@@ -1209,44 +1216,10 @@ export func build_designer(IdeApp app): VBox {
     })
     page.add(canvas, {grow: 1, shrink: 1, align: 3})
 
-    // ---- 工具箱（★ 2026-12-06 从左栏搬过来）：拖到预览里放置，x/y 用落点 ----
-    var strip = SDL3.createHBox({pad_x: 8, pad_y: 4, spacing: 6})
-    int dn = toolbox.def_count()
-    for dn to di {
-        var d = toolbox.def_at(di)
-        string pid = d.id
-        string plabel = d.label
-        var item = SDL3.createCanvas({bg_color: #00000000, border: false})
-        item.on_draw(func(Renderer rr, float ix, float iy, float iw, float ih) {
-            bool hov = item.is_hover()
-            rr.setColor(if hov then th.ACCENT_SOFT else th.BG_PANEL2)
-            rr.fillRoundedRect(ix, iy, iw, ih, 4.0)
-            rr.setColor(if hov then th.ACCENT else th.LINE)
-            rr.drawRoundedRect(ix, iy, iw, ih, 4.0)
-            if g_font != null {
-                rr.drawTextCentered(g_font, plabel, ix, iw, iy + ih * 0.5 - 7.0, th.TEXT)
-            }
-        })
-        item.on_mouse_down(func(float mx, float my, int mb) {
-            if mb != 1 { return }
-            g_pendId = pid
-            g_pendLabel = plabel
-            app.set_status("拖到预览里放置「" + plabel + "」（或在预览里点一下）")
-            SDL3.requestRedraw()
-        })
-        strip.add(item, {basis: 64, shrink: 0, align: 3})
-    }
-    strip.add(SDL3.createLabel({text: "拖到预览上放置", font_size: 11.0, text_color: th.DIM}),
-              {grow: 1, shrink: 1, align: 3})
-    page.add(strip, {basis: 36, shrink: 0, align: 3})
-    app.designerPage = page
-    app.designerToolbox = strip
-
-    app.designer = canvas
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }
-    refresh(app)
     return page
 }
+
 
 // ==================== .ui 设计页（主区标签，★ 2026-12-06）====================
 // 数据源是 .ui 文件本身（JSON），不再是编辑器里的源码文本：
@@ -1346,26 +1319,40 @@ export func ui_load(string path) {
 }
 
 // 工具箱拖进来的控件 → 追加到 .ui 顶层（x/y 用落点）
+// 控件目录（★ 以 Leno 实际控件为准）：id / 显示名 / 控件类型 / 默认宽高 / 默认属性
+export func catalog(): Array[Dict] {
+    Array[Dict] out = []
+    out.add({"id": "button", "label": "按钮", "type": "Button", "w": 120, "h": 34, "text": "按钮"})
+    out.add({"id": "label", "label": "文本", "type": "Label", "w": 120, "h": 22, "text": "文本"})
+    out.add({"id": "edit", "label": "输入框", "type": "Edit", "w": 200, "h": 32, "placeholder": "请输入"})
+    out.add({"id": "checkbox", "label": "复选框", "type": "CheckBox", "w": 120, "h": 22, "text": "复选框"})
+    out.add({"id": "radio", "label": "单选框", "type": "RadioButton", "w": 120, "h": 22, "text": "单选框"})
+    out.add({"id": "toggle", "label": "开关", "type": "Toggle", "w": 52, "h": 26})
+    out.add({"id": "combo", "label": "下拉框", "type": "ComboBox", "w": 180, "h": 32})
+    out.add({"id": "slider", "label": "滑块", "type": "Slider", "w": 200, "h": 24})
+    out.add({"id": "progress", "label": "进度条", "type": "ProgressBar", "w": 200, "h": 12})
+    out.add({"id": "image", "label": "图片", "type": "ImageView", "w": 160, "h": 120})
+    out.add({"id": "canvas", "label": "画布", "type": "Canvas", "w": 240, "h": 160})
+    out.add({"id": "panel", "label": "面板", "type": "Panel", "w": 240, "h": 140})
+    return out
+}
+
 func _ui_add_widget(string pid, float x, float y) {
     if g_uiPath == "" { return }
-    string typ = "Panel"
+    Dict df = {}
+    for catalog() to d2 {
+        if _str(d2.get("id", "")) == pid { df = d2 }
+    }
+    if df.len() == 0 { return }
     Dict[string, any] n = {}
-    if pid == "button" { typ = "Button"; n.set("text", "按钮") }
-    eif pid == "label" { typ = "Label"; n.set("text", "文本") }
-    eif pid == "edit" { typ = "Edit"; n.set("placeholder", "请输入") }
-    eif pid == "checkbox" { typ = "CheckBox"; n.set("text", "复选框") }
-    eif pid == "radio" { typ = "RadioButton"; n.set("text", "单选框") }
-    eif pid == "combo" { typ = "ComboBox" }
-    eif pid == "slider" { typ = "Slider" }
-    eif pid == "progress" { typ = "ProgressBar" }
-    eif pid == "image" { typ = "ImageView" }
-    var nat = _default_size(typ)
     n.set("id", "ctrl" + _str(g_nodes.len() + 1))
-    n.set("type", typ)
+    for ["type", "text", "placeholder", "title"] to k {
+        if df.has(k) { n.set(k, _str(df.get(k, ""))) }
+    }
     n.set("x", _int(x))
     n.set("y", _int(y))
-    n.set("w", _int(nat[0]))
-    n.set("h", _int(nat[1]))
+    n.set("w", _int(_vnum(df.get("w", null), 120.0)))
+    n.set("h", _int(_vnum(df.get("h", null), 32.0)))
     var kids = g_uiDoc.get("children", null)
     if not (kids is Array) {
         kids = []
@@ -1438,7 +1425,7 @@ export func build_ui_page(IdeApp app, string path): VBox {
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     var bar = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 6})
     bar.add(SDL3.createLabel({
-        text: "拖动控件改位置（松手写回 .ui）；拖角柄改尺寸；下面的工具箱拖进画布新增控件",
+        text: "拖动控件改位置（松手写回 .ui）；拖角柄改尺寸；从左栏「UI 设计器 → 控件工具箱」把控件拖进来新增",
         font_size: 12.0, text_color: th.MUTED
     }), {grow: 1, shrink: 1, align: 3})
     var sv = SDL3.createButton({
@@ -1460,39 +1447,8 @@ export func build_ui_page(IdeApp app, string path): VBox {
     page.add(canvas, {grow: 1, shrink: 1, align: 3})
     app.designer = canvas
 
-    // 工具箱条（和底部设计器同一套：按住拖到画布上松手 = 新增控件）
-    var strip = SDL3.createHBox({pad_x: 8, pad_y: 4, spacing: 6})
-    int dn = toolbox.def_count()
-    for dn to di {
-        var d = toolbox.def_at(di)
-        string pid = d.id
-        string plabel = d.label
-        var item = SDL3.createCanvas({bg_color: #00000000, border: false})
-        item.on_draw(func(Renderer rr, float ix, float iy, float iw, float ih) {
-            bool hov = item.is_hover()
-            rr.setColor(if hov then th.ACCENT_SOFT else th.BG_PANEL2)
-            rr.fillRoundedRect(ix, iy, iw, ih, 4.0)
-            rr.setColor(if hov then th.ACCENT else th.LINE)
-            rr.drawRoundedRect(ix, iy, iw, ih, 4.0)
-            if g_font != null {
-                rr.drawTextCentered(g_font, plabel, ix, iw, iy + ih * 0.5 - 7.0, th.TEXT)
-            }
-        })
-        item.on_mouse_down(func(float mx, float my, int mb) {
-            if mb != 1 { return }
-            g_pendId = pid
-            g_pendLabel = plabel
-            app.set_status("拖到画布上放置「" + plabel + "」")
-            SDL3.requestRedraw()
-        })
-        strip.add(item, {basis: 64, shrink: 0, align: 3})
-    }
-    strip.add(SDL3.createLabel({text: "拖到画布上新增", font_size: 11.0, text_color: th.DIM}),
-              {grow: 1, shrink: 1, align: 3})
-    page.add(strip, {basis: 36, shrink: 0, align: 3})
+    // 控件工具箱在左栏「UI 设计器」页下半（wtoolbox.build_catalog），这里不再放一条
     // 「视图 → 控件工具箱」控制的就是**当前 .ui 设计页**底部这条
-    app.designerPage = page
-    app.designerToolbox = strip
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }
     return page
 }

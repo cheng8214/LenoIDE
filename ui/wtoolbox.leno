@@ -1,0 +1,155 @@
+// ui/wtoolbox.leno —— 左栏「UI 设计器」页下半部分的控件工具箱（★ 2026-12-06）
+//
+// 样子参考 VS Code / Qt Designer：3 列网格，每格 = 矢量小图标 + 控件名。
+// 图标是**当场画的**（不依赖图片资源），换主题/缩放都清晰。
+// 交互：按住某个控件 → 拖到主区的 .ui 画布上松手 ⇒ 在落点新增控件（designer.arm_widget）。
+import "SDL3" as SDL3
+use SDL3.(VBox, HBox, GridLayout, Canvas, Label, Renderer, Color, Font)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "designer.leno" as designer
+import "theme.leno" as th
+
+Font? g_font = null
+
+func _lbl_font(): Font? {
+    if g_font == null { g_font = SDL3.createFontAuto(11.0) }
+    return g_font
+}
+
+// ==================== 矢量小图标 ====================
+func _g(Renderer r, string typ, float cx, float cy, float s) {
+    float w = s
+    float h = s * 0.62
+    float x0 = cx - w * 0.5
+    float y0 = cy - h * 0.5
+    float x1 = x0 + w
+    float y1 = y0 + h
+    Color c = th.MUTED
+    r.setColor(c)
+    if typ == "Button" {
+        r.drawRoundedRect(x0, y0, w, h, 3.0)
+        r.drawLine(x0 + w * 0.28, cy, x1 - w * 0.28, cy)
+    } eif typ == "Label" {
+        // A：两条斜线 + 一横
+        r.drawLine(x0 + w * 0.2, y1, cx, y0)
+        r.drawLine(cx, y0, x1 - w * 0.2, y1)
+        r.drawLine(x0 + w * 0.32, y0 + h * 0.62, x1 - w * 0.32, y0 + h * 0.62)
+    } eif typ == "Edit" {
+        r.drawRoundedRect(x0, y0, w, h, 2.0)
+        r.drawLine(x0 + w * 0.22, y0 + 3, x0 + w * 0.22, y1 - 3)
+    } eif typ == "CheckBox" {
+        r.drawRoundedRect(x0 + 2, y0 + 2, h - 4, h - 4, 2.0)
+        float bx = x0 + 5
+        r.drawLine(bx, cy, bx + h * 0.22, y1 - 5)
+        r.drawLine(bx + h * 0.22, y1 - 5, x0 + h - 2, y0 + 4)
+    } eif typ == "RadioButton" {
+        float rad = h * 0.42
+        r.drawCircle(x0 + h * 0.5, cy, rad)
+        r.fillCircle(x0 + h * 0.5, cy, rad * 0.45)
+    } eif typ == "ComboBox" {
+        r.drawRoundedRect(x0, y0, w, h, 2.0)
+        r.drawLine(x1 - w * 0.3, cy - 2, x1 - w * 0.2, cy + 3)
+        r.drawLine(x1 - w * 0.2, cy + 3, x1 - w * 0.1, cy - 2)
+    } eif typ == "Slider" {
+        r.drawLine(x0, cy, x1, cy)
+        r.fillCircle(x0 + w * 0.62, cy, h * 0.28)
+    } eif typ == "ProgressBar" {
+        r.drawRoundedRect(x0, cy - h * 0.28, w, h * 0.56, h * 0.28)
+        r.setColor(th.ACCENT)
+        r.fillRoundedRect(x0, cy - h * 0.28, w * 0.55, h * 0.56, h * 0.28)
+    } eif typ == "ImageView" {
+        r.drawRoundedRect(x0, y0, w, h, 2.0)
+        r.drawLine(x0 + w * 0.18, y1 - 3, x0 + w * 0.42, y0 + h * 0.42)
+        r.drawLine(x0 + w * 0.42, y0 + h * 0.42, x0 + w * 0.62, y1 - 3)
+        r.fillCircle(x0 + w * 0.72, y0 + h * 0.3, h * 0.14)
+    } eif typ == "Toggle" {
+        r.drawRoundedRect(x0, cy - h * 0.28, w, h * 0.56, h * 0.28)
+        r.fillCircle(x0 + w - h * 0.28, cy, h * 0.2)
+    } eif typ == "Canvas" {
+        // 虚线框
+        float dx = x0
+        while dx < x1 {
+            r.drawLine(dx, y0, dx + 3, y0)
+            r.drawLine(dx, y1, dx + 3, y1)
+            dx = dx + 7
+        }
+    } eif typ == "Panel" {
+        r.drawRoundedRect(x0, y0, w, h, 2.0)
+        r.drawLine(x0 + 4, y0 + 4, x1 - 4, y0 + 4)
+    } eif typ == "HBox" {
+        float bw = w * 0.24
+        r.drawRoundedRect(x0, y0 + h * 0.2, bw, h * 0.6, 1.5)
+        r.drawRoundedRect(x0 + w * 0.38, y0 + h * 0.2, bw, h * 0.6, 1.5)
+        r.drawRoundedRect(x1 - bw, y0 + h * 0.2, bw, h * 0.6, 1.5)
+    } eif typ == "VBox" {
+        float bh = h * 0.24
+        r.drawRoundedRect(x0 + w * 0.2, y0, w * 0.6, bh, 1.5)
+        r.drawRoundedRect(x0 + w * 0.2, y0 + h * 0.38, w * 0.6, bh, 1.5)
+        r.drawRoundedRect(x0 + w * 0.2, y1 - bh, w * 0.6, bh, 1.5)
+    } else {
+        r.drawRoundedRect(x0, y0, w, h, 2.0)
+    }
+}
+
+// ==================== 工具箱面板 ====================
+func _item(IdeApp app, string pid, string label, string typ): Canvas {
+    var c = SDL3.createCanvas({bg_color: #00000000, border: false})
+    c.on_draw(func(Renderer r, float x, float y, float w, float h) {
+        bool hov = c.is_hover() or designer.is_pending(pid)
+        if hov {
+            r.setColor(th.ACCENT_SOFT)
+            r.fillRoundedRect(x, y, w, h, 4.0)
+        }
+        r.setColor(if hov then th.ACCENT else th.LINE)
+        r.drawRoundedRect(x, y, w, h, 4.0)
+        _g(r, typ, x + w * 0.5, y + h * 0.40, w * 0.46)
+        var f = _lbl_font()
+        if f != null and f.ok {
+            r.drawTextCentered(f, label, x, w, y + h - 17.0,
+                               if hov then th.TEXT_BRIGHT else th.MUTED)
+        }
+    })
+    c.on_mouse_down(func(float mx, float my, int btn) {
+        if btn != 1 { return }
+        designer.arm_widget(pid, label)
+        app.set_status("拖到画布上放置「" + label + "」")
+        SDL3.requestRedraw()
+    })
+    return c
+}
+
+// 控件工具箱（左栏下半）：3 列网格
+export func build_catalog(IdeApp app): VBox {
+    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var head = SDL3.createHBox({pad_x: 12, pad_y: 4, spacing: 6})
+    head.add(SDL3.createLabel({text: "控件工具箱", font_size: th.FS_SMALL,
+                               text_color: th.TEXT}), {grow: 1, shrink: 1, align: 3})
+    head.add(SDL3.createLabel({text: "拖到画布上", font_size: 11.0,
+                               text_color: th.DIM}), {basis: 76, shrink: 0, align: 2})
+    vb.add(head, {basis: 30, shrink: 0, align: 3})
+
+    // 3 列 × N 行（手排，不用 GridLayout：它按整体高度均分，左栏这么窄会拉得很高）
+    var rows = SDL3.createVBox({pad_x: 8, pad_y: 4, spacing: 6})
+    var items = designer.catalog()
+    int i = 0
+    while i < items.len() {
+        var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
+        int j = 0
+        while j < 3 {
+            if i + j < items.len() {
+                var d = items[i + j]
+                row.add(_item(app, _str(d.get("id", "")), _str(d.get("label", "")),
+                              _str(d.get("type", ""))), {grow: 1, shrink: 1, align: 3})
+            } else {
+                row.add(SDL3.createCanvas({bg_color: #00000000, border: false}),
+                        {grow: 1, shrink: 1, align: 3})
+            }
+            j = j + 1
+        }
+        rows.add(row, {basis: 64, shrink: 0, align: 3})
+        i = i + 3
+    }
+    vb.add(rows, {grow: 1, shrink: 1, align: 3})
+    return vb
+}

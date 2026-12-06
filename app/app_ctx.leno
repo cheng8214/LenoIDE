@@ -45,8 +45,6 @@ export struct IdeApp {
     VBox sidePropsBox               // 属性表单内容（每次选中重建）
     TreeView refsTree               // 引用页：查找引用结果（点击跳转）
     Canvas designer                 // 底部「设计器」页：窗口预览 + 拖拽定位
-    VBox? designerPage = null       // 设计器页整页（工具箱条从它身上摘/挂）
-    HBox? designerToolbox = null    // 设计器页底部的控件工具箱条（视图 → 控件工具箱 控制显隐）
 
     bool wantQuit = false
     bool showExplorer = true         // 视图 → 工程资源管理器（左栏上半）

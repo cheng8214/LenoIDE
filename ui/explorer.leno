@@ -9,6 +9,8 @@ import "theme.leno" as th
 import dirs
 import files
 import "../data/tree.leno" as tree
+import "wtoolbox.leno" as wtool
+use SDL3.Splitter
 
 // 标题右侧的小图标按钮（工具栏同款做法）
 func toolBtn(string ico, string tip, func():void cb): Button {
@@ -151,7 +153,17 @@ export func build_left_tabs(IdeApp app): TabControl {
         tab_radius: 0          // 方形页签（默认 8 是胶囊形，贴在左栏顶上看着别扭）
     })
     tc.setPageLayout(0, build_explorer(app))
-    tc.setPageLayout(1, build_ui_list(app))
+    // UI 设计器页：上面 .ui 文件列表 + 下面控件工具箱，中间可上下拖动（Splitter）
+    var sp = SDL3.createSplitter({
+        orientation: 1, ratio: 0.45,
+        min_first: 120, min_second: 180,
+        sep_width: 2, hit_pad: 3
+    })
+    sp.set_first(build_ui_list(app))
+    sp.set_second(wtool.build_catalog(app))
+    var wrap = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    wrap.add(sp, {grow: 1, shrink: 1, align: 3})
+    tc.setPageLayout(1, wrap)
     // 切到「UI 设计器」页时重扫 .ui（app_actions 不能反向 import explorer，避免成环）
     tc.on_change(func(int idx) { if idx == 1 { refresh_ui_list(app) } })
     app.leftTabs = tc
