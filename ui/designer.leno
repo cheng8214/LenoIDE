@@ -11,6 +11,7 @@ import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../data/widget_tree.leno" as wt
 import "side_panel.leno" as side
+import "toolbox.leno" as toolbox
 import "theme.leno" as th
 import strings
 import times
@@ -40,7 +41,10 @@ string g_title = "窗口"
 float g_winW = DESIGNER_WINDOW_W
 float g_winH = DESIGNER_WINDOW_H
 int g_sel = -1
-float g_lastRefresh = 0.0     // 上一次重解析的时间（节流用）
+float g_lastRefresh = 0.0
+// 工具箱拖放：当前"待放置"的控件类型（空 = 没有）
+string g_pendId = ""
+string g_pendLabel = ""     // 上一次重解析的时间（节流用）
 // 窗口底色：从源码里 `r.clearColor(#xxxxxx)` 抠出来（深色主题的应用预览才不会一片白）
 Color g_winBg = #FFFFFFFF
 
@@ -894,6 +898,26 @@ func _draw(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
                    g_ox, g_oy - 17.0, th.MUTED)
     }
 
+    // ---- 工具箱拖放：幽灵跟随指针，松手落在预览里就插入 ----
+    if g_pendId != "" {
+        var[float, float](mpx, mpy) = SDL3.currentMousePos()
+        r.setColor(#2F6FED66)
+        r.fillRoundedRect(mpx - 34.0, mpy - 12.0, 68.0, 24.0, 4.0)
+        if g_font != null {
+            r.drawTextCentered(g_font, g_pendLabel, mpx - 34.0, 68.0, mpy - 7.0, #FFFFFFFF)
+        }
+        if not SDL3.mouseLeftDown() {
+            float dx = (mpx - g_ox) / g_scale
+            float dy = (mpy - g_oy) / g_scale
+            if dx >= 0.0 and dx <= g_winW and dy >= 0.0 and dy <= g_winH {
+                string pid = g_pendId
+                g_pendId = ""
+                g_pendLabel = ""
+                toolbox.insert_widget_at(app, pid, dx, dy)
+            }
+        }
+    }
+
     // 场景（窗口底 + 网格 + 仿画容器 + 真控件）放到 _scene，便于离屏渲染复用
     // 离屏渲染真控件；失败则回落到仿画
     bool tex = _render_offscreen(r)
@@ -982,6 +1006,7 @@ func _layout_owned(string parentType): bool {
 
 func _on_down(IdeApp app, float cx, float cy, int btn) {
     if btn != 1 { return }
+    if g_pendId != "" { return }   // 工具箱拖放中：这次点击留给"放置"
     // ① 先判角柄（缩放优先级高于"重新选中"）
     int corner = _hit_handle(cx, cy)
     if corner >= 0 {
@@ -1139,6 +1164,37 @@ export func build_designer(IdeApp app): VBox {
         _on_up(app, cx, cy, btn)
     })
     page.add(canvas, {grow: 1, shrink: 1, align: 3})
+
+    // ---- 工具箱（★ 2026-12-06 从左栏搬过来）：拖到预览里放置，x/y 用落点 ----
+    var strip = SDL3.createHBox({pad_x: 8, pad_y: 4, spacing: 6})
+    int dn = toolbox.def_count()
+    for dn to di {
+        var d = toolbox.def_at(di)
+        string pid = d.id
+        string plabel = d.label
+        var item = SDL3.createCanvas({bg_color: #00000000, border: false})
+        item.on_draw(func(Renderer rr, float ix, float iy, float iw, float ih) {
+            bool hov = item.is_hover()
+            rr.setColor(if hov then th.ACCENT_SOFT else th.BG_PANEL2)
+            rr.fillRoundedRect(ix, iy, iw, ih, 4.0)
+            rr.setColor(if hov then th.ACCENT else th.LINE)
+            rr.drawRoundedRect(ix, iy, iw, ih, 4.0)
+            if g_font != null {
+                rr.drawTextCentered(g_font, plabel, ix, iw, iy + ih * 0.5 - 7.0, th.TEXT)
+            }
+        })
+        item.on_mouse_down(func(float mx, float my, int mb) {
+            if mb != 1 { return }
+            g_pendId = pid
+            g_pendLabel = plabel
+            app.set_status("拖到预览里放置「" + plabel + "」（或在预览里点一下）")
+            SDL3.requestRedraw()
+        })
+        strip.add(item, {basis: 64, shrink: 0, align: 3})
+    }
+    strip.add(SDL3.createLabel({text: "拖到预览上放置", font_size: 11.0, text_color: th.DIM}),
+              {grow: 1, shrink: 1, align: 3})
+    page.add(strip, {basis: 36, shrink: 0, align: 3})
 
     app.designer = canvas
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }

@@ -72,8 +72,8 @@ export func build(IdeApp app) {
 
     // 左栏内部：资源管理器（撑满）+ 控件工具箱（底部固定高度，内容刚好放下）
     app.leftPanel = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    // ★ 2026-12-06：控件工具箱搬到「设计器」页底部（支持拖到预览上放置），左栏只留资源管理器
     app.leftPanel.add(explorer.build_explorer(app), {grow: 1, shrink: 1, align: 3})
-    app.leftPanel.add(toolbox.build_toolbox(app), {basis: ctx.TOOLBOX_H, shrink: 0, align: 3})
 
     // 外栏：左栏 | 内栏
     app.outer = SDL3.createSplitter({
