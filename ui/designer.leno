@@ -15,6 +15,9 @@ import "toolbox.leno" as toolbox
 import "theme.leno" as th
 import strings
 import times
+import files
+import jsons
+import dirs
 
 const float DESIGNER_WINDOW_W = 800.0
 const float DESIGNER_WINDOW_H = 600.0
@@ -44,7 +47,12 @@ int g_sel = -1
 float g_lastRefresh = 0.0
 // 工具箱拖放：当前"待放置"的控件类型（空 = 没有）
 string g_pendId = ""
-string g_pendLabel = ""     // 上一次重解析的时间（节流用）
+string g_pendLabel = ""
+// .ui 设计页（主区标签）模式：数据源是 .ui 文件而不是编辑器文本
+bool g_uiMode = false
+string g_uiPath = ""
+Dict g_uiDoc = {}
+Array[Dict] g_docs = []      // 与 g_nodes 平行：指向 .ui 里的节点 dict（写回用）     // 上一次重解析的时间（节流用）
 // 窗口底色：从源码里 `r.clearColor(#xxxxxx)` 抠出来（深色主题的应用预览才不会一片白）
 Color g_winBg = #FFFFFFFF
 
@@ -523,6 +531,8 @@ func _build_real(Array[Dict] roots) {
 
 // 重新解析当前文本标签（结构 / 属性都可能变了）
 export func refresh(IdeApp app) {
+    g_uiMode = false          // 底部设计器走源码模式（.ui 设计页用自己的 ui_load）
+    g_docs = []
     g_nodes = []
     g_rw = []
     g_addOpts = {}
@@ -959,6 +969,12 @@ func _hit(float cx, float cy): int {
 func _show_selected(IdeApp app) {
     if g_sel < 0 or g_sel >= g_nodes.len() { return }
     var n = g_nodes[g_sel]
+    if g_uiMode {
+        // .ui 设计页：没有源码行可跳，只更新状态栏
+        app.set_status("设计：" + n.typ + " " + n.name + "  x=" + _str(_int(n.x))
+                       + ", y=" + _str(_int(n.y)))
+        return
+    }
     side.show_widget_data(app, {"kind": "widget", "name": n.name, "type": n.typ,
                                 "line": n.line, "props": n.props})
     app.editor.set_cursor(n.line, 0)
@@ -1092,7 +1108,35 @@ func _on_drag(IdeApp app, float cx, float cy, float dx, float dy) {
     SDL3.requestRedraw()
 }
 
+// .ui 设计页：把当前节点几何写回 JSON 文件（整份重写，格式统一）
+func _ui_save(IdeApp app) {
+    if g_uiPath == "" or g_uiDoc.len() == 0 { return }
+    for g_nodes.len() to i {
+        var d = g_docs[i]
+        if d == null { continue }
+        var nd = g_nodes[i]
+        d.set("x", _int(nd.x))
+        d.set("y", _int(nd.y))
+        if d.has("w") or nd.w > 0.0 { d.set("w", _int(nd.w)) }
+        if d.has("h") or nd.h > 0.0 { d.set("h", _int(nd.h)) }
+    }
+    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    app.set_status("已保存 " + g_uiPath)
+}
+
 func _on_up(IdeApp app, float cx, float cy, int btn) {
+    if g_uiMode {
+        if (g_resizeIdx >= 0 and g_resizeMoved) or (g_dragIdx >= 0 and g_dragMoved) {
+            _ui_save(app)
+        }
+        g_dragIdx = -1
+        g_dragMoved = false
+        g_resizeIdx = -1
+        g_resizeCorner = -1
+        g_resizeMoved = false
+        SDL3.requestRedraw()
+        return
+    }
     // 缩放提交：x/y（左上角会一起改）+ w/h 一次写回，一条撤销
     if g_resizeIdx >= 0 and g_resizeMoved and g_resizeIdx < g_nodes.len() {
         var rn = g_nodes[g_resizeIdx]
@@ -1201,5 +1245,251 @@ export func build_designer(IdeApp app): VBox {
     app.designer = canvas
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }
     refresh(app)
+    return page
+}
+
+// ==================== .ui 设计页（主区标签，★ 2026-12-06）====================
+// 数据源是 .ui 文件本身（JSON），不再是编辑器里的源码文本：
+//   拖动/缩放控件 ⇒ 直接改 JSON 里那个节点的 x/y/w/h ⇒ 整份写回文件。
+// 约定：一个窗口一个 .ui；x/y 是绝对坐标（HBox/VBox 的布局键留给运行时，设计器按绝对位置摆）。
+
+// 值版数值读取（JSON 里的 int/float）
+func _vnum(any v, float def): float {
+    if v is int => i { return _float(i) }
+    if v is float => f { return f }
+    return def
+}
+
+func _json_props(Dict d): string {
+    Array[string] out = []
+    for ["text", "bg_color", "text_color", "border_color", "font_size", "x", "y", "w", "h"] to k {
+        if d.has(k) { out.add(k + " = " + _str(d.get(k, ""))) }
+    }
+    return strings.join(out, "\n")
+}
+
+func _opts_from_json(Dict d): Dict[string, any] {
+    Dict[string, any] o = {}
+    for ["x", "y", "font_size", "radius", "spacing", "pad_x", "pad_y",
+         "min", "max", "value"] to k {
+        if d.has(k) { o.set(k, _vnum(d.get(k, null), 0.0)) }
+    }
+    for ["text", "title", "placeholder", "tip", "image_path"] to k {
+        if d.has(k) { o.set(k, _str(d.get(k, ""))) }
+    }
+    for ["checked", "wrap", "readonly", "multiline", "password"] to k {
+        if d.has(k) and d.get(k, false) is bool { o.set(k, d.get(k, false) as bool) }
+    }
+    if d.has("style") { o.set("type", _str(d.get("style", ""))) }
+    for ["bg_color", "text_color", "border_color", "hover_color"] to k {
+        if d.has(k) {
+            Color c = _hex(_str(d.get(k, "")), 0)
+            if c != 0 { o.set(k, c) }
+        }
+    }
+    return o
+}
+
+func _ui_walk(Array kids, int depth) {
+    for kids to it {
+        if not (it is Dict) { continue }
+        Dict d = it as Dict
+        string typ = _str(d.get("type", "Panel"))
+        var nat = _default_size(typ)
+        float x = _vnum(d.get("x", null), 0.0)
+        float y = _vnum(d.get("y", null), 0.0)
+        float w = _vnum(d.get("w", null), nat[0])
+        float h = _vnum(d.get("h", null), nat[1])
+        if _is_container(typ) {
+            if not d.has("w") { w = 240.0 }
+            if not d.has("h") { h = 120.0 }
+        }
+        var rb = new RBox()
+        rb.w = _make_widget(typ, _opts_from_json(d))
+        g_rw.add(rb)
+        g_docs.add(d)
+        g_nodes.add(new DNode(line = 0, depth = depth, typ = typ,
+                              name = _str(d.get("id", "")),
+                              text = _str(d.get("text", "")),
+                              props = _json_props(d), parentType = "",
+                              widx = g_rw.len() - 1,
+                              x = x, y = y, w = w, h = h,
+                              container = _is_container(typ)))
+        var ck = d.get("children", null)
+        if ck is Array { _ui_walk(ck as Array, depth + 1) }
+    }
+}
+
+// 载入 .ui 到设计器状态
+export func ui_load(string path) {
+    g_nodes = []
+    g_rw = []
+    g_docs = []
+    g_sel = -1
+    g_texDirty = true
+    g_uiMode = true
+    g_uiPath = path
+    g_uiDoc = {}
+    if not files.exists(path) { return }
+    var d = null
+    try { d = jsons.decode(files.read(path)) } catch e { return }
+    if not (d is Dict) { return }
+    g_uiDoc = d as Dict
+    g_winW = _vnum(g_uiDoc.get("w", null), 640.0)
+    g_winH = _vnum(g_uiDoc.get("h", null), 420.0)
+    g_title = _str(g_uiDoc.get("title", "窗口"))
+    g_winBg = _hex(_str(g_uiDoc.get("bg", "")), #FFFFFFFF)
+    _apply_palette(g_title, g_winBg)
+    var kids = g_uiDoc.get("children", null)
+    if kids is Array { _ui_walk(kids as Array, 0) }
+    g_texDirty = true
+}
+
+// 工具箱拖进来的控件 → 追加到 .ui 顶层（x/y 用落点）
+func _ui_add_widget(string pid, float x, float y) {
+    if g_uiPath == "" { return }
+    string typ = "Panel"
+    Dict[string, any] n = {}
+    if pid == "button" { typ = "Button"; n.set("text", "按钮") }
+    eif pid == "label" { typ = "Label"; n.set("text", "文本") }
+    eif pid == "edit" { typ = "Edit"; n.set("placeholder", "请输入") }
+    eif pid == "checkbox" { typ = "CheckBox"; n.set("text", "复选框") }
+    eif pid == "radio" { typ = "RadioButton"; n.set("text", "单选框") }
+    eif pid == "combo" { typ = "ComboBox" }
+    eif pid == "slider" { typ = "Slider" }
+    eif pid == "progress" { typ = "ProgressBar" }
+    eif pid == "image" { typ = "ImageView" }
+    var nat = _default_size(typ)
+    n.set("id", "ctrl" + _str(g_nodes.len() + 1))
+    n.set("type", typ)
+    n.set("x", _int(x))
+    n.set("y", _int(y))
+    n.set("w", _int(nat[0]))
+    n.set("h", _int(nat[1]))
+    var kids = g_uiDoc.get("children", null)
+    if not (kids is Array) {
+        kids = []
+        g_uiDoc.set("children", kids)
+    }
+    (kids as Array).add(n)
+    ui_load(g_uiPath)          // 重新建节点
+    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+}
+
+// 设计页绘制：和底部设计器同一套（网格/仿画容器/真控件/选框），只是数据来自 .ui
+func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
+    g_canvasX = ox
+    g_canvasY = oy
+    if g_font == null { g_font = SDL3.createFontAuto(13.0) }
+    float margin = 10.0
+    float topPad = 22.0
+    float availW = cw - margin * 2.0
+    float availH = ch - margin * 2.0 - topPad
+    if availW < 40.0 or availH < 30.0 { return }
+    float sc = availW / g_winW
+    float sy2 = availH / g_winH
+    if sy2 < sc { sc = sy2 }
+    if sc <= 0.05 { sc = 0.05 }
+    g_scale = sc
+    g_ox = ox + margin + (availW - g_winW * sc) * 0.5
+    g_oy = oy + margin + topPad + (availH - g_winH * sc) * 0.5
+    float ww = g_winW * sc
+    float wh = g_winH * sc
+    if g_font != null {
+        r.drawText(g_font, g_title + "   " + _str(_int(g_winW)) + " × " + _str(_int(g_winH))
+                   + "    " + dirs.basename(g_uiPath),
+                   g_ox, g_oy - 17.0, th.MUTED)
+    }
+    // 拖放幽灵
+    if g_pendId != "" {
+        var[float, float](mpx, mpy) = SDL3.currentMousePos()
+        r.setColor(#2F6FED66)
+        r.fillRoundedRect(mpx - 34.0, mpy - 12.0, 68.0, 24.0, 4.0)
+        if g_font != null {
+            r.drawTextCentered(g_font, g_pendLabel, mpx - 34.0, 68.0, mpy - 7.0, #FFFFFFFF)
+        }
+        if not SDL3.mouseLeftDown() {
+            float dx = (mpx - g_ox) / g_scale
+            float dy = (mpy - g_oy) / g_scale
+            if dx >= 0.0 and dx <= g_winW and dy >= 0.0 and dy <= g_winH {
+                string pid = g_pendId
+                g_pendId = ""
+                g_pendLabel = ""
+                _ui_add_widget(pid, dx, dy)
+            }
+        }
+    }
+    bool tex = _render_offscreen(r)
+    if tex {
+        r.drawTextureAt(g_tex, g_ox, g_oy, ww, wh)
+    } else {
+        _scene(r, false)
+    }
+    if g_sel >= 0 and g_sel < g_nodes.len() { _draw_sel(r, g_nodes[g_sel]) }
+    if g_nodes.len() == 0 and g_font != null {
+        r.drawTextCentered(g_font, "这个 .ui 还没有控件（从下面工具箱拖进来）",
+                           ox, cw, oy + ch * 0.5 - 8.0, th.DIM)
+    }
+}
+
+// 主区的 .ui 设计页：画布 + 底部工具箱条
+export func build_ui_page(IdeApp app, string path): VBox {
+    ui_load(path)
+    var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var bar = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 6})
+    bar.add(SDL3.createLabel({
+        text: "拖动控件改位置（松手写回 .ui）；拖角柄改尺寸；下面的工具箱拖进画布新增控件",
+        font_size: 12.0, text_color: th.MUTED
+    }), {grow: 1, shrink: 1, align: 3})
+    var sv = SDL3.createButton({
+        text: "", w: 26, h: 24, image_path: th.icon_path("save"), image_size: 15,
+        image_tint: th.ICON_FG, bg_color: th.BG_PANEL, hover_color: th.BG_PANEL2,
+        border: false, shadow: false, radius: 4, tip: "重新载入 .ui"
+    })
+    sv.on_click(func() { ui_load(path) })
+    bar.add(sv, {basis: 26, shrink: 0, align: 3})
+    page.add(bar, {basis: 30, shrink: 0, align: 3})
+
+    var canvas = SDL3.createCanvas({bg_color: th.BG_PANEL, border: false})
+    canvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+        _draw_ui(app, r, ox, oy, cw, ch)
+    })
+    canvas.on_mouse_down(func(float cx, float cy, int btn) { _on_down(app, cx, cy, btn) })
+    canvas.on_drag(func(float cx, float cy, float dx, float dy) { _on_drag(app, cx, cy, dx, dy) })
+    canvas.on_mouse_up(func(float cx, float cy, int btn) { _on_up(app, cx, cy, btn) })
+    page.add(canvas, {grow: 1, shrink: 1, align: 3})
+    app.designer = canvas
+
+    // 工具箱条（和底部设计器同一套：按住拖到画布上松手 = 新增控件）
+    var strip = SDL3.createHBox({pad_x: 8, pad_y: 4, spacing: 6})
+    int dn = toolbox.def_count()
+    for dn to di {
+        var d = toolbox.def_at(di)
+        string pid = d.id
+        string plabel = d.label
+        var item = SDL3.createCanvas({bg_color: #00000000, border: false})
+        item.on_draw(func(Renderer rr, float ix, float iy, float iw, float ih) {
+            bool hov = item.is_hover()
+            rr.setColor(if hov then th.ACCENT_SOFT else th.BG_PANEL2)
+            rr.fillRoundedRect(ix, iy, iw, ih, 4.0)
+            rr.setColor(if hov then th.ACCENT else th.LINE)
+            rr.drawRoundedRect(ix, iy, iw, ih, 4.0)
+            if g_font != null {
+                rr.drawTextCentered(g_font, plabel, ix, iw, iy + ih * 0.5 - 7.0, th.TEXT)
+            }
+        })
+        item.on_mouse_down(func(float mx, float my, int mb) {
+            if mb != 1 { return }
+            g_pendId = pid
+            g_pendLabel = plabel
+            app.set_status("拖到画布上放置「" + plabel + "」")
+            SDL3.requestRedraw()
+        })
+        strip.add(item, {basis: 64, shrink: 0, align: 3})
+    }
+    strip.add(SDL3.createLabel({text: "拖到画布上新增", font_size: 11.0, text_color: th.DIM}),
+              {grow: 1, shrink: 1, align: 3})
+    page.add(strip, {basis: 36, shrink: 0, align: 3})
+    if g_font == null { g_font = SDL3.createFontAuto(13.0) }
     return page
 }

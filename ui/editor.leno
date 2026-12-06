@@ -156,7 +156,7 @@ func is_binary_ext(string p): bool {
 }
 
 // 加一个「非文本」页：仍占标签位，editors 放一个不渲染的占位 Edit 保持数组索引对齐
-func add_view_page(IdeApp app, string title, string path, VBox page) {
+export func add_view_page(IdeApp app, string title, string path, VBox page) {
     var dummy = SDL3.createEdit({multiline: true})
     app.editors.add(dummy)
     app.tabNames.add(title)

@@ -13,6 +13,7 @@ import "../ui/editor.leno" as editor
 import "../data/tree.leno" as tree
 import "find.leno" as find
 import "../lsp/client.leno" as lsp
+import "../ui/designer.leno" as designer
 import "settings.leno" as settings
 import "../ui/theme.leno" as th
 import "../ui/side_panel.leno" as side
@@ -32,6 +33,9 @@ export NewProjectDialog? g_newDialog = null       // 模块级单例（不放 Id
 //   整个 D:\CLeno（用户实测："我点击刷新居然出现这个，好怪"）。
 //   现在默认目录单独放 g_lastDir，g_projectRoot 只为"真的打开了工程"赋值。
 string g_projectRoot = ""
+
+// 供其它模块读工程根（explorer 的 .ui 列表要扫它）
+export func project_root(): string { return g_projectRoot }
 string g_lastDir = "D:\\CLeno"                    // 新建 / 打开工程对话框的默认目录（不参与工程判定）
 ProjectInfo? g_project = null                     // 当前工程的 leno.toml 元数据（没有工程 ⇒ null）
 bool g_restoringSession = false                   // 恢复会话期间不逐文件拉起 LSP 检查
@@ -110,6 +114,25 @@ export func open_path(IdeApp app, string path) {
         return
     }
     if dirs.is_dir(path) { return }   // 目录不是文件（双保险：打开标签的入口只处理文件）
+    // ★ 2026-12-06：.ui 文件用**设计器**打开（主区标签），不当文本
+    if path.to_lower().ends_with(".ui") {
+        string utitle = dirs.basename(path)
+        for app.tabNames.len() to i {
+            if app.tabNames[i] == utitle {
+                app.tabs.set_active(i)
+                app.activeTab = i
+                app.editor = app.editors[i]
+                for app.tabPaths.len() to j {
+                    if app.tabPaths[j] == path { designer.ui_load(path) }
+                }
+                app.set_status("设计 " + path)
+                return
+            }
+        }
+        editor.add_view_page(app, utitle, path, designer.build_ui_page(app, path))
+        app.set_status("设计 " + path)
+        return
+    }
     string title = dirs.basename(path)
     for app.tabNames.len() to i {
         if app.tabNames[i] == title {
@@ -173,10 +196,9 @@ export func restore_session(IdeApp app) {
 //   视图 → 控件工具箱 改成控制设计器页底部那一条的显隐。
 export func apply_left_visibility(IdeApp app) {
     app.outer.set_first_visible(app.showExplorer)
-    app.leftPanel.remove(app.explorerPanel)
-    if app.showExplorer {
-        app.leftPanel.add(app.explorerPanel, {grow: 1, shrink: 1, align: 3})
-    }
+    // ★ 2026-12-06：左栏现在是页签（资源管理器 / UI 设计器），整块由页签托管 ⇒
+    //   这里只控制"整列显不显示"，不再单独往 leftPanel 里摘挂 explorerPanel
+    //   （之前那样挂会把资源管理器**重复**贴到页签下面）
     // 设计器页底部的工具箱条：按开关摘/挂（摘下来就不占高度）
     if app.designerPage != null and app.designerToolbox != null {
         app.designerPage.remove(app.designerToolbox)

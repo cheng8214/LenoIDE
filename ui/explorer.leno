@@ -1,12 +1,13 @@
 // ui/explorer.leno —— 工程资源管理器（左栏）
 // 启动时为空（没有假工程）；「新建 / 打开工程」后由 app_actions 灌入真实目录树。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, TreeView, Label, MenuBar, Button)
+use SDL3.(VBox, HBox, TreeView, Label, MenuBar, Button, TabControl)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
 import "theme.leno" as th
 import dirs
+import files
 
 // 标题右侧的小图标按钮（工具栏同款做法）
 func toolBtn(string ico, string tip, func():void cb): Button {
@@ -77,4 +78,74 @@ export func build_explorer(IdeApp app): VBox {
     vb.add(app.explorer, {grow: 1, shrink: 1, align: 3})
     app.explorerPanel = vb
     return vb
+}
+
+// ==================== 左栏「UI 设计器」页（★ 2026-12-06）====================
+// 列出工程里所有 .ui（递归，最多 4 层），点一条 ⇒ 主区打开它的设计页。
+
+func _scan_ui(string root, string rel, int depth, Array[Dict] out) {
+    if depth > 4 or out.len() >= 200 { return }
+    string dir = if rel == "" then root else dirs.join(root, rel)
+    var names = dirs.listdir(dir)
+    for names.len() to i {
+        string nm = names[i]
+        if nm == "." or nm == ".." { continue }
+        if nm == ".lenocache" or nm == "dist" or nm == "node_modules" or nm == ".git" { continue }
+        string full = dirs.join(dir, nm)
+        string r2 = if rel == "" then nm else rel + "/" + nm
+        if dirs.is_dir(full) {
+            _scan_ui(root, r2, depth + 1, out)
+        } eif nm.to_lower().ends_with(".ui") {
+            out.add({"text": r2, "image": th.icon_path("file"), "data": {"path": full}})
+        }
+    }
+}
+
+export func refresh_ui_list(IdeApp app) {
+    if app.uiList == null { return }
+    Array[Dict] items = []
+    string root = act.project_root()
+    if root != "" and dirs.exists(root) { _scan_ui(root, "", 0, items) }
+    app.uiList.set_items(items)
+}
+
+export func build_ui_list(IdeApp app): VBox {
+    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var head = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 6})
+    head.add(SDL3.createLabel({text: "UI 文件（.ui）", font_size: th.FS_SMALL,
+                               text_color: th.TEXT}), {grow: 1, shrink: 1, align: 3})
+    var rf = toolBtn("refresh", "刷新 .ui 列表", func() { refresh_ui_list(app) })
+    head.add(rf, {basis: 30, shrink: 0, align: 3})
+    vb.add(head, {basis: 38, shrink: 0, align: 3})
+
+    var tv = SDL3.createTreeView({
+        item_h: 26, indent: 12, image_size: 16, image_gap: 6, show_lines: false,
+        bg_color: th.BG_PANEL, text_color: th.TEXT,
+        sel_color: th.ACCENT_SOFT, hover_color: th.BG_PANEL2,
+        arrow_color: th.MUTED,
+        placeholder: "工程里还没有 .ui（新建窗口工程会自动生成 ui/main.ui）"
+    })
+    tv.on_click(func(int id) {
+        var n = tv.get_node(id)
+        if n.id < 0 { return }
+        string p = _str(n.data.get("path", ""))
+        if p != "" { act.open_path(app, p) }
+    })
+    vb.add(tv, {grow: 1, shrink: 1, align: 3})
+    app.uiList = tv
+    refresh_ui_list(app)
+    return vb
+}
+
+// 左栏外壳：两个页签（资源管理器 / UI 设计器）
+export func build_left_tabs(IdeApp app): TabControl {
+    var tc = SDL3.createTabControl({
+        tabs: ["资源管理器", "UI 设计器"], active: 0, font_size: 13.0
+    })
+    tc.setPageLayout(0, build_explorer(app))
+    tc.setPageLayout(1, build_ui_list(app))
+    // 切到「UI 设计器」页时重扫 .ui（app_actions 不能反向 import explorer，避免成环）
+    tc.on_change(func(int idx) { if idx == 1 { refresh_ui_list(app) } })
+    app.leftTabs = tc
+    return tc
 }

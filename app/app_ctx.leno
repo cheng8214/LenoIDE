@@ -18,6 +18,8 @@ export struct IdeApp {
 
     Array[Button] activity
     TreeView explorer
+    TreeView? uiList = null         // 左栏「UI 设计器」页里的 .ui 列表
+    TabControl? leftTabs = null     // 左栏页签（资源管理器 / UI 设计器）
     VBox explorerPanel              // 资源管理器整块（显隐时从 leftPanel 摘下/装回）
     VBox toolbox                    // 控件工具箱（视图菜单显隐用）
     TabControl tabs

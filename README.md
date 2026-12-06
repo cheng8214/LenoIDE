@@ -193,6 +193,37 @@ w.win.run(..., func(Renderer r) { r.clearColor(w.bg) })
 - 为什么不是"设计器改源码"：JSON 是数据，改哪里就是哪里 —— 不需要文本扫描和定点替换
   （之前设计器踩的 `.addXxx` 漏解析、`locate_prop` 定位偏、改完要按回车，全部来自那一层）
 
+### UI 文件与代码的约定（2026-12-06）
+
+打开 `.ui` 文件 = **主区打开设计页**（不是文本）：画布上直接拖/缩控件、底部工具箱拖进来新增，
+松手就把 `x/y/w/h` 写回 `.ui`。左栏有 **资源管理器 / UI 设计器** 两个页签，后者列出工程里所有 `.ui`。
+
+约定（越早定下来越好，后面的"双击选回调"要靠它）：
+
+| 约定 | 说明 |
+|---|---|
+| 一个窗口一个 `.ui` | 放 `ui/` 下；`main.leno` 里 `SDL3.load_ui("ui/main.ui")` |
+| 每个控件必须 `id` | 设计器新增控件会自动给 `ctrlN`；代码**只按 id** 找控件/绑事件 |
+| `type` vs `style` | `type` 是控件类型；按钮样式写 `style: "primary"` |
+| 事件在代码里绑 | `w.on_click("id", cb)` / `on_combo` / `on_slider` / `on_check` / `on_text` |
+| `.ui` 不含代码 | 找不到回调只是"没反应"，不会崩；`.ui` 永远可以单独预览 |
+
+**计划中的「双击控件选回调」**（下一步做）：`.ui` 节点里存绑定名，代码里注册同名函数：
+
+```json
+{ "id": "btnHello", "type": "Button", "text": "点我",
+  "on": { "click": "on_btnHello_click" } }
+```
+
+```leno
+w.bind({
+    "on_btnHello_click": func() { ... }
+})
+```
+
+设计器双击控件 → 弹窗列出「该控件支持的事件（click / change / text）」+「代码里已有的 handler」，
+选完写进 `.ui` 的 `on`，并在当前 `.leno` 里补一个空函数骨架。
+
 ## 工程、运行与打包（2026-12-06）
 
 - **工程模型**：打开工程时解析 `leno.toml`（`[package]` 的 name/version/description/entry、
