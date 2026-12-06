@@ -38,9 +38,13 @@ string g_root = ""
 int g_handle = -1
 string g_buf = ""             // 管道读到的、还没凑成完整帧的字节
 bool g_pumping = false        // 读循环是否已经在跑（避免起两条）
-string g_docPath = ""         // 服务端当前"打开"的文档
-string g_docText = ""         // 上次发给服务端的文本（相同就不重发）
-int g_version = 0
+string g_docPath = ""         // 当前文档（诊断过滤 / UI 用）
+// ★ 2026-12-06：**多文档同步** —— 所有已打开文本标签都 didOpen 给服务端，
+//   这样 references 才能跨文件查（原来切文档会 didClose 旧的 ⇒ 只能查到当前文件 ✗）
+Array[string] g_openKeys = []    // 规范化 key（abspath + 正斜杠 + 小写）
+Array[string] g_openPaths = []   // 对应真实路径（发 URI 用）
+Array[string] g_docTexts = []    // 对应最近一次发送的文本
+Array[int] g_docVers = []        // 对应 LSP version
 Edit? g_chkEd = null
 export Array[LspDiag] g_diags = []
 
@@ -250,8 +254,7 @@ func ensure_session(IdeApp app, string path): bool {
     g_handle = -1
     g_buf = ""
     g_docPath = ""
-    g_docText = ""
-    g_version = 0
+    g_openKeys = []; g_openPaths = []; g_docTexts = []; g_docVers = []
     if not available() {
         app.set_status("LSP 不可用：找不到 " + exe_path())
         logmsg("语言服务不可用：找不到 " + exe_path())
@@ -359,7 +362,7 @@ export func request_definition(IdeApp app, string path, int line, int col,
                                func(Array[Dict]):void cb) {
     if path == "" or not available() { return }
     if not ensure_session(app, path) { return }
-    ensure_doc(app, path, false)
+    sync_open_docs(app)              // 多文档同步：定义/引用都能看到其它已打开文件
     g_reqId = g_reqId + 1
     g_defId = g_reqId
     g_defCb = cb
@@ -379,7 +382,7 @@ export func request_references(IdeApp app, string path, int line, int col,
                                func(Array[Dict]):void cb) {
     if path == "" or not available() { return }
     if not ensure_session(app, path) { return }
-    ensure_doc(app, path, false)
+    sync_open_docs(app)              // 引用跨文件：把所有已打开标签都 didOpen 给服务端
     g_reqId = g_reqId + 1
     g_refsId = g_reqId
     g_refsCb = cb
@@ -561,8 +564,7 @@ func stop_session() {
     g_handle = -1
     g_buf = ""
     g_docPath = ""
-    g_docText = ""
-    g_version = 0
+    g_openKeys = []; g_openPaths = []; g_docTexts = []; g_docVers = []
 }
 
 func pump_loop(IdeApp app) {
@@ -595,38 +597,45 @@ func start_pump(IdeApp app) {
     pump_loop(app)
 }
 
-// 让服务端当前的文档 = path（内容取编辑器内存；不变的文本不重发，除非 force）
-func ensure_doc(IdeApp app, string path, bool force) {
+// 让服务端知道 path 的最新内容（不关闭其它文档 —— 多文档同步，引用才能跨文件）
+func _doc_key(string path): string {
+    return dirs.abspath(path).replace("\\", "/").to_lower()
+}
+
+func _open_idx(string key): int {
+    for g_openKeys.len() to i {
+        if g_openKeys[i] == key { return i }
+    }
+    return -1
+}
+
+func sync_doc(IdeApp app, string path, bool force) {
     string text = text_of(app, path)
     string uri = to_uri(path)
     g_chkEd = app.editor
-    if g_docPath == path and g_docText == text and not force { return }
-    if g_docPath == path {
-        g_version = g_version + 1
+    int i = _open_idx(_doc_key(path))
+    if i >= 0 {
+        g_docPath = g_openPaths[i]
+        if not force and g_docTexts[i] == text { return }
+        g_docVers[i] = g_docVers[i] + 1
         Dict ch = {"text": text}
         Dict msg = {
             "jsonrpc": "2.0",
             "method": "textDocument/didChange",
             "params": {
-                "textDocument": {"uri": uri, "version": g_version},
+                "textDocument": {"uri": uri, "version": g_docVers[i]},
                 "contentChanges": [ch]
             }
         }
         send_json(msg)
-        g_docText = text
+        g_docTexts[i] = text
         return
     }
-    if g_docPath != "" {
-        Dict close = {
-            "jsonrpc": "2.0",
-            "method": "textDocument/didClose",
-            "params": {"textDocument": {"uri": to_uri(g_docPath)}}
-        }
-        send_json(close)
-    }
     g_docPath = path
-    g_docText = text
-    g_version = 1
+    g_openKeys.add(_doc_key(path))
+    g_openPaths.add(path)
+    g_docTexts.add(text)
+    g_docVers.add(1)
     Dict open = {
         "jsonrpc": "2.0",
         "method": "textDocument/didOpen",
@@ -640,6 +649,43 @@ func ensure_doc(IdeApp app, string path, bool force) {
         }
     }
     send_json(open)
+}
+
+func ensure_doc(IdeApp app, string path, bool force) {
+    sync_doc(app, path, force)
+}
+
+// 把所有已打开的文本标签同步给服务端；已关闭的标签发 didClose。
+//   references 之前调 —— 服务端只查它持有的文档，单文档同步时只能查到当前文件。
+func sync_open_docs(IdeApp app) {
+    Array[string] keep = []
+    for app.tabPaths.len() to i {
+        if i >= app.tabText.len() or not app.tabText[i] { continue }
+        string p = app.tabPaths[i]
+        if p == "" { continue }
+        keep.add(_doc_key(p))
+        sync_doc(app, p, false)
+    }
+    int i = g_openKeys.len() - 1
+    while i >= 0 {
+        bool still = false
+        for keep to k {
+            if k == g_openKeys[i] { still = true; break }
+        }
+        if not still {
+            send_json({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": {"textDocument": {"uri": to_uri(g_openPaths[i])}}
+            })
+            g_openKeys.remove(i); g_openPaths.remove(i); g_docTexts.remove(i); g_docVers.remove(i)
+        }
+        i = i - 1
+    }
+    // 诊断过滤仍然只认"当前活动标签"
+    if app.activeTab >= 0 and app.activeTab < app.tabPaths.len() {
+        g_docPath = app.tabPaths[app.activeTab]
+    }
 }
 
 // 检查一个文件（常驻会话：发完 didOpen/didChange 就返回，诊断由读循环异步送达）
