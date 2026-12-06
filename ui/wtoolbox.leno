@@ -1,10 +1,13 @@
 // ui/wtoolbox.leno —— 左栏「UI 设计器」页下半部分的控件工具箱（★ 2026-12-06）
 //
-// 样子参考 VS Code / Qt Designer：3 列网格，每格 = 矢量小图标 + 控件名。
+// 样子参考 VS Code / Qt Designer：网格排列，每格 = 矢量小图标 + 控件名。
 // 图标是**当场画的**（不依赖图片资源），换主题/缩放都清晰。
 // 交互：按住某个控件 → 拖到主区的 .ui 画布上松手 ⇒ 在落点新增控件（designer.arm_widget）。
+//
+// 列数**不写死**：按工具箱可视宽自适应（见下方 sync_columns）—— 左栏拉宽/窗口放大时
+// 能塞几列就塞几列，不会右边空一大片。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, GridLayout, Canvas, Label, Renderer, Color, Font)
+use SDL3.(VBox, HBox, ScrollView, Canvas, Label, Renderer, Color, Font)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "designer.leno" as designer
@@ -95,7 +98,7 @@ func _g(Renderer r, string typ, float cx, float cy, float s) {
 // ==================== 工具箱面板 ====================
 // 每格：上面小图标、下面 10px 名字（尺寸压小，左栏能塞下更多控件）
 func _item(IdeApp app, string pid, string label, string typ): Canvas {
-    var c = SDL3.createCanvas({bg_color: #00000000, border: false, w: 78, h: 46})
+    var c = SDL3.createCanvas({bg_color: #00000000, border: false, w: 74, h: 46})
     c.on_draw(func(Renderer r, float x, float y, float w, float h) {
         bool hov = c.is_hover() or designer.is_pending(pid)
         if hov {
@@ -127,20 +130,35 @@ func _has_group(Array[string] gs, string g): bool {
     return false
 }
 
-// 控件工具箱（左栏下半）：按类别分组 + 3 列小格子 + 可滚动
-export func build_catalog(IdeApp app): VBox {
-    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
-    var head = SDL3.createHBox({pad_x: 12, pad_y: 3, spacing: 6})
-    head.add(SDL3.createLabel({text: "控件工具箱", font_size: th.FS_SMALL,
-                               text_color: th.TEXT}), {grow: 1, shrink: 1, align: 3})
-    head.add(SDL3.createLabel({text: "拖到画布上", font_size: 11.0,
-                               text_color: th.DIM}), {basis: 70, shrink: 0, align: 2})
-    vb.add(head, {basis: 26, shrink: 0, align: 3})
+// ==================== 自适应列数（★ 2026-12-06）====================
+// 用户："怎么还是三个，你写死了?" —— 上一版 `while j < 3` 写死 3 列，左栏一拉宽
+// （或窗口最大化）右侧就空出一大片。现在按工具箱**真实可视宽**算列数：能塞几列塞几列。
+//
+// 为什么不在 build_catalog 里算：那一刻这些控件还没被布局 `set_size` 过
+// （ScrollView 拿到的还是构造尺寸）⇒ 量出来是错的。宽度要等这一帧排完才有，
+// 所以由 ide.leno 的 overlay 每帧调 `sync_columns()`：算出的列数真的变了才重建格子
+// （拖分割条 / 缩放窗口都会立刻跟着变，平时只是比一个 int，零开销）。
+ScrollView? g_sv = null
+VBox? g_body = null
+Array[Dict] g_items = []
+int g_cols = 0
 
-    var sv = SDL3.createScrollView({bg_color: #00000000, border: false, bar_w: 6})
-    var body = SDL3.createVBox({pad_x: 6, pad_y: 2, spacing: 4})
-    var items = designer.catalog()
+const TILE_W = 74.0     // 每格最小宽（再窄图标 + 两三个字就挤了）
+const TILE_H = 46.0
+const TILE_GAP = 4.0    // 格子横向间距（与下面 row 的 spacing 一致）
 
+// 视口宽 ⇒ 能放几列（扣掉 body 左右内边距 6+6；content_w 已由 fit_w 扣掉滚动条）
+func _cols_for(float cw): int {
+    float usable = cw - 12.0
+    int n = _int((usable + TILE_GAP) / (TILE_W + TILE_GAP))
+    if n < 1 { n = 1 }
+    if n > 10 { n = 10 }
+    return n
+}
+
+// 按给定列数把格子铺进 body（分组标签 + 每行 cols 个；不满一行补空位，保证左右对齐）
+func _fill(IdeApp app, VBox body, Array[Dict] items, int cols) {
+    body.reset()          // 旧格子要 dispose（Canvas 里有闭包，只 clear 会漏）
     Array[string] groups = []
     for items to d {
         string g = _str(d.get("group", ""))
@@ -155,26 +173,66 @@ export func build_catalog(IdeApp app): VBox {
         }
         int i = 0
         while i < gi.len() {
-            var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4})
+            var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: _int(TILE_GAP)})
             int j = 0
-            while j < 3 {
+            while j < cols {
+                // grow:1 ⇒ 余下的宽度摊给各格，最右一列贴着边缘，不留缝
                 if i + j < gi.len() {
                     var d3 = gi[i + j]
                     row.add(_item(app, _str(d3.get("id", "")), _str(d3.get("label", "")),
                                   _str(d3.get("type", ""))),
-                            {basis: 74, shrink: 0, align: 3})
+                            {basis: TILE_W, grow: 1, shrink: 0, align: 3})
                 } else {
                     row.add(SDL3.createCanvas({bg_color: #00000000, border: false,
-                                               w: 74, h: 46}),
-                            {basis: 74, shrink: 0, align: 3})
+                                               w: _int(TILE_W), h: _int(TILE_H)}),
+                            {basis: TILE_W, grow: 1, shrink: 0, align: 3})
                 }
                 j = j + 1
             }
-            body.add(row, {basis: 46, shrink: 0, align: 3})
-            i = i + 3
+            body.add(row, {basis: TILE_H, shrink: 0, align: 3})
+            i = i + cols
         }
     }
+}
+
+// 控件工具箱（左栏下半）：按类别分组 + N 列小格子 + 可滚动
+export func build_catalog(IdeApp app): VBox {
+    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var head = SDL3.createHBox({pad_x: 12, pad_y: 3, spacing: 6})
+    head.add(SDL3.createLabel({text: "控件工具箱", font_size: th.FS_SMALL,
+                               text_color: th.TEXT}), {grow: 1, shrink: 1, align: 3})
+    head.add(SDL3.createLabel({text: "拖到画布上", font_size: 11.0,
+                               text_color: th.DIM}), {basis: 70, shrink: 0, align: 2})
+    vb.add(head, {basis: 26, shrink: 0, align: 3})
+
+    // fit_w：内容宽跟着视口走（否则内容比视口窄 ⇒ 右边留白，自适应列数也就无从谈起）
+    var sv = SDL3.createScrollView({bg_color: #00000000, border: false, bar_w: 6,
+                                    fit_w: true})
+    var body = SDL3.createVBox({pad_x: 6, pad_y: 2, spacing: 4})
+    var items = designer.catalog()
+
+    g_sv = sv
+    g_body = body
+    g_items = items
+    g_cols = 3
+    _fill(app, body, items, g_cols)   // 先按 3 列铺；overlay 第一帧就会按真实宽度纠正
+
     sv.set_content(body)
     vb.add(sv, {grow: 1, shrink: 1, align: 3})
     return vb
+}
+
+// 每帧（由 ide.leno 的 overlay 调用）：视口宽变了 ⇒ 重算列数并重铺
+export func sync_columns(IdeApp app) {
+    var s = g_sv
+    if s == null { return }
+    var b = g_body
+    if b == null { return }
+    float cw = s.get_content_w()
+    if cw <= 0.0 { return }          // 还没排过版（首帧前）
+    int want = _cols_for(cw)
+    if want == g_cols { return }
+    g_cols = want
+    _fill(app, b, g_items, want)
+    SDL3.requestRedraw()             // 重铺在绘制之后发生 ⇒ 主动要下一帧
 }

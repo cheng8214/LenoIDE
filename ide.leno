@@ -16,6 +16,7 @@ import "app/settings.leno" as settings
 import "app/find.leno" as find
 import "ui/theme.leno" as th
 import "ui/designer.leno" as designer
+import "ui/wtoolbox.leno" as wtool
 import files
 import dirs
 
@@ -90,6 +91,9 @@ main() {
         frames = frames + 1
         // 工具箱拖拽的幽灵：画在最上层（不受画布裁剪）
         designer.draw_drag_ghost(r)
+        // 控件工具箱的列数自适应：宽度要等这一帧排完才知道 ⇒ 在这里比对一次
+        // （列数没变时只是一次 int 比较，不重建）
+        wtool.sync_columns(app)
         if shot != "" and frames >= shotAt {
             var sz = app.win.getSize()
             var s = r.readPixelsAt(0, 0, sz.w, sz.h)

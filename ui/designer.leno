@@ -942,6 +942,32 @@ func _render_offscreen(Renderer r): bool {
     return true
 }
 
+// 预览的缩放 / 原点（两处入口共用：底部设计器 _draw、主区设计页 _draw_ui）
+//
+// ★ 2026-12-06 修「预览发虚」：原来 `sc` 只按"铺满可用区域"算，可以 > 1 ⇒ 离屏纹理
+//   （窗口原生 640×420）被放大贴到屏幕上。离屏纹理是**位图**，放大只是插值采样、不会
+//   重新栅格化文字 ⇒ 标题/按钮字/边框一律发虚（用户："我怎么感觉这里有些模糊"）。
+//   所以缩放**最多 100%**：设计稿比画布小 ⇒ 1:1 原样画（像素级清晰）；
+//   比画布大 ⇒ 才缩小（缩小是重采样，观感正常，且大稿子本来也放不下）。
+//   原点再取整：1:1 纹理落在半像素上同样会糊成一片。
+func _fit_view(float ox, float oy, float cw, float ch): bool {
+    if g_winW < 8.0 or g_winH < 8.0 { return false }
+    float margin = 10.0
+    float topPad = 22.0
+    float availW = cw - margin * 2.0
+    float availH = ch - margin * 2.0 - topPad
+    if availW < 40.0 or availH < 30.0 { return false }
+    float sc = availW / g_winW
+    float sy2 = availH / g_winH
+    if sy2 < sc { sc = sy2 }
+    if sc > 1.0 { sc = 1.0 }
+    if sc <= 0.05 { sc = 0.05 }
+    g_scale = sc
+    g_ox = _float(_int(ox + margin + (availW - g_winW * sc) * 0.5 + 0.5))
+    g_oy = _float(_int(oy + margin + topPad + (availH - g_winH * sc) * 0.5 + 0.5))
+    return true
+}
+
 func _draw(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     // 文本变了就重解析（打字 / 属性编辑后预览自动跟随）
     // ⚠ 节流到 250ms：945 行的文件一次 refresh ≈ 24ms（全量扫行 + 建真控件 + relayout），
@@ -965,21 +991,9 @@ func _draw(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     g_canvasY = oy
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }
 
-    float margin = 10.0
-    float topPad = 22.0
-    float availW = cw - margin * 2.0
-    float availH = ch - margin * 2.0 - topPad
-    if availW < 40.0 or availH < 30.0 { return }
-    float sc = availW / g_winW
-    float sy2 = availH / g_winH
-    if sy2 < sc { sc = sy2 }
-    if sc <= 0.05 { sc = 0.05 }
-    g_scale = sc
-    g_ox = ox + margin + (availW - g_winW * sc) * 0.5
-    g_oy = oy + margin + topPad + (availH - g_winH * sc) * 0.5
-
-    float ww = g_winW * sc
-    float wh = g_winH * sc
+    if not _fit_view(ox, oy, cw, ch) { return }
+    float ww = g_winW * g_scale
+    float wh = g_winH * g_scale
     if g_font != null {
         r.drawText(g_font,
                    g_title + "   " + _str(_int(g_winW)) + " × " + _str(_int(g_winH)),
@@ -1464,20 +1478,9 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     g_canvasW = cw
     g_canvasH = ch
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }
-    float margin = 10.0
-    float topPad = 22.0
-    float availW = cw - margin * 2.0
-    float availH = ch - margin * 2.0 - topPad
-    if availW < 40.0 or availH < 30.0 { return }
-    float sc = availW / g_winW
-    float sy2 = availH / g_winH
-    if sy2 < sc { sc = sy2 }
-    if sc <= 0.05 { sc = 0.05 }
-    g_scale = sc
-    g_ox = ox + margin + (availW - g_winW * sc) * 0.5
-    g_oy = oy + margin + topPad + (availH - g_winH * sc) * 0.5
-    float ww = g_winW * sc
-    float wh = g_winH * sc
+    if not _fit_view(ox, oy, cw, ch) { return }
+    float ww = g_winW * g_scale
+    float wh = g_winH * g_scale
     if g_font != null {
         r.drawText(g_font, g_title + "   " + _str(_int(g_winW)) + " × " + _str(_int(g_winH))
                    + "    " + dirs.basename(g_uiPath),
