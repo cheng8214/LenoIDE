@@ -9,7 +9,6 @@ import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
 import "../lsp/client.leno" as lsp
-import "designer.leno" as designer
 import "theme.leno" as th
 
 // 切到设计器页前的"编辑区/底部"比例（离开设计器时恢复，0 = 还没记过）
@@ -19,7 +18,7 @@ export func build_console(IdeApp app): TabControl {
     app.bottomTabs = SDL3.createTabControl({
         // ★ 2026-12-06：页 1 从「输出」改成「日志」—— 运行输出已经在终端里了，
         //   再抄一份纯属重复；这里改接 IDE / 语言服务自己的事件（LSP 启停、诊断结果、耗时）
-        tabs: ["终端", "日志", "问题", "设计器"], active: 0,
+        tabs: ["终端", "日志", "问题"], active: 0,
         font_size: 13.0,
         tab_h: 28,
         bg_color: th.BG_INPUT,
@@ -53,6 +52,13 @@ export func build_console(IdeApp app): TabControl {
     })
     app.console.on_change(func() { act.term_change(app) })
     app.console.on_click(func() { act.term_cursor_end(app) })   // 点哪儿都把光标拽回末尾
+    // ★ 2026-12-06：Ctrl+C = 中断（运行中杀进程；否则清空当前输入给新提示符）。
+    //   必须用 Edit.on_key 拦 —— 默认 Ctrl+C 是"复制"。
+    app.console.on_key(func(int sc, int mod): bool {
+        bool ctrl = (mod & 64) != 0 or (mod & 128) != 0
+        if ctrl and sc == 6 { act.term_interrupt(app); return true }   // Scancode.C = 6
+        return false
+    })
     term.add(app.console, {grow: 1, shrink: 1, align: 3})
     app.bottomTabs.setPageLayout(0, term)
     act.term_init(app)
@@ -91,21 +97,8 @@ export func build_console(IdeApp app): TabControl {
     prPage.add(app.problemsTree, {grow: 1, shrink: 1, align: 3})
     app.bottomTabs.setPageLayout(2, prPage)
 
-    // ==================== 页 3：设计器（窗口预览 + 拖动写回 x/y）====================
-    app.bottomTabs.setPageLayout(3, designer.build_designer(app))
-
-    // ★ 2026-12-06：设计器要有**足够的画布高度**才看得清（原来挤在 200px 的底部条里，
-    //   800×600 的窗口被缩到 15%，控件全叠在一起，等于没法用）。
-    //   切到设计器页就把中间分割拉高（编辑区 35% / 底部 65%），切走恢复原比例。
-    app.bottomTabs.on_change(func(int idx) {
-        if app.mid == null { return }
-        if idx == 3 {
-            g_rMidSaved = app.mid.get_ratio()
-            app.mid.set_ratio(0.35)
-        } else if g_rMidSaved > 0.0 {
-            app.mid.set_ratio(g_rMidSaved)
-        }
-    })
+    // ★ 2026-12-06：底部「设计器」页删掉了 —— .ui 文件现在在主区打开设计页
+    //   （ui/designer.leno 的 build_ui_page），底部这条只剩 终端/日志/问题。
 
     // 语言服务的事件接到「日志」页（lsp 模块不 import UI，用回调注入，避免循环依赖）
     lsp.on_log(func(string s) { act.log_write(app, s) })

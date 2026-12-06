@@ -1490,6 +1490,9 @@ export func build_ui_page(IdeApp app, string path): VBox {
     strip.add(SDL3.createLabel({text: "拖到画布上新增", font_size: 11.0, text_color: th.DIM}),
               {grow: 1, shrink: 1, align: 3})
     page.add(strip, {basis: 36, shrink: 0, align: 3})
+    // 「视图 → 控件工具箱」控制的就是**当前 .ui 设计页**底部这条
+    app.designerPage = page
+    app.designerToolbox = strip
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }
     return page
 }

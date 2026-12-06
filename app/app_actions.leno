@@ -1091,6 +1091,20 @@ func term_refresh(IdeApp app) {
     term_cursor_end(app)
 }
 
+// ★ 2026-12-06：终端 Ctrl+C —— 运行中中断进程；没运行就清掉当前输入、重新给提示符（真终端行为）
+export func term_interrupt(IdeApp app) {
+    if g_running {
+        app.set_status("已中断（Ctrl+C）")
+        stop(app)
+        return
+    }
+    g_termCur = ""
+    if g_termHist != "" and not strings.ends_with(g_termHist, "\n") { g_termHist = g_termHist + "\n" }
+    g_termHist = g_termHist + "^C\n"
+    term_refresh(app)
+    app.set_status("^C")
+}
+
 export func term_init(IdeApp app) {
     g_termHist = "LenoIDE 0.1.0 —— 终端：输入命令回车执行；程序运行中则作为它的输入\n"
     g_termCur = ""
