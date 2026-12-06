@@ -11,6 +11,7 @@ use ctx.IdeApp
 import "../app/confirm.leno" as confirm
 import "highlight.leno" as hl
 import "theme.leno" as th
+import "../lsp/client.leno" as lsp
 import dirs
 import strings
 
@@ -258,6 +259,9 @@ export func mark_dirty(IdeApp app, Edit ed) {
                 app.tabs.set_title(i, app.tabNames[i] + " •")
             }
             if i < app.tabNames.len() { app.set_status("已修改 · " + app.tabNames[i]) }
+            // ★ 2026-12-06：**未保存也跑诊断**（lsp.schedule 内部 800ms 防抖，一轮击键只拉起一次；
+            //   check 取的是编辑器内存文本，不是磁盘旧内容）
+            if i < app.tabPaths.len() { lsp.schedule(app, app.tabPaths[i]) }
             return
         }
     }

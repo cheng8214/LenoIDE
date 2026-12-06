@@ -341,8 +341,9 @@ export func save(IdeApp app) {
         files.write(path, body)
         editor.mark_saved(app, app.activeTab)
         app.set_status("已保存 " + path)
-        // 保存后跑一次 LSP 诊断（异步，不阻塞界面）
-        lsp.check(app, path)
+        // 保存后跑一次 LSP 诊断（异步，不阻塞界面）。force：文本可能没变，
+        // 但磁盘上被 import 的模块可能变了 ⇒ 强发一次 didChange 让服务端重编
+        lsp.check(app, path, true)
     } catch e {
         app.set_status("保存失败: " + path)
     }

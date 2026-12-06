@@ -114,14 +114,18 @@ TitleBar（菜单嵌入）
 `lsp/win64/leno_lsp.exe` 是 Leno 的 language server，这里接了**诊断**这一条链路：
 
 - 打开文件、保存文件后各自动跑一次诊断（异步、不阻塞界面）
+- **编辑时也会自动诊断**：停手约 700ms 后跑一次（防抖，打字过程中不启动进程）。
+  检查送的是**编辑器内存里的文本**（`lsp/client.leno` 的 `text_of`），
+  所以未保存的修改同样立刻有波浪线 / 问题条目，不必先按 `Ctrl+S`
 - 结果显示在底部 **问题** 页：`文件:行:列  [错误]  消息`；编辑器里对应范围画
   红色（错误）/ 黄色（警告）/ 蓝色（信息）**下划线**；状态栏显示「N 个错误 / N 个警告」
 - `运行 → 检查代码（LSP）` 可手动触发，并自动切到「问题」页
-- 传输说明：`leno_lsp.exe` 只支持 stdio（`--port` 尚未实现），而 Leno 的 Sys 目前
-  没有管道 API ⇒ 走"一次性会话"：把 initialize / initialized / didOpen 按 LSP 帧写进
-  请求文件，`cmd /c "exe < req > res"` 异步拉起（与「运行」同一套 `_spawn`），
-  再轮询解析 `publishDiagnostics`。等管道或 TCP 就绪后只换 `lsp/client.leno` 的传输层，
-  上层 API 不用动。
+- 传输：**常驻管道会话**（不再是一次性拉起）。子进程只启动一次：initialize /
+  initialized 只发一次，打开文件发 `didOpen`（带编辑器内存文本），之后每次编辑发
+  `didChange`；客户端每 40ms 从管道非阻塞读、按 `Content-Length` 拆帧。
+  切工程 / 退出时 `_kill`（job 带 `KILL_ON_JOB_CLOSE`，IDE 崩了也不会留孤儿进程）。
+  管道 API 是 Leno 运行时补的 `_spawn_pipe / _pipe_write / _pipe_read / _pipe_alive`
+  （`src/module/sys/sys.c`，回归用例 `assert/test_spawn_pipe.leno`）。
 
 ## 编辑与运行
 

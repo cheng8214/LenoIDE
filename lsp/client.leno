@@ -1,14 +1,15 @@
-// lsp/client.leno —— Leno LSP 客户端（2026-12-06）
+// lsp/client.leno —— Leno LSP 客户端（2026-12-06，常驻管道会话）
 //
-// 传输方式：`leno_lsp.exe` 只支持 stdio（`--port` 还没实现，实测报
-//   "TCP mode not yet implemented"），而 Leno 的 Sys 模块目前**没有管道 API**
-//   （只有 `_spawn` 异步拉起 + `_exec` 阻塞取输出）。所以这里走"一次性会话"：
-//     ① 把 initialize / initialized / didOpen 三条请求按 LSP 帧格式写进 req 文件
-//     ② `cmd /c "leno_lsp.exe < req > res"` 异步拉起（与"运行"同一套 `_spawn` 模式，
-//        不阻塞界面），stdin 读到 EOF 后服务端自己退出
-//     ③ 每 120ms 轮询 res 文件，解析 `textDocument/publishDiagnostics`
-//   好处：零框架改动、不阻塞 UI；代价：每次是"检查一次"而不是常驻会话
-//   （等 Sys 补上管道 / 服务端实现 TCP 后，把这一层换掉即可，上层 API 不用动）。
+// 传输：**双向管道**（Leno 的 Sys 补齐的 `_spawn_pipe / _pipe_write / _pipe_read / _pipe_alive`）。
+//   此前 Sys 只有 `_spawn`（拿句柄但没有任何 IO 通道）和 `_exec`（阻塞等结束），LSP 只能退化成
+//   "写 req 文件 → cmd 重定向 → 轮询 res 文件"的一次性会话：每次检查重启一个进程、每次重编
+//   一遍模块，还要靠临时文件传话。现在：
+//     · 进程只拉起一次，initialize / initialized 只发一次
+//     · 打开文件 ⇒ didOpen（带**编辑器内存里的**文本，未保存也算数）
+//     · 之后每次编辑 ⇒ didChange（全量文本）
+//     · 40ms 轮询管道，按 Content-Length 拆帧，更新诊断
+//     · 切工程 / `cancel()` ⇒ `_kill`（job 带 KILL_ON_JOB_CLOSE，IDE 崩了也不会留孤儿）
+//   stderr 在 `_spawn_pipe` 里已被丢弃（→ NUL / /dev/null）：服务端的 [DIAG] 日志不会混进帧流。
 import dirs
 import files
 import jsons
@@ -30,20 +31,23 @@ export struct LspDiag {
     string code = ""
 }
 
-// 模块级状态（单文件检查，同一时刻只跑一个）
+// 会话状态（单会话：整个 IDE 只有一个 LSP 子进程）
 string g_exe = ""
 string g_root = ""
-string g_uri = ""
-string g_req = ""
-string g_res = ""
-bool g_busy = false
-bool g_pending = false
-string g_pendPath = ""
 int g_handle = -1
-float g_t0 = 0.0
-int g_seq = 0
+string g_buf = ""             // 管道读到的、还没凑成完整帧的字节
+bool g_pumping = false        // 读循环是否已经在跑（避免起两条）
+string g_docPath = ""         // 服务端当前"打开"的文档
+string g_docText = ""         // 上次发给服务端的文本（相同就不重发）
+int g_version = 0
 Edit? g_chkEd = null
 export Array[LspDiag] g_diags = []
+
+// 编辑防抖（打字过程中不检查，停手才发 didChange）
+bool g_sched = false
+string g_schedPath = ""
+float g_lastEdit = 0.0
+const float EDIT_IDLE_MS = 700.0
 
 // 可执行文件位置（跟随入口脚本目录：ide.leno 旁边）
 export func exe_path(): string {
@@ -65,6 +69,28 @@ export func set_root(string dir) {
 func to_uri(string path): string {
     string p = dirs.abspath(path).replace("\\", "/")
     return "file:///" + p
+}
+
+// 按路径找到 IDE 里打开的文本标签对应的编辑器（没有就 null）
+func editor_of(IdeApp app, string path): Edit? {
+    string want = dirs.abspath(path).replace("\\", "/").to_lower()
+    for app.tabPaths.len() to i {
+        if i >= app.editors.len() { continue }
+        if i < app.tabText.len() and not app.tabText[i] { continue }
+        if dirs.abspath(app.tabPaths[i]).replace("\\", "/").to_lower() == want {
+            return app.editors[i]
+        }
+    }
+    return null
+}
+
+// 检查用的文本必须取**编辑器内存里的**内容，不能一律 files.read：
+//   走磁盘的话，改完代码没保存时送进 LSP 的还是旧内容，波浪线不动，按 Ctrl+S 才"突然"报错。
+func text_of(IdeApp app, string path): string {
+    var ed = editor_of(app, path)
+    if ed is Edit => e { return e.get_text() }
+    if not files.exists(path) { return "" }
+    return files.read(path)
 }
 
 // 把 path 的检查结果（诊断）挂到编辑器 + 问题面板
@@ -112,126 +138,39 @@ func apply(IdeApp app, string path) {
     }
 }
 
-// 拆 LSP 帧：Content-Length 头 + 空行 + 正文。返回正文数组（只解析完整帧）
-// ⚠ 必须**全程按字节**算：Content-Length 是字节数，而 Leno 的 slice/len 是字符数 ——
-//   消息里有中文时两者差一截，用字符口径会把正文截断/判定"不完整"，最后一帧都拆不出来
-//   （实测就是这个：res 里有 publishDiagnostics，却解析出 0 条）。
-func split_frames(string body): Array[string] {
-    Array[string] out = []
-    int total = strings.byte_len(body)
-    int pos = 0
-    while pos < total {
-        int i = strings.byte_find(body, "Content-Length:", pos)
-        if i < 0 { break }
-        int eol = strings.byte_find(body, "\r\n", i)
-        if eol < 0 { break }
-        string num = strings.trim(strings.byte_slice(body, i + 15, eol - 1))
-        int len = 0
-        try { len = _int(num) } catch e { break }
-        int b0 = eol + 4                       // 跳过 \r\n\r\n
-        if len <= 0 or b0 + len > total { break }  // 还没写完
-        out.add(strings.byte_slice(body, b0, b0 + len - 1))
-        pos = b0 + len
-    }
-    return out
+// ==================== 会话 ====================
+
+// 按 LSP 帧格式（Content-Length: N\r\n\r\n{json}）写进子进程 stdin
+func send_body(string body): bool {
+    if g_handle <= 0 { return false }
+    // ⚠ Content-Length 是**字节数**，不是字符数（消息里有中文时两者差一截）
+    string frame = "Content-Length: " + _str(strings.byte_len(body)) + "\r\n\r\n" + body
+    return _pipe_write(g_handle, frame) > 0
 }
 
-func parse_diags(string body): Array[LspDiag] {
-    Array[LspDiag] out = []
-    var frames = split_frames(body)
-    for frames to f {
-        if not strings.has(f, "publishDiagnostics") { continue }
-        var j = null
-        try { j = jsons.decode(f) } catch e { continue }
-        if not (j is Dict) { continue }
-        Dict d = j as Dict
-        string uri = ""
-        var p = d.get("params", null)
-        if not (p is Dict) { continue }
-        Dict pp = p as Dict
-        uri = _str(pp.get("uri", ""))
-        if uri != "" and uri != g_uri { continue }
-        var arr = pp.get("diagnostics", [])
-        if not (arr is Array) { continue }
-        for arr to it {
-            if not (it is Dict) { continue }
-            Dict di = it as Dict
-            var dg = new LspDiag()
-            dg.severity = _int(di.get("severity", 1))
-            dg.message = _str(di.get("message", ""))
-            dg.code = _str(di.get("code", ""))
-            var r = di.get("range", null)
-            if r is Dict {
-                Dict rr = r as Dict
-                var s = rr.get("start", null)
-                if s is Dict {
-                    Dict ss = s as Dict
-                    dg.line = _int(ss.get("line", 0))
-                    dg.col = _int(ss.get("character", 0))
-                }
-                var e2 = rr.get("end", null)
-                if e2 is Dict {
-                    Dict ee = e2 as Dict
-                    dg.endLine = _int(ee.get("line", 0))
-                    dg.endCol = _int(ee.get("character", 0))
-                }
-            }
-            if dg.endCol <= dg.col { dg.endCol = dg.col + 1 }
-            out.add(dg)
-        }
-    }
-    return out
+func send_json(Dict m): bool {
+    return send_body(jsons.encode(m))
 }
 
-// 轮询结果文件；拿到 publishDiagnostics 或超时（3s）就收尾
-func poll(IdeApp app, string path, string name) {
-    if not g_busy { return }
-    string body = ""
-    if g_res != "" and files.exists(g_res) { body = files.read(g_res) }
-    bool got = strings.has(body, "publishDiagnostics")
-    bool timeout = times.ms() - g_t0 > 3000.0
-    if not got and not timeout {
-        app.win.addTimerOnce(120, func() { poll(app, path, name) })
-        return
-    }
-    g_busy = false
+func ensure_session(IdeApp app, string path): bool {
+    if g_handle > 0 and _pipe_alive(g_handle) { return true }
     if g_handle > 0 { _kill(g_handle) }
     g_handle = -1
-    g_diags = parse_diags(body)
-    if g_req != "" and files.exists(g_req) { files.delete(g_req) }
-    if g_res != "" and files.exists(g_res) { files.delete(g_res) }
-    apply(app, path)
-    if g_pending {
-        g_pending = false
-        var p2 = g_pendPath
-        if p2 != "" { check(app, p2) }
-    }
-}
-
-// 检查一个文件（异步；同一时刻只跑一个，重复调用会合并成"跑完再跑一次"）
-export func check(IdeApp app, string path) {
+    g_buf = ""
+    g_docPath = ""
+    g_docText = ""
+    g_version = 0
     if not available() {
         app.set_status("LSP 不可用：找不到 " + exe_path())
-        return
+        return false
     }
-    if not files.exists(path) { return }
-    if g_busy {
-        g_pending = true
-        g_pendPath = path
-        return
+    int h = _spawn_pipe(g_exe, "")
+    if h <= 0 {
+        app.set_status("LSP 启动失败")
+        return false
     }
-    g_seq = g_seq + 1
-    string tag = "lenoide_lsp_" + _str(_pid()) + "_" + _str(g_seq)
-    string tmp = _tmpdir()
-    g_req = dirs.join(tmp, tag + ".req")
-    g_res = dirs.join(tmp, tag + ".res")
-    g_uri = to_uri(path)
-
-    string text = files.read(path)
+    g_handle = h
     string rootUri = "file:///" + (if g_root == "" then dirs.dirname(path).replace("\\", "/") else g_root)
-
-    // 三条请求（帧格式：Content-Length: N\r\n\r\n{json}）
-    string req = ""
     Dict init1 = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -243,49 +182,212 @@ export func check(IdeApp app, string path) {
         }
     }
     Dict init2 = {"jsonrpc": "2.0", "method": "initialized", "params": {}}
+    send_json(init1)
+    send_json(init2)
+    start_pump(app)
+    return true
+}
+
+// 一帧正文 → 若是 publishDiagnostics 就更新 g_diags（返回 true 表示有更新）
+func handle_frame(string f): bool {
+    if not strings.has(f, "publishDiagnostics") { return false }
+    var j = null
+    try { j = jsons.decode(f) } catch e { return false }
+    if not (j is Dict) { return false }
+    Dict d = j as Dict
+    var p = d.get("params", null)
+    if not (p is Dict) { return false }
+    Dict pp = p as Dict
+    string uri = _str(pp.get("uri", ""))
+    if uri != "" and uri != to_uri(g_docPath) { return false }
+    var arr = pp.get("diagnostics", [])
+    if not (arr is Array) { return false }
+    Array[LspDiag] out = []
+    for arr to it {
+        if not (it is Dict) { continue }
+        Dict di = it as Dict
+        var dg = new LspDiag()
+        dg.severity = _int(di.get("severity", 1))
+        dg.message = _str(di.get("message", ""))
+        dg.code = _str(di.get("code", ""))
+        var r = di.get("range", null)
+        if r is Dict {
+            Dict rr = r as Dict
+            var s = rr.get("start", null)
+            if s is Dict {
+                Dict ss = s as Dict
+                dg.line = _int(ss.get("line", 0))
+                dg.col = _int(ss.get("character", 0))
+            }
+            var e2 = rr.get("end", null)
+            if e2 is Dict {
+                Dict ee = e2 as Dict
+                dg.endLine = _int(ee.get("line", 0))
+                dg.endCol = _int(ee.get("character", 0))
+            }
+        }
+        if dg.endCol <= dg.col { dg.endCol = dg.col + 1 }
+        out.add(dg)
+    }
+    g_diags = out
+    return true
+}
+
+// 从缓冲区里拆出所有**完整**帧；返回"是否处理到 publishDiagnostics"
+// ⚠ 必须全程按字节：Content-Length 是字节数，而 Leno 的 slice/len 是字符数。
+func drain_frames(): bool {
+    bool got = false
+    int total = strings.byte_len(g_buf)
+    int pos = 0
+    while pos < total {
+        int i = strings.byte_find(g_buf, "Content-Length:", pos)
+        if i < 0 { break }
+        int eol = strings.byte_find(g_buf, "\r\n", i)
+        if eol < 0 { break }
+        string num = strings.trim(strings.byte_slice(g_buf, i + 15, eol - 1))
+        int len = 0
+        try { len = _int(num) } catch e { break }
+        int b0 = eol + 4                        // 跳过 \r\n\r\n
+        if len <= 0 or b0 + len > total { break }  // 还没收全
+        string body = strings.byte_slice(g_buf, b0, b0 + len - 1)
+        pos = b0 + len
+        if handle_frame(body) { got = true }
+    }
+    if pos >= total {
+        g_buf = ""
+    } else if pos > 0 {
+        g_buf = strings.byte_slice(g_buf, pos, total - 1)   // 留下半截帧，等下次读取补齐
+    }
+    return got
+}
+
+func stop_session() {
+    g_pumping = false
+    if g_handle > 0 { _kill(g_handle) }
+    g_handle = -1
+    g_buf = ""
+    g_docPath = ""
+    g_docText = ""
+    g_version = 0
+}
+
+func pump_loop(IdeApp app) {
+    if g_handle <= 0 {
+        g_pumping = false
+        return
+    }
+    // 先读空管道（一次多读几包，别等 40ms 才读一点）
+    int guard = 0
+    while guard < 64 {
+        string chunk = _pipe_read(g_handle, 65536)
+        if chunk == "" { break }
+        g_buf = g_buf + chunk
+        guard = guard + 1
+    }
+    if drain_frames() {
+        apply(app, g_docPath)
+    }
+    if not _pipe_alive(g_handle) {
+        // 服务端挂了（崩溃 / 被外部杀）：收掉句柄，下次 check 重新拉起
+        stop_session()
+        return
+    }
+    app.win.addTimerOnce(40, func() { pump_loop(app) })
+}
+
+func start_pump(IdeApp app) {
+    if g_pumping { return }
+    g_pumping = true
+    pump_loop(app)
+}
+
+// 让服务端当前的文档 = path（内容取编辑器内存；不变的文本不重发，除非 force）
+func ensure_doc(IdeApp app, string path, bool force) {
+    string text = text_of(app, path)
+    string uri = to_uri(path)
+    g_chkEd = app.editor
+    if g_docPath == path and g_docText == text and not force { return }
+    if g_docPath == path {
+        g_version = g_version + 1
+        Dict ch = {"text": text}
+        Dict msg = {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uri, "version": g_version},
+                "contentChanges": [ch]
+            }
+        }
+        send_json(msg)
+        g_docText = text
+        return
+    }
+    if g_docPath != "" {
+        Dict close = {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didClose",
+            "params": {"textDocument": {"uri": to_uri(g_docPath)}}
+        }
+        send_json(close)
+    }
+    g_docPath = path
+    g_docText = text
+    g_version = 1
     Dict open = {
         "jsonrpc": "2.0",
         "method": "textDocument/didOpen",
         "params": {
             "textDocument": {
-                "uri": g_uri,
+                "uri": uri,
                 "languageId": "leno",
                 "version": 1,
                 "text": text
             }
         }
     }
-    Array[Dict] msgs = [init1, init2, open]
-    for msgs to m {
-        string b = jsons.encode(m)
-        // ⚠ Content-Length 是**字节数**，不是字符数（文件里有中文时两者差很多，
-        //   用 b.len() 会让服务端把 JSON 截断 ⇒ 静默没有诊断）
-        req = req + "Content-Length: " + _str(strings.byte_len(b)) + "\r\n\r\n" + b
-    }
-    files.write(g_req, req)
-
-    string cmd = "\"" + g_exe + "\" < \"" + g_req + "\" > \"" + g_res + "\" 2>&1"
-    // cmd 的引号规则：整个命令再包一层，避免路径里的空格/引号把重定向吃掉
-    int h = _spawn("cmd.exe", "/c \"" + cmd + "\"")
-    if h <= 0 {
-        app.set_status("LSP 启动失败")
-        if files.exists(g_req) { files.delete(g_req) }
-        return
-    }
-    g_handle = h
-    g_busy = true
-    g_t0 = times.ms()
-    g_chkEd = app.editor
-    app.set_status("正在检查 " + dirs.basename(path) + " …")
-    app.win.addTimerOnce(150, func() { poll(app, path, dirs.basename(path)) })
+    send_json(open)
 }
 
-// 收掉进行中的检查（切工程 / 退出时用）
+// 检查一个文件（常驻会话：发完 didOpen/didChange 就返回，诊断由读循环异步送达）
+// `force` = 文本没变也重发一次（保存后要重查依赖模块）
+export func check(IdeApp app, string path, bool force = false) {
+    if path == "" { return }
+    if text_of(app, path) == "" and not files.exists(path) { return }
+    if not ensure_session(app, path) { return }
+    g_chkEd = app.editor
+    ensure_doc(app, path, force)
+    app.set_status("正在检查 " + dirs.basename(path) + " …")
+}
+
+// ==================== 编辑防抖 ====================
+// 打字过程中不检查，停手 ~700ms 才发一次 didChange（避免每敲一个字就整份重编）
+
+func schedule_tick(IdeApp app) {
+    app.win.addTimerOnce(300, func() {
+        if times.ms() - g_lastEdit < EDIT_IDLE_MS {
+            schedule_tick(app)         // 还在打字：继续等
+            return
+        }
+        g_sched = false
+        var p = g_schedPath
+        g_schedPath = ""
+        if p != "" { check(app, p) }
+    })
+}
+
+export func schedule(IdeApp app, string path) {
+    if path == "" or not available() { return }
+    g_schedPath = path
+    g_lastEdit = times.ms()
+    if g_sched { return }
+    g_sched = true
+    schedule_tick(app)
+}
+
+// 收掉会话（切工程 / 退出时用）
 export func cancel() {
-    if g_handle > 0 { _kill(g_handle) }
-    g_handle = -1
-    g_busy = false
-    g_pending = false
-    if g_req != "" and files.exists(g_req) { files.delete(g_req) }
-    if g_res != "" and files.exists(g_res) { files.delete(g_res) }
+    g_pumping = false
+    g_sched = false
+    g_schedPath = ""
+    stop_session()
 }
