@@ -1,4 +1,8 @@
-// ui/status_bar.leno —— 底部状态栏（整条实色 + 文字段，无按钮）
+// ui/status_bar.leno —— 底部状态栏（浅色条 + 文字段，无按钮）
+//
+// ★ 2026-12-06：原来是整条实色蓝（ACCENT_SOLID）+ 白字，和整体的浅灰面板很跳
+//   （用户："这下面是蓝色整体不搭调"）。改成和侧栏同色的浅条 + 顶边细线，
+//   对齐 VS Code Light Modern 的状态栏（#F8F8F8 底、深灰字，只有强调色才用蓝）。
 import "SDL3" as SDL3
 use SDL3.(HBox, Label, Panel)
 import "../app/app_ctx.leno" as ctx
@@ -9,22 +13,23 @@ export func build_status(IdeApp app): Panel {
     var h = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 10})
 
     app.statusLeft = SDL3.createLabel({
-        text: "", font_size: th.FS_SMALL, text_color: #FFFFFFFF
+        text: "", font_size: th.FS_SMALL, text_color: th.TEXT
     })
     h.add(app.statusLeft, {grow: 1, shrink: 1})
 
     h.add(SDL3.createLabel({text: "Leno", font_size: th.FS_SMALL,
-                            text_color: #FFFFFFFF}), {basis: 40, shrink: 0})
+                            text_color: th.MUTED}), {basis: 40, shrink: 0})
     h.add(SDL3.createLabel({text: "UTF-8", font_size: th.FS_SMALL,
-                            text_color: #FFFFFFFF}), {basis: 48, shrink: 0})
+                            text_color: th.MUTED}), {basis: 48, shrink: 0})
     h.add(SDL3.createLabel({text: "空格: 4", font_size: th.FS_SMALL,
-                            text_color: #FFFFFFFF}), {basis: 56, shrink: 0})
+                            text_color: th.MUTED}), {basis: 56, shrink: 0})
     app.statusInfo = SDL3.createLabel({
-        text: "LenoIDE 0.1.0", font_size: th.FS_SMALL, text_color: #FFFFFFFF
+        text: "LenoIDE 0.1.0", font_size: th.FS_SMALL, text_color: th.MUTED
     })
     h.add(app.statusInfo, {basis: 180, shrink: 0, align: 2})
 
-    var p = SDL3.createPanel({bg_color: th.ACCENT_SOLID, border: false, radius: 0})
+    var p = SDL3.createPanel({bg_color: th.BG_PANEL, border: true,
+                              border_color: th.LINE, radius: 0})
     p.setLayoutPadded(h, 0)
     return p
 }
