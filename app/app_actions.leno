@@ -1,12 +1,14 @@
 // app/app_actions.leno —— 菜单 / 工具栏 / 树节点的动作
 // 只改状态、不建控件。
 import "SDL3" as SDL3
-use SDL3.(HiSpan, Color, CompletionItem)
+use SDL3.(HiSpan, Color, CompletionItem, MenuBar)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "new_project.leno" as newproj
 use newproj.NewProjectDialog
 import "about.leno" as about
+import "confirm.leno" as confirm
+import "input_box.leno" as inputbox
 import "project_props.leno" as props
 import "../ui/editor.leno" as editor
 import "../data/tree.leno" as tree
@@ -1018,6 +1020,194 @@ export func goto_problem(IdeApp app, int id) {
     app.editor.scroll_to_line(line)
     focus_editor(app)                    // 点完树焦点还给编辑器，接着就能打字
     app.set_status("跳转到 " + dirs.basename(path) + ":" + _str(line + 1) + ":" + _str(col + 1))
+}
+
+// ==================== 资源管理器右键菜单（★ 2026-12-06）====================
+// 框架 TreeView 已支持 context_menu / on_context / clearContextItems（默认关闭），
+//   这里只负责"弹之前按节点类型重建菜单"：目录与文件的菜单项不同，每项都带图标。
+string g_ctxPath = ""
+bool g_ctxIsDir = false
+string g_clipPath = ""        // 应用内文件剪贴板（SDL 剪贴板只有文本，文件路径自己存）
+bool g_clipCut = false        // true = 剪切（粘贴时删除源），false = 复制
+
+func ctx_rebuild_tree(IdeApp app) {
+    if g_projectRoot != "" { app.explorer.set_items(tree.dir_nodes(g_projectRoot)) }
+}
+
+export func explorer_context(IdeApp app, int id, float mx, float my) {
+    var n = app.explorer.get_node(id)
+    if n.id < 0 { return }
+    string p = _str(n.data.get("path", ""))
+    if p == "" {
+        p = dirs.join(g_projectRoot, n.text)
+        g_ctxIsDir = true
+    } else {
+        g_ctxIsDir = _bool(n.data.get("is_dir", false))
+    }
+    g_ctxPath = p
+
+    var mb = app.explorer.get_context_menu()
+    if mb is MenuBar => bar {
+        int h = app.explorer.get_context_handle()
+        bar.clearContextItems(h)          // ★ 每次弹出前重建：文件/文件夹两套菜单
+        // ---- 打开类 ----
+        bar.addContextItem(h, {"label": "在侧边打开", "id": "ctx_side", "image": th.icon_path("panel_right")})
+        bar.addContextItem(h, {"label": "在文件资源管理器中打开", "id": "ctx_reveal", "image": th.icon_path("open")})
+        string termLabel = if g_ctxIsDir then "在集成终端中打开" else "在集成终端中打开所在目录"
+        bar.addContextItem(h, {"label": termLabel, "id": "ctx_terminal", "image": th.icon_path("terminal")})
+        bar.addContextSeparator(h)
+        // ---- 文件操作 ----
+        bar.addContextItem(h, {"label": "剪切", "id": "ctx_cut", "image": th.icon_path("cut")})
+        bar.addContextItem(h, {"label": "复制", "id": "ctx_copy_item", "image": th.icon_path("copy")})
+        if g_ctxIsDir and g_clipPath != "" {
+            bar.addContextItem(h, {"label": "粘贴", "id": "ctx_paste", "image": th.icon_path("paste")})
+        }
+        bar.addContextSeparator(h)
+        // ---- 路径 ----
+        bar.addContextItem(h, {"label": "复制路径", "id": "ctx_copy_path", "image": th.icon_path("copy")})
+        bar.addContextItem(h, {"label": "复制相对路径", "id": "ctx_copy_rel", "image": th.icon_path("copy")})
+        bar.addContextSeparator(h)
+        // ---- 重命名 / 删除 ----
+        bar.addContextItem(h, {"label": "重命名...", "id": "ctx_rename", "image": th.icon_path("rename")})
+        bar.addContextItem(h, {"label": "删除", "id": "ctx_delete", "image": th.icon_path("delete")})
+        if not g_ctxIsDir and strings.ends_with(p.to_lower(), ".leno") {
+            bar.addContextSeparator(h)
+            bar.addContextItem(h, {"label": "运行 Leno 脚本", "id": "ctx_run", "image": th.icon_path("run")})
+        }
+        bar.addContextSeparator(h)
+        bar.addContextItem(h, {"label": "属性", "id": "ctx_props", "image": th.icon_path("props")})
+    }
+}
+
+// 在右侧属性面板里"侧边打开"：目录列出名字，文件显示带行号的文本（只读预览）
+func side_open(IdeApp app, string p) {
+    Array[Dict] items = []
+    if dirs.is_dir(p) {
+        var names = dirs.listdir(p)
+        if names != null {
+            for names to n {
+                items.add({"text": n, "image": th.icon_path("file"), "data": {}})
+            }
+        }
+    } eif files.exists(p) {
+        var lines = files.read(p).lines()
+        int lim = lines.len() - 1
+        if lim > 300 { lim = 300 }
+        for 0 : lim to i {
+            items.add({"text": _str(i + 1) + "  " + lines[i], "image": "", "data": {}})
+        }
+    }
+    app.sideTitle.set_text(dirs.basename(p))
+    app.sideTree.set_items(items)
+    app.set_status("在侧边打开: " + p)
+}
+
+// 递归复制目录（files.copy 只拷文件，目录要自己走）
+func copy_dir_rec(string src, string dst) {
+    dirs.mkdir_p(dst)
+    var names = dirs.listdir(src)
+    if names == null { return }
+    for names to n {
+        string s2 = dirs.join(src, n)
+        string d2 = dirs.join(dst, n)
+        if dirs.is_dir(s2) { copy_dir_rec(s2, d2) }
+        else { files.copy(s2, d2) }
+    }
+}
+
+export func explorer_context_action(IdeApp app, string id) {
+    string p = g_ctxPath
+    if p == "" { return }
+    if id == "ctx_side" {
+        side_open(app, p)
+        return
+    }
+    if id == "ctx_reveal" {
+        if _os() == "windows" { _exec("explorer /select,\"" + p + "\"", 2000) }
+        else { _exec("open \"" + p + "\"", 2000) }
+        app.set_status("已在文件资源管理器中显示")
+        return
+    }
+    if id == "ctx_terminal" {
+        string dir = if g_ctxIsDir then p else dirs.dirname(p)
+        term_cwd_set(app, dir)
+        app.bottomTabs.set_active(0)
+        app.set_status("终端目录: " + dir)
+        return
+    }
+    if id == "ctx_cut" or id == "ctx_copy_item" {
+        g_clipPath = p
+        g_clipCut = (id == "ctx_cut")
+        app.set_status(if g_clipCut then "已剪切: " + p else "已复制: " + p)
+        return
+    }
+    if id == "ctx_paste" {
+        if g_clipPath == "" or not dirs.exists(g_clipPath) { return }
+        string dst = dirs.join(g_ctxPath, dirs.basename(g_clipPath))
+        if dst == g_clipPath { app.set_status("不能粘贴到自身"); return }
+        if dirs.exists(dst) {
+            app.set_status("目标已存在: " + dirs.basename(dst))
+            return
+        }
+        if dirs.is_dir(g_clipPath) {
+            if g_clipCut { dirs.rename(g_clipPath, dst) } else { copy_dir_rec(g_clipPath, dst) }
+        } else {
+            files.copy(g_clipPath, dst)
+            if g_clipCut { files.delete(g_clipPath) }
+        }
+        g_clipPath = ""
+        ctx_rebuild_tree(app)
+        app.set_status("已粘贴到: " + g_ctxPath)
+        return
+    }
+    if id == "ctx_copy_path" {
+        SDL3.setClipboardText(p)
+        app.set_status("已复制路径: " + p)
+        return
+    }
+    if id == "ctx_copy_rel" {
+        string rel = dirs.relpath(p, g_projectRoot)   // ⚠ relpath(path, base) —— 别传反
+        SDL3.setClipboardText(rel)
+        app.set_status("已复制相对路径: " + rel)
+        return
+    }
+    if id == "ctx_rename" {
+        inputbox.ask(app, "重命名", dirs.basename(p), func(string name) {
+            string np = dirs.join(dirs.dirname(p), name)
+            if np == p { return }
+            if dirs.exists(np) { app.set_status("目标已存在: " + name); return }
+            if dirs.rename(p, np) {
+                ctx_rebuild_tree(app)
+                app.set_status("已重命名为: " + name)
+            } else {
+                app.set_status("重命名失败: " + p)
+            }
+        })
+        return
+    }
+    if id == "ctx_delete" {
+        confirm.ask(app, "确定删除 " + dirs.basename(p) + " ?", func() {
+            bool ok = if g_ctxIsDir then dirs.delete(p) else files.delete(p)
+            if ok {
+                ctx_rebuild_tree(app)
+                app.set_status("已删除: " + p)
+            } else {
+                app.set_status("删除失败（目录非空？）: " + p)
+            }
+        })
+        return
+    }
+    if id == "ctx_run" {
+        open_path(app, p)
+        run(app)
+        return
+    }
+    if id == "ctx_props" {
+        string info = "路径: " + p + "\n类型: " + (if g_ctxIsDir then "文件夹" else "文件")
+        if not g_ctxIsDir and files.exists(p) { info = info + "\n大小: " + _str(files.size(p)) + " 字节" }
+        SDL3.showMessageBox("属性", info, 0)
+        return
+    }
 }
 
 // children = 该节点的子节点数；0 视为文件

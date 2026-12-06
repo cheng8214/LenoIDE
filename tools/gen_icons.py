@@ -371,6 +371,36 @@ def i_warning():
     circle(b, 24, 35, 1.4, 3.2, amb)
     return b
 
+def i_cut():
+    """资源管理器右键：剪切（剪刀）。"""
+    b = blank()
+    c = (75, 85, 99, 255)
+    line(b, 12, 12, 34, 34, 3.0, c)
+    line(b, 34, 12, 12, 34, 3.0, c)
+    circle(b, 12, 36, 4.0, 2.5, c)
+    circle(b, 36, 36, 4.0, 2.5, c)
+    return b
+
+def i_rename():
+    """资源管理器右键：重命名（铅笔）。"""
+    b = blank()
+    c = (75, 85, 99, 255)
+    line(b, 10, 38, 32, 16, 4.0, c)
+    line(b, 30, 10, 38, 18, 3.0, c)
+    line(b, 10, 38, 8, 42, 2.0, c)
+    return b
+
+def i_delete():
+    """资源管理器右键：删除（垃圾桶）。"""
+    b = blank()
+    c = (220, 38, 38, 255)
+    line(b, 12, 16, 36, 16, 3.0, c)   # 桶盖
+    line(b, 16, 16, 17, 40, 3.0, c)   # 左侧
+    line(b, 32, 16, 31, 40, 3.0, c)   # 右侧
+    line(b, 17, 40, 31, 40, 3.0, c)   # 桶底
+    line(b, 20, 12, 28, 12, 2.5, c)   # 提手
+    return b
+
 print('生成 LenoIDE 图标到', os.path.abspath(OUT))
 icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('run', i_run), ('build', i_build), ('search', i_search), ('git', i_git),
@@ -387,6 +417,7 @@ icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('settings', i_settings), ('clean', i_clean), ('exit', i_exit),
          ('stop', i_stop), ('about', i_about),
          ('fold', i_fold), ('unfold', i_unfold),
-         ('error', i_error), ('warning', i_warning)]
+         ('error', i_error), ('warning', i_warning),
+         ('cut', i_cut), ('rename', i_rename), ('delete', i_delete)]
 for name, fn in icons:
     save(fn(), name)

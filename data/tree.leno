@@ -46,12 +46,15 @@ func dir_kids(string path, int depth, Array[int] budget): Array[Dict] {
             }
             // 一律默认收起（2026-12-06 用户实测）：之前"内容少的一级目录自动展开"会让
             // dist/docs/images/test 开着、cache/lib/tools 关着，看着毫无规律。
+            // data.path/is_dir 供资源管理器右键菜单判断"文件 or 文件夹"（两种菜单不同）
             dirsOnly.add({text: n, image: th.icon_path("open"),
                           expanded: false,
+                          data: {path: full, is_dir: true},
                           children: kids})
         } else {
             // 文件节点带 data.path：点一下按真实路径打开（ui/explorer.leno 用）
-            filesOnly.add({text: n, image: th.icon_path("file"), data: {path: full}})
+            filesOnly.add({text: n, image: th.icon_path("file"),
+                           data: {path: full, is_dir: false}})
         }
     }
     for dirsOnly to d { out.add(d) }

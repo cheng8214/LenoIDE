@@ -1,7 +1,7 @@
 // ui/explorer.leno —— 工程资源管理器（左栏）
 // 启动时为空（没有假工程）；「新建 / 打开工程」后由 app_actions 灌入真实目录树。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, TreeView, Label)
+use SDL3.(VBox, HBox, TreeView, Label, MenuBar)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
@@ -27,7 +27,17 @@ export func build_explorer(IdeApp app): VBox {
         sel_color: th.ACCENT_SOFT,
         hover_color: th.BG_PANEL2,
         arrow_color: th.MUTED,
+        // ★ 2026-12-06：内置右键菜单（框架默认关闭）—— 应用侧在 on_context 里按"文件/文件夹"
+        //   动态重建菜单项（带图标），见 app_actions.explorer_context
+        context_menu: true,
         placeholder: "没有打开的工程"
+    })
+    var ctxBar = app.explorer.get_context_menu()
+    if ctxBar is MenuBar => mb {
+        mb.on_select(func(string menu, string id) { act.explorer_context_action(app, id) })
+    }
+    app.explorer.on_context(func(int id, float mx, float my) {
+        act.explorer_context(app, id, mx, my)
     })
     app.explorer.set_items([])   // 没有打开的工程 ⇒ 空（占位文案见 placeholder）
     // 用 on_click 而不是 on_change：后者只在"选中项变化"时回调 ⇒ 关掉标签后再点同一个文件

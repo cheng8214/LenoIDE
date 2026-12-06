@@ -1,0 +1,74 @@
+// app/input_box.leno —— 通用单行输入浮层（重命名 / 新建文件这类"要打个名字"的场景）
+// 参照 confirm.leno 的单例做法：只建一次控件，每次换标题/初值/回调。
+import "SDL3" as SDL3
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Edit)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../ui/theme.leno" as th
+
+export struct InputBox {
+    OverlayDialog dlg
+    Label titleLbl
+    Edit input
+    func(string):void onOk
+}
+
+export InputBox? g_inputBox = null
+
+// 确定时把输入文本交给 onOk；取消 / ✕ / 遮罩都不回调
+export func ask(IdeApp app, string title, string initial, func(string):void onOk) {
+    if g_inputBox == null {
+        var d = SDL3.createOverlayDialog({
+            w: 460, h: 190, title: title,
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 15.0,
+            close_hover_color: th.MUTED
+        })
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 460, h: 150,
+                                  pad_x: 24, pad_y: 14, spacing: 8})
+        var lbl = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.MUTED})
+        vb.add(lbl, {basis: 24, shrink: 0, align: 0})
+        var ed = SDL3.createEdit({
+            h: 34, font_size: 14.0, font_path: th.CODE_FONT,
+            bg_color: th.BG_INPUT, text_color: th.TEXT,
+            border: true, border_color: th.LINE, radius: 4
+        })
+        vb.add(ed, {basis: 34, shrink: 0, align: 3})
+
+        var row = SDL3.createHBox({pad_x: 0, pad_y: 10, spacing: 10, justify: 2})
+        var cancel = SDL3.createButton({text: "取消", w: 90, h: 34, font_size: 14,
+                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                        border: false, radius: 4})
+        cancel.on_click(func() { d.hide() })
+        row.add(cancel, {basis: 90, shrink: 0})
+        var ok = SDL3.createButton({text: "确定", w: 90, h: 34, font_size: 14,
+                                    bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                    border: false, radius: 4})
+        ok.on_click(func() {
+            d.hide()
+            if g_inputBox is InputBox => p {
+                var cb = p.onOk
+                string val = p.input.get_text()
+                p.onOk = null
+                if cb != null and val != "" { cb(val) }
+            }
+        })
+        row.add(ok, {basis: 90, shrink: 0})
+        vb.add(row, {basis: 50, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        var p = new InputBox()
+        p.dlg = d
+        p.titleLbl = lbl
+        p.input = ed
+        g_inputBox = p
+        app.win.addOverlayDialog(d)
+    }
+    if g_inputBox is InputBox => p {
+        p.titleLbl.set_text(title)
+        p.input.set_text(initial)
+        p.onOk = onOk
+        p.dlg.show()
+        p.input.focus()
+    }
+}
