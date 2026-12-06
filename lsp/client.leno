@@ -94,6 +94,29 @@ func text_of(IdeApp app, string path): string {
     return files.read(path)
 }
 
+// tooltip 不会自动换行（长消息会把气泡撑出窗口）⇒ 应用侧按字符数手折。
+//   中英混排按"字符"折不精确，但 tooltip 只是辅助阅读，够用。
+func wrap_hint(string s, int width): string {
+    if s.len() <= width { return s }
+    string out = ""
+    int n = 0
+    for s.len() to i {
+        string ch = s.slice(i, i)
+        if ch == "\n" {
+            out = out + ch
+            n = 0
+            continue
+        }
+        out = out + ch
+        n = n + 1
+        if n >= width {
+            out = out + "\n"
+            n = 0
+        }
+    }
+    return out
+}
+
 // 把 path 的检查结果（诊断）挂到编辑器 + 问题面板
 func apply(IdeApp app, string path) {
     if g_chkEd is Edit => ed {
@@ -114,6 +137,13 @@ func apply(IdeApp app, string path) {
                 if d.severity == 1 { dec.color = #F14C4CFF }
                 else if d.severity == 2 { dec.color = #CCA700FF }
                 else { dec.color = #4FC1FFFF }
+
+                // ★ 2026-12-06：鼠标移到波浪线上弹出浮层说明这里的问题（VSCode 同款）。
+                //   内容 = 级别 + 消息（长消息手折）+ 文件:行:列
+                string sevTag = "错误"
+                if d.severity == 2 { sevTag = "警告" } else if d.severity >= 3 { sevTag = "信息" }
+                dec.hint = sevTag + "：" + wrap_hint(d.message, 42) + "\n"
+                         + dirs.basename(path) + ":" + _str(d.line + 1) + ":" + _str(d.col + 1)
                 ds.add(dec)
             }
             ed.set_decorations(ds)
