@@ -93,8 +93,9 @@ func _g(Renderer r, string typ, float cx, float cy, float s) {
 }
 
 // ==================== 工具箱面板 ====================
+// 每格：上面小图标、下面 10px 名字（尺寸压小，左栏能塞下更多控件）
 func _item(IdeApp app, string pid, string label, string typ): Canvas {
-    var c = SDL3.createCanvas({bg_color: #00000000, border: false})
+    var c = SDL3.createCanvas({bg_color: #00000000, border: false, w: 78, h: 46})
     c.on_draw(func(Renderer r, float x, float y, float w, float h) {
         bool hov = c.is_hover() or designer.is_pending(pid)
         if hov {
@@ -103,10 +104,12 @@ func _item(IdeApp app, string pid, string label, string typ): Canvas {
         }
         r.setColor(if hov then th.ACCENT else th.LINE)
         r.drawRoundedRect(x, y, w, h, 4.0)
-        _g(r, typ, x + w * 0.5, y + h * 0.40, w * 0.46)
+        float gs = w * 0.42
+        if gs > 18.0 { gs = 18.0 }
+        _g(r, typ, x + w * 0.5, y + 15.0, gs)
         var f = _lbl_font()
         if f != null and f.ok {
-            r.drawTextCentered(f, label, x, w, y + h - 17.0,
+            r.drawTextCentered(f, label, x, w, y + h - 13.0,
                                if hov then th.TEXT_BRIGHT else th.MUTED)
         }
     })
@@ -119,37 +122,59 @@ func _item(IdeApp app, string pid, string label, string typ): Canvas {
     return c
 }
 
-// 控件工具箱（左栏下半）：3 列网格
+func _has_group(Array[string] gs, string g): bool {
+    for gs to x { if x == g { return true } }
+    return false
+}
+
+// 控件工具箱（左栏下半）：按类别分组 + 3 列小格子 + 可滚动
 export func build_catalog(IdeApp app): VBox {
     var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
-    var head = SDL3.createHBox({pad_x: 12, pad_y: 4, spacing: 6})
+    var head = SDL3.createHBox({pad_x: 12, pad_y: 3, spacing: 6})
     head.add(SDL3.createLabel({text: "控件工具箱", font_size: th.FS_SMALL,
                                text_color: th.TEXT}), {grow: 1, shrink: 1, align: 3})
     head.add(SDL3.createLabel({text: "拖到画布上", font_size: 11.0,
-                               text_color: th.DIM}), {basis: 76, shrink: 0, align: 2})
-    vb.add(head, {basis: 30, shrink: 0, align: 3})
+                               text_color: th.DIM}), {basis: 70, shrink: 0, align: 2})
+    vb.add(head, {basis: 26, shrink: 0, align: 3})
 
-    // 3 列 × N 行（手排，不用 GridLayout：它按整体高度均分，左栏这么窄会拉得很高）
-    var rows = SDL3.createVBox({pad_x: 8, pad_y: 4, spacing: 6})
+    var sv = SDL3.createScrollView({bg_color: #00000000, border: false, bar_w: 6})
+    var body = SDL3.createVBox({pad_x: 6, pad_y: 2, spacing: 4})
     var items = designer.catalog()
-    int i = 0
-    while i < items.len() {
-        var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
-        int j = 0
-        while j < 3 {
-            if i + j < items.len() {
-                var d = items[i + j]
-                row.add(_item(app, _str(d.get("id", "")), _str(d.get("label", "")),
-                              _str(d.get("type", ""))), {grow: 1, shrink: 1, align: 3})
-            } else {
-                row.add(SDL3.createCanvas({bg_color: #00000000, border: false}),
-                        {grow: 1, shrink: 1, align: 3})
-            }
-            j = j + 1
-        }
-        rows.add(row, {basis: 64, shrink: 0, align: 3})
-        i = i + 3
+
+    Array[string] groups = []
+    for items to d {
+        string g = _str(d.get("group", ""))
+        if g != "" and not _has_group(groups, g) { groups.add(g) }
     }
-    vb.add(rows, {grow: 1, shrink: 1, align: 3})
+    for groups to g {
+        body.add(SDL3.createLabel({text: g, font_size: 11.0, text_color: th.DIM}),
+                 {basis: 18, shrink: 0, align: 3})
+        Array[Dict] gi = []
+        for items to d2 {
+            if _str(d2.get("group", "")) == g { gi.add(d2) }
+        }
+        int i = 0
+        while i < gi.len() {
+            var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4})
+            int j = 0
+            while j < 3 {
+                if i + j < gi.len() {
+                    var d3 = gi[i + j]
+                    row.add(_item(app, _str(d3.get("id", "")), _str(d3.get("label", "")),
+                                  _str(d3.get("type", ""))),
+                            {basis: 74, shrink: 0, align: 3})
+                } else {
+                    row.add(SDL3.createCanvas({bg_color: #00000000, border: false,
+                                               w: 74, h: 46}),
+                            {basis: 74, shrink: 0, align: 3})
+                }
+                j = j + 1
+            }
+            body.add(row, {basis: 46, shrink: 0, align: 3})
+            i = i + 3
+        }
+    }
+    sv.set_content(body)
+    vb.add(sv, {grow: 1, shrink: 1, align: 3})
     return vb
 }

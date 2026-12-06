@@ -1390,21 +1390,36 @@ export func ui_load(string path) {
 }
 
 // 工具箱拖进来的控件 → 追加到 .ui 顶层（x/y 用落点）
-// 控件目录（★ 以 Leno 实际控件为准）：id / 显示名 / 控件类型 / 默认宽高 / 默认属性
+// 控件目录（★ 以 Leno 实际控件为准，按类别分组）
 export func catalog(): Array[Dict] {
     Array[Dict] out = []
-    out.add({"id": "button", "label": "按钮", "type": "Button", "w": 120, "h": 34, "text": "按钮"})
-    out.add({"id": "label", "label": "文本", "type": "Label", "w": 120, "h": 22, "text": "文本"})
-    out.add({"id": "edit", "label": "输入框", "type": "Edit", "w": 200, "h": 32, "placeholder": "请输入"})
-    out.add({"id": "checkbox", "label": "复选框", "type": "CheckBox", "w": 120, "h": 22, "text": "复选框"})
-    out.add({"id": "radio", "label": "单选框", "type": "RadioButton", "w": 120, "h": 22, "text": "单选框"})
-    out.add({"id": "toggle", "label": "开关", "type": "Toggle", "w": 52, "h": 26})
-    out.add({"id": "combo", "label": "下拉框", "type": "ComboBox", "w": 180, "h": 32})
-    out.add({"id": "slider", "label": "滑块", "type": "Slider", "w": 200, "h": 24})
-    out.add({"id": "progress", "label": "进度条", "type": "ProgressBar", "w": 200, "h": 12})
-    out.add({"id": "image", "label": "图片", "type": "ImageView", "w": 160, "h": 120})
-    out.add({"id": "canvas", "label": "画布", "type": "Canvas", "w": 240, "h": 160})
-    out.add({"id": "panel", "label": "面板", "type": "Panel", "w": 240, "h": 140})
+    // 基础控件
+    out.add({"id": "button", "label": "按钮", "type": "Button", "group": "基础控件", "w": 120, "h": 34, "text": "按钮"})
+    out.add({"id": "label", "label": "文本", "type": "Label", "group": "基础控件", "w": 120, "h": 22, "text": "文本"})
+    out.add({"id": "edit", "label": "输入框", "type": "Edit", "group": "基础控件", "w": 200, "h": 32, "placeholder": "请输入"})
+    out.add({"id": "checkbox", "label": "复选框", "type": "CheckBox", "group": "基础控件", "w": 120, "h": 22, "text": "复选框"})
+    out.add({"id": "radio", "label": "单选框", "type": "RadioButton", "group": "基础控件", "w": 120, "h": 22, "text": "单选框"})
+    out.add({"id": "toggle", "label": "开关", "type": "Toggle", "group": "基础控件", "w": 52, "h": 26})
+    out.add({"id": "link", "label": "超链接", "type": "LinkButton", "group": "基础控件", "w": 90, "h": 24, "text": "链接"})
+    // 选择与数值
+    out.add({"id": "combo", "label": "下拉框", "type": "ComboBox", "group": "选择与数值", "w": 180, "h": 32})
+    out.add({"id": "list", "label": "列表", "type": "ListBox", "group": "选择与数值", "w": 180, "h": 120})
+    out.add({"id": "slider", "label": "滑块", "type": "Slider", "group": "选择与数值", "w": 200, "h": 24})
+    out.add({"id": "progress", "label": "进度条", "type": "ProgressBar", "group": "选择与数值", "w": 200, "h": 12})
+    out.add({"id": "spin", "label": "数值框", "type": "SpinBox", "group": "选择与数值", "w": 120, "h": 30})
+    out.add({"id": "sep", "label": "分隔线", "type": "Separator", "group": "选择与数值", "w": 200, "h": 2})
+    // 显示
+    out.add({"id": "image", "label": "图片", "type": "ImageView", "group": "显示", "w": 160, "h": 120})
+    out.add({"id": "canvas", "label": "画布", "type": "Canvas", "group": "显示", "w": 240, "h": 160})
+    out.add({"id": "ring", "label": "环形进度", "type": "RingProgress", "group": "显示", "w": 80, "h": 80})
+    // 容器与布局
+    out.add({"id": "panel", "label": "面板", "type": "Panel", "group": "容器与布局", "w": 240, "h": 140})
+    out.add({"id": "group", "label": "分组框", "type": "GroupBox", "group": "容器与布局", "w": 240, "h": 140})
+    out.add({"id": "card", "label": "卡片", "type": "Card", "group": "容器与布局", "w": 240, "h": 120})
+    out.add({"id": "hbox", "label": "水平布局", "type": "HBox", "group": "容器与布局", "w": 240, "h": 80})
+    out.add({"id": "vbox", "label": "垂直布局", "type": "VBox", "group": "容器与布局", "w": 240, "h": 120})
+    out.add({"id": "scroll", "label": "滚动区", "type": "ScrollView", "group": "容器与布局", "w": 240, "h": 160})
+    out.add({"id": "tabs", "label": "选项卡", "type": "TabControl", "group": "容器与布局", "w": 280, "h": 180})
     return out
 }
 
