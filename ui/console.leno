@@ -5,7 +5,7 @@
 //   输出 —— 运行 / 构建日志（app_actions 写入，运行开始自动切过来）
 //   问题 —— 编译错误汇总（运行失败自动切过来）
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, Edit, Label, Button, TabControl)
+use SDL3.(VBox, HBox, Edit, Label, Button, TabControl, HiSpan)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
@@ -28,7 +28,10 @@ export func build_console(IdeApp app): TabControl {
         closable: false
     })
 
-    // ==================== 页 0：终端 ====================
+    // ==================== 页 0：终端（单个可编辑文本 = 历史 + 当前行）====================
+    // ★ 2026-12-06 二次改造（用户要 VSCode 那种交互）：不再有"上面历史 + 下面输入框"，
+    //   整块就是一个多行 Edit：历史在上，最后一行是 `PS <目录>> ` + 光标。
+    //   历史区只读、回车提交都由 act.term_change 保证（见 app_actions 里的说明）。
     var term = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     app.console = SDL3.createEdit({
         multiline: true,
@@ -36,39 +39,17 @@ export func build_console(IdeApp app): TabControl {
         font_path: th.CODE_FONT,
         bg_color: th.BG_INPUT,
         text_color: th.TEXT,
-        border: false,
-        readonly: true
+        border: false
     })
-    app.console.set_text("LenoIDE 0.1.0\n输入 help 查看命令。\n")
+    // 命令行着色（提示符青 / 命令黄 / 引号参数棕红 / 选项蓝），程序输出不上色
+    app.console.set_highlighter(func(string line, int li): Array[HiSpan] {
+        return act.term_highlight(line, li)
+    })
+    app.console.on_change(func() { act.term_change(app) })
+    app.console.on_click(func() { act.term_cursor_end(app) })   // 点哪儿都把光标拽回末尾
     term.add(app.console, {grow: 1, shrink: 1, align: 3})
-
-    var inputRow = SDL3.createHBox({pad_x: 8, pad_y: 4, spacing: 6})
-    inputRow.add(SDL3.createLabel({text: ">", font_size: 15,
-                                   text_color: th.ACCENT_SOLID}), {basis: 12, shrink: 0})
-    var input = SDL3.createEdit({
-        h: 24, font_size: 14.0, font_path: th.CODE_FONT,
-        bg_color: th.BG_INPUT, text_color: th.TEXT, border: false,
-        placeholder: "输入命令…"
-    })
-    input.on_change(func() {
-        var t = input.get_text()
-        if t == "" { return }
-        if t == "help" {
-            act.console_write(app, "可用命令: help / clear / run / build")
-        } else {
-            act.console_write(app, "> " + t)
-        }
-        input.set_text("")
-    })
-    inputRow.add(input, {grow: 1, shrink: 1, align: 3})
-    var clear = SDL3.createButton({
-        text: "清空", w: 46, h: 24, font_size: 13,
-        bg_color: th.BG_PANEL2, text_color: th.MUTED, border: false, shadow: false, radius: 4
-    })
-    clear.on_click(func() { app.console.set_text("") })
-    inputRow.add(clear, {basis: 46, shrink: 0})
-    term.add(inputRow, {basis: 32, shrink: 0, align: 3})
     app.bottomTabs.setPageLayout(0, term)
+    act.term_init(app)
 
     // ==================== 页 1：输出（运行 / 构建日志）====================
     app.outputEdit = SDL3.createEdit({

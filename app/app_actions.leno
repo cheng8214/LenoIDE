@@ -1,6 +1,7 @@
 // app/app_actions.leno —— 菜单 / 工具栏 / 树节点的动作
 // 只改状态、不建控件。
 import "SDL3" as SDL3
+use SDL3.(HiSpan, Color)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "new_project.leno" as newproj
@@ -57,6 +58,7 @@ export func open_project_dir(IdeApp app, string dir) {
     app.projectName = dirs.basename(root)
     app.title.set_title(ctx.window_title(app))
     app.explorer.set_items(tree.dir_nodes(root))
+    term_cwd_set(app, root)           // 终端提示符跟着工程目录
     // 右侧「属性 → 控件树」：还没接控件解析，先给个明确提示（原来空态写"还没有工程"）
     app.sideTree.set_placeholder("控件树：下一阶段接入")
     app.set_status("已打开工程: " + root)
@@ -82,6 +84,8 @@ export func open_path(IdeApp app, string path) {
         }
     }
     editor.open_file(app, path, title)
+    // 终端还没定过目录 ⇒ 跟着第一次打开的文件走（之后由 cd / 打开工程改）
+    if g_termCwd == "" { term_cwd_set(app, dirs.dirname(path)) }
     // 打开后延时跑一次诊断（等控件布局稳定 + 服务端启动）
     if editor.is_text_tab(app) {
         string p = path
@@ -193,73 +197,130 @@ export func menu(IdeApp app, string menuName, string id) {
 }
 
 // ==================== 运行（异步，绝不阻塞主线程）====================
-// 2026-12-06：原来直接 `_exec(...)` 同步等结果 —— 点一次就把整个事件循环卡住最长 30 秒，
-//   连点几次就是"点几次卡几次"（用户实测：以为 IDE 死了）。
-// 现在：`_spawn` 拉起 `cmd /c run.bat`，输出重定向到临时文件，主线程每 150ms 轮询
-//   `.done` 文件（带退出码）。界面全程可交互；「运行 → 停止」用 `_kill` 收掉进程树。
+// 2026-12-06（用户实测：写了 `input()` 的程序一点运行就"卡死"）：
+//   原来 `_spawn` 拉起 `cmd /c run.bat`，输出重定向到临时文件、结束时一次性读 ⇒
+//     ① 程序等 stdin 时界面毫无反应（输出页停在"正在编译并运行…"，也没有地方能输入）；
+//     ② 30 秒总超时一到就整棵杀掉，交互式程序根本没法用。
+//   现在改用**双向管道**（Leno 的 Sys 补的 `_spawn_pipe`）：
+//     · stdout+stderr 实时刷到「输出」页（bat 里 2>&1 合并）；
+//     · 程序 `input()` 时在「终端」页输入框**回车** ⇒ 写进子进程 stdin（见 stdin_write）；
+//     · 退出码仍由 bat 写 `.done`（管道拿不到退出码）；
+//     · 超时改成"连续 2 分钟没有任何输出/输入"才算卡住 —— 交互式程序可以一直等。
 int g_runHandle = -1
 bool g_running = false
+bool g_runIsFile = false      // true = F5 运行当前文件；false = 终端里敲的命令
+string g_termCwd = ""         // 终端当前目录（提示符 + 命令的 cd 都用它）
 float g_runStart = 0.0
-string g_runLog = ""
+float g_runLastOut = 0.0      // 上次收到输出 / 写入输入的时间（空闲超时用）
 string g_runDone = ""
 string g_runBat = ""
+string g_runCR = ""           // 上块末尾的孤立 \r（跨块拼回 \r\n，避免切成两段）
+string g_runAll = ""          // 本次运行的累计输出（失败时喂给「问题」页）
 int g_runSeq = 0
-const int RUN_TIMEOUT_MS = 30000
+const int RUN_IDLE_MS = 120000
+
+export func is_running(): bool { return g_running }
+
+// 程序输出双写：「终端」页（历史文本，输入输出同屏）+「输出」页（完整日志）
+//   ⚠ text 按**原文**追加（可能不带换行）—— 程序把提示打成半行时（`input("请输入…")`），
+//     这里若自己补 \n，用户随后敲的字就会另起一行（真终端里应该接在同一行）。
+func run_echo(IdeApp app, string text) {
+    if text == "" { return }
+    g_termHist = g_termHist + text
+    term_refresh(app)
+    output_write(app, text)
+}
 
 func run_cleanup() {
     if g_runBat != "" and files.exists(g_runBat) { files.delete(g_runBat) }
-    if g_runLog != "" and files.exists(g_runLog) { files.delete(g_runLog) }
     if g_runDone != "" and files.exists(g_runDone) { files.delete(g_runDone) }
+}
+
+// 把管道里现有数据读出来：按整行刷到「输出」页，最后半行留到下次（否则半行会被"吃掉"）
+func run_drain(IdeApp app) {
+    if g_runHandle <= 0 { return }
+    string chunk = ""
+    int guard = 0
+    while guard < 64 {
+        string s = _pipe_read(g_runHandle, 65536)
+        if s == "" { break }
+        chunk = chunk + s
+        guard = guard + 1
+    }
+    if chunk == "" { return }
+    g_runLastOut = times.ms()
+    // ★ 2026-12-06：**整块追加**，不再"凑够一行才刷"。
+    //   程序常把提示打成不带换行的半行（`input("请输入一个数字")`），按行攒的话这半行会被压住，
+    //   用户敲的字反而先出现（实测显示成 `PS …> 12` 然后 `请输入一个数字12`，顺序是反的）。
+    //   \r\n → \n；跨块被切开的孤立 \r 先攒在 g_runCR，下一块拼回去。
+    string buf = g_runCR + chunk
+    g_runCR = ""
+    if strings.ends_with(buf, "\r") {
+        g_runCR = "\r"
+        buf = if buf.len() > 1 then buf.slice(0, buf.len() - 2) else ""
+    }
+    string text = buf.replace("\r\n", "\n")
+    if text == "" { return }
+    g_runAll = g_runAll + text
+    if g_runAll.len() > 20000 { g_runAll = g_runAll.slice(g_runAll.len() - 15000, g_runAll.len() - 1) }
+    run_echo(app, text)
+}
+
+func run_finish(IdeApp app, int code) {
+    run_drain(app)                     // 进程已退出，剩下的都是它最后吐的
+    // 程序最后一行可能没有换行 ⇒ 补一个，让提示符另起一行（真终端也是这样收尾的）
+    if g_termHist != "" and not strings.ends_with(g_termHist, "\n") { g_termHist = g_termHist + "\n" }
+    bool isFile = g_runIsFile
+    _kill(g_runHandle)                 // 关句柄 + 关管道（进程已结束，这步只是回收）
+    g_running = false
+    g_runHandle = -1
+    run_cleanup()
+    g_termCur = ""
+    term_refresh(app)                  // 恢复提示符行
+    if isFile {
+        // ★ 终端里**不打印**"[完成] 进程已退出，代码 0"（真 shell 没这句，用户对比过）；
+        //   这些收尾信息只进「输出」页，状态栏给结果
+        if code == 0 {
+            output_write(app, "[完成] 进程已退出，代码 0")
+            app.set_status("运行完成")
+        } else {
+            output_write(app, "[失败] 进程已退出，代码 " + _str(code))
+            problems_fill(app, g_runAll)   // 失败 ⇒ 错误行汇总到「问题」并切过去
+            app.set_status("运行失败（代码 " + _str(code) + "）")
+            app.bottomTabs.set_active(2)
+        }
+        app.editor.focus()
+    } else {
+        if code != 0 { output_write(app, "[退出码 " + _str(code) + "]") }
+        app.set_status("命令完成")
+        app.console.focus()
+    }
 }
 
 func run_poll(IdeApp app) {
     if not g_running { return }
+    run_drain(app)
 
-    // ① 正常结束：cmd 写完 .done（内容 = 退出码）
+    // ① 正常结束：bat 末尾把退出码写进 .done
     if files.exists(g_runDone) {
         int code = -1
         try { code = _int(strings.trim(files.read(g_runDone))) } catch e { code = -1 }
-        string out = ""
-        if files.exists(g_runLog) { out = strings.trim_end(files.read(g_runLog)) }
-        if out != "" { output_write(app, out) }
-        if code == 0 {
-            output_write(app, "[完成] 进程已退出，代码 0")
-            app.bottomTabs.set_active(1)     // 成功 ⇒ 停在「输出」
-        } else {
-            output_write(app, "[失败] 进程已退出，代码 " + _str(code))
-            problems_fill(app, out)          // 失败 ⇒ 错误行汇总到「问题」并切过去
-            app.bottomTabs.set_active(2)
-        }
-        // 子进程已自然结束，_kill 只做句柄/槽位回收（不回收的话每跑一次漏一个 spawn 槽位，
-        // 256 次之后 _spawn 会一直失败）
-        _kill(g_runHandle)
-        g_running = false
-        g_runHandle = -1
-        run_cleanup()
-        if code == 0 {
-            app.set_status("运行完成")
-        } else {
-            app.set_status("运行失败（代码 " + _str(code) + "）")
-        }
+        run_finish(app, code)
         return
     }
 
-    // ② 超时：收掉整棵进程树，把已产生的输出打出来
-    if _int(times.ms()) - g_runStart > RUN_TIMEOUT_MS {
+    // ② 空闲超时：**不是**总时长（交互式程序要能一直等），只看"多久没有任何动静"
+    if times.ms() - g_runLastOut > _float(RUN_IDLE_MS) {
+        run_drain(app)
+        output_write(app, "[运行超过 " + _str(RUN_IDLE_MS / 60000) + " 分钟没有任何输出，已终止]")
         _kill(g_runHandle)
-        if files.exists(g_runLog) {
-            string out = strings.trim_end(files.read(g_runLog))
-            if out != "" { output_write(app, out) }
-        }
-        output_write(app, "[运行超过 " + _str(RUN_TIMEOUT_MS / 1000) + " 秒，已终止]")
         g_running = false
         g_runHandle = -1
         run_cleanup()
         app.set_status("运行超时，已终止")
         return
     }
-
-    app.win.addTimerOnce(150, func() { run_poll(app) })
+    app.win.addTimerOnce(60, func() { run_poll(app) })
 }
 
 export func run(IdeApp app) {
@@ -285,45 +346,301 @@ export func run(IdeApp app) {
     g_runSeq = g_runSeq + 1
     string tag = "lenoide_run_" + _str(_pid()) + "_" + _str(g_runSeq)
     string tmp = _tmpdir()
-    g_runLog = dirs.join(tmp, tag + ".log")
     g_runDone = dirs.join(tmp, tag + ".done")
     g_runBat = dirs.join(tmp, tag + ".bat")
 
-    // .bat 里做重定向 + 落退出码：主线程只轮询文件，不等子进程
+    // .bat：只做"合并 stderr + 落退出码"两件事（输出本身走管道，不再重定向到文件）
     string bat = "@echo off\r\n"
-               + "\"" + _executable() + "\" \"" + path + "\" > \"" + g_runLog + "\" 2>&1\r\n"
+               + "\"" + _executable() + "\" \"" + path + "\" 2>&1\r\n"
                + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
     files.write(g_runBat, bat)
 
-    int h = _spawn("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    int h = _spawn_pipe("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
     if h <= 0 {
-        console_write(app, "[运行失败] 无法启动进程")
+        g_termHist = g_termHist + "[运行失败] 无法启动进程\n"
+        term_refresh(app)
         app.set_status("运行失败")
         run_cleanup()
         return
     }
     g_runHandle = h
     g_running = true
+    g_runIsFile = true
     g_runStart = times.ms()
-    output_write(app, "$ leno " + dirs.basename(path))
-    output_write(app, "[运行中] 正在编译并运行…")
-    app.bottomTabs.set_active(1)      // 运行开始自动切到「输出」
-    app.set_status("运行中…（运行 → 停止 可中止）")
-    app.win.addTimerOnce(150, func() { run_poll(app) })
+    g_runLastOut = g_runStart
+    g_runCR = ""
+    g_runAll = ""
+    term_cwd_set(app, dirs.dirname(path))    // 提示符跟着当前文件所在目录
+    term_echo_cmd(app, "leno \"" + dirs.basename(path) + "\"")
+    app.bottomTabs.set_active(0)      // 切到「终端」：输入输出同屏，光标就在提示符后
+    app.console.focus()
+    app.set_status("运行中…（程序要输入时直接在终端输入后回车）")
+    app.win.addTimerOnce(80, func() { run_poll(app) })
+}
+
+// ==================== 终端（一个可编辑文本 = 历史 + 当前输入行，VSCode 那种）====================
+// ★ 2026-12-06 二次改造（用户："怎么和 vscode 那种交互不一致"）：
+//   原来"上面只读历史 + 下面独立输入框"——和 VSCode 的终端根本不是一个东西。
+//   现在就是**一个多行 Edit**：`历史 + PS <目录>> ` 全在同一个文本里，光标停在最后一行末尾。
+//   · 历史区**只读**：on_change 一检测到"前缀被改动"就回滚（点击定位/undo 都被拦住）
+//   · 按回车（多行 Edit 会插一个 \n）⇒ on_change 看到尾行含换行 ⇒ 把第一行当命令提交
+//   · 提交后历史追加 `PS …> 命令`，末尾重新出现新的提示符
+//   · 程序输出、cd 后的提示符变化，都只是"重刷这段文本"
+string g_termHist = ""      // 已提交历史（含换行）
+string g_termCur = ""       // 当前输入行（提示符之后的部分）
+
+func term_cwd(IdeApp app): string {
+    if g_termCwd == "" { return dirs.cwd() }
+    return g_termCwd
+}
+
+// 路径太长 ⇒ 只保留尾部**完整目录段**（别切在单词中间，像 PowerShell 那样）
+func term_short(string d): string {
+    if d.len() <= 42 { return d }
+    int cut = d.len() - 34
+    int sep = -1
+    for cut : d.len() - 1 to i {
+        string c = d.slice(i, i)
+        if c == "\\" or c == "/" { sep = i; break }
+    }
+    if sep < 0 { return "…" + d.slice(d.len() - 34, d.len() - 1) }
+    return "…" + d.slice(sep, d.len() - 1)
+}
+
+func term_prompt(IdeApp app): string {
+    return "PS " + term_short(term_cwd(app)) + "> "
+}
+
+// 光标放回末尾（最后一行行末）+ 滚到底
+export func term_cursor_end(IdeApp app) {
+    var ls = app.console.get_text().split("\n")
+    int ln = ls.len() - 1
+    if ln < 0 { ln = 0 }
+    app.console.set_cursor(ln, ls[ln].len())
+    app.console.scroll_to_bottom()
+}
+
+// 重刷整个终端文本（历史 + 当前提示符行）
+func term_refresh(IdeApp app) {
+    // 历史太长 set_text 会越来越慢 ⇒ 只留尾部 300 行
+    var ls = g_termHist.split("\n")
+    if ls.len() > 400 {
+        string keep = ""
+        int from = ls.len() - 300
+        for from : ls.len() - 1 to i {
+            if i > from { keep = keep + "\n" }
+            keep = keep + ls[i]
+        }
+        g_termHist = keep
+    }
+    // ★ 2026-12-06：**运行中不显示 shell 提示符** —— 前台进程接管终端，
+    //   用户敲的字直接接在程序输出后面（`请输入一个数字12`），这才是真终端的样子。
+    string pre = if g_running then g_termHist else g_termHist + term_prompt(app)
+    app.console.set_text(pre + g_termCur)
+    term_cursor_end(app)
+}
+
+export func term_init(IdeApp app) {
+    g_termHist = "LenoIDE 0.1.0 —— 终端：输入命令回车执行；程序运行中则作为它的输入\n"
+    g_termCur = ""
+    term_refresh(app)
+}
+
+// 设置终端当前目录（打开工程 / 打开文件 / cd 都走这里）
+export func term_cwd_set(IdeApp app, string dir) {
+    g_termCwd = dirs.abspath(dir)
+    term_refresh(app)
+}
+
+// 往历史追加一行「提示符 + 命令」
+func term_echo_cmd(IdeApp app, string cmd) {
+    g_termHist = g_termHist + term_prompt(app) + cmd + "\n"
+    term_refresh(app)
+}
+
+// 终端行着色（挂给 console 的 set_highlighter）：只认 `PS …> 命令 …` 这种命令行，
+//   提示符青、命令名棕黄、引号参数棕红、`-x`/`/x` 选项深蓝；程序输出一律不碰（保持正文色）。
+//   ⚠ 下标是**码点**（Edit 的 highlighter 用 line[i] 逐码点扫描），`line[i]` 取出来的就是单字符。
+export func term_highlight(string line, int li): Array[HiSpan] {
+    Array[HiSpan] out = []
+    if not strings.starts_with(line, "PS ") { return out }
+    int gt = strings.find(line, "> ")
+    if gt < 0 { return out }
+    var sp = new HiSpan()
+    sp.start = 0
+    sp.end = gt + 2          // `PS …> ` 连尾随空格一起上色
+    sp.color = th.TERM_PROMPT
+    out.add(sp)
+
+    int i = gt + 2
+    int n = line.len()
+    bool first = true
+    while i < n {
+        string c = line[i]
+        if c == " " or c == "\t" { i = i + 1; continue }
+        int start = i
+        if c == "\"" {
+            // 引号参数：吃到闭合引号（不闭合就到行尾）
+            i = i + 1
+            while i < n and line[i] != "\"" { i = i + 1 }
+            if i < n { i = i + 1 }
+            var s1 = new HiSpan()
+            s1.start = start; s1.end = i; s1.color = th.TERM_STR
+            out.add(s1)
+        } else {
+            while i < n and line[i] != " " and line[i] != "\t" { i = i + 1 }
+            string w = line.slice(start, i - 1)
+            Color cw = 0                      // 0 = 不着色（走正文色）
+            if first {
+                cw = th.TERM_CMD
+            } eif strings.starts_with(w, "-") or strings.starts_with(w, "/") {
+                cw = th.TERM_OPT
+            }
+            if cw != 0 {
+                var s2 = new HiSpan()
+                s2.start = start; s2.end = i; s2.color = cw
+                out.add(s2)
+            }
+        }
+        first = false
+    }
+    return out
+}
+
+// 文本变了：只允许改最后一行；尾行出现换行 = 用户按了回车 ⇒ 提交
+export func term_change(IdeApp app) {
+    // 运行中末尾没有提示符（见 term_refresh）
+    string pre = if g_running then g_termHist else g_termHist + term_prompt(app)
+    string t = app.console.get_text()
+    if not strings.starts_with(t, pre) {
+        // 动了历史/提示符（点击定位后打字、undo、粘贴到别处）⇒ 回滚
+        app.console.set_text(pre + g_termCur)
+        term_cursor_end(app)
+        return
+    }
+    string tail = ""
+    if t.len() > pre.len() { tail = t.slice(pre.len(), t.len() - 1) }
+    if strings.has(tail, "\n") {
+        var parts = tail.split("\n")
+        string cmd = parts[0]
+        g_termCur = ""
+        if g_running and g_runHandle > 0 {
+            // 前台程序在跑：这一行就是它的输入，**不加提示符** —— 接在程序那半行提示后面，
+            //   然后换行（回车）；程序随后的输出自然落到下一行
+            g_termHist = g_termHist + cmd + "\n"
+            term_refresh(app)
+            _pipe_write(g_runHandle, cmd + "\r\n")
+            g_runLastOut = times.ms()
+            return
+        }
+        g_termHist = g_termHist + term_prompt(app) + cmd + "\n"
+        term_refresh(app)
+        if strings.trim(cmd) != "" { term_submit(app, cmd) }
+        return
+    }
+    g_termCur = tail
+}
+
+// 提交一行：前台有程序在跑 ⇒ 喂 stdin；否则当命令执行
+export func term_submit(IdeApp app, string raw) {
+    string line = strings.trim_end(raw)
+    if line == "" { return }
+
+    // ① 前台有程序 ⇒ 这一行是它的 stdin（真终端语义）
+    if g_running and g_runHandle > 0 {
+        _pipe_write(g_runHandle, line + "\r\n")
+        g_runLastOut = times.ms()
+        return
+    }
+
+    // ② 当命令执行（echo 已由 term_change 写进历史）
+    string low = line.to_lower()
+    if low == "clear" or low == "cls" {
+        g_termHist = ""
+        g_termCur = ""
+        term_refresh(app)
+        return
+    }
+    if low == "cd" {
+        g_termHist = g_termHist + term_cwd(app) + "\n"
+        term_refresh(app)
+        return
+    }
+    if strings.starts_with(low, "cd ") {
+        string p = strings.trim(line.slice(3, line.len() - 1))
+        if p.len() >= 2 and strings.starts_with(p, "\"") and strings.ends_with(p, "\"") {
+            p = p.slice(1, p.len() - 2)
+        }
+        bool absolute = p.len() >= 2 and p.slice(1, 1) == ":"
+        if strings.starts_with(p, "\\") or strings.starts_with(p, "/") { absolute = true }
+        string target = if absolute then p else dirs.join(term_cwd(app), p)
+        if dirs.exists(target) and dirs.is_dir(target) {
+            g_termCwd = dirs.abspath(target)
+            term_refresh(app)
+        } else {
+            g_termHist = g_termHist + "cd: 目录不存在: " + target + "\n"
+            term_refresh(app)
+        }
+        return
+    }
+    term_exec(app, line)
+}
+
+// 执行一条终端命令：`cmd /c` 包一层 bat（cd 到终端目录 + 合并 stderr + 落退出码）
+func term_exec(IdeApp app, string line) {
+    g_runSeq = g_runSeq + 1
+    string tag = "lenoide_term_" + _str(_pid()) + "_" + _str(g_runSeq)
+    string tmp = _tmpdir()
+    g_runDone = dirs.join(tmp, tag + ".done")
+    g_runBat = dirs.join(tmp, tag + ".bat")
+    string bat = "@echo off\r\n"
+               + "cd /d \"" + term_cwd(app) + "\"\r\n"
+               + line + " 2>&1\r\n"
+               + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
+    files.write(g_runBat, bat)
+
+    int h = _spawn_pipe("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    if h <= 0 {
+        g_termHist = g_termHist + "[无法启动命令]\n"
+        term_refresh(app)
+        run_cleanup()
+        return
+    }
+    g_runHandle = h
+    g_running = true
+    g_runIsFile = false
+    g_runStart = times.ms()
+    g_runLastOut = g_runStart
+    g_runCR = ""
+    g_runAll = ""
+    app.set_status("命令运行中…（终端 → 停止 可中止）")
+    app.win.addTimerOnce(60, func() { run_poll(app) })
+}
+
+// 兼容旧调用点：直接把一行写进前台程序的 stdin（终端文本里也留一行）
+export func stdin_write(IdeApp app, string text) {
+    if not g_running or g_runHandle <= 0 {
+        app.set_status("没有正在运行的程序")
+        return
+    }
+    g_termHist = g_termHist + text + "\n"
+    term_refresh(app)
+    _pipe_write(g_runHandle, text + "\r\n")
+    g_runLastOut = times.ms()
 }
 
 // 停止当前运行（收掉整棵进程树，含 cmd + leno + 被运行的程序）
 export func stop(IdeApp app) {
     if not g_running { app.set_status("没有正在运行的程序"); return }
+    run_drain(app)
     _kill(g_runHandle)
-    if files.exists(g_runLog) {
-        string out = strings.trim_end(files.read(g_runLog))
-        if out != "" { output_write(app, out) }
-    }
-    output_write(app, "[已停止]")
-    g_running = false
+    g_running = false            // 先落状态，下面的刷新才会带上提示符
     g_runHandle = -1
     run_cleanup()
+    if g_termHist != "" and not strings.ends_with(g_termHist, "\n") { g_termHist = g_termHist + "\n" }
+    g_termCur = ""
+    run_echo(app, "[已停止]\n")
+    app.editor.focus()
     app.set_status("已停止运行")
 }
 

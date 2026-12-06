@@ -25,7 +25,7 @@ export struct IdeApp {
     Array[bool] tabDirty            // 与 tabNames 平行：有未保存修改（标签标题带 •，关闭时确认）
     Array[bool] tabText             // 与 tabNames 平行：true=文本（可保存/运行），false=图片/二进制预览页
     Array[bool] tabCrlf             // 与 tabNames 平行：原文件是 CRLF 行尾（保存时写回 CRLF，不擅自改成 LF）
-    Edit console
+    Edit console                   // 终端（历史 + 当前输入行在同一个多行 Edit 里，见 app_actions）
     TabControl bottomTabs           // 底部面板的页签：终端 / 输出 / 问题
     Edit outputEdit                 // 运行、构建日志
     // ★ 2026-12-06：问题面板改成**树**（按文件分组、每条带图标与行列尾注、点一下跳转），

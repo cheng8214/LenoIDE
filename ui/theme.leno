@@ -39,6 +39,12 @@ export const CODE_FONT   = "C:\\Windows\\Fonts\\msyh.ttc"
 const ICON_DIR = "D:\\CLeno\\LenoIDE\\assets\\icons\\"
 export func icon_path(string name): string { return ICON_DIR + name + ".png" }
 
+// 终端里的命令行着色（浅色主题，取 VSCode Light+ 对应色；只上文字色，不动背景）
+export const TERM_PROMPT  = #267F99FF     // `PS …>` 提示符（青）
+export const TERM_CMD     = #795E26FF     // 命令名（棕黄，和代码里的函数色一致）
+export const TERM_STR     = #A31515FF     // 带引号的参数（棕红）
+export const TERM_OPT     = #001080FF     // `-x` / `/x` 选项（深蓝）
+
 export const ICON_FG     = #4B5563FF      // 常规图标
 export const ICON_MUTED  = #9CA3AFFF      // 次要图标
 export const ICON_ACTIVE = #1F2937FF      // 选中图标
