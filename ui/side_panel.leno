@@ -9,22 +9,34 @@ use ctx.IdeApp
 import "../data/widget_tree.leno" as wt
 import "theme.leno" as th
 
-// 控件树里点一个节点 ⇒ 光标跳到源码那一行（与问题面板同口径）
+// 控件树里点一个节点 ⇒ 下方属性区显示详情，同时光标跳到源码那一行
 func goto_widget(IdeApp app, int id) {
     Dict d = app.sideTree.get_data(id)
     if _str(d.get("kind", "")) != "widget" { return }
     int line = _int(d.get("line", 0))
+    string typ = _str(d.get("type", ""))
+    string name = _str(d.get("name", ""))
+    string props = _str(d.get("props", ""))
+    // 属性区：首行是身份，下面逐行列常见属性；源码里没写的就不显示
+    string head = typ + " · " + name + " · 行 " + _str(line + 1)
+    app.sideProps.set_text_color(th.TEXT)
+    if props == "" {
+        app.sideProps.set_text(head + "\n（源码里没有常见属性）")
+    } else {
+        app.sideProps.set_text(head + "\n" + props)
+    }
     app.editor.set_cursor(line, 0)
     app.editor.scroll_to_line(line)
     // 键盘现在只投焦点控件：点树后必须把焦点交还编辑器，否则接着打字没反应
     app.win.focus_widget(app.editor)
-    app.set_status("控件树：" + _str(d.get("type", "")) + " "
-                   + _str(d.get("name", "")) + "（行 " + _str(line + 1) + "）")
+    app.set_status("控件树：" + typ + " " + name + "（行 " + _str(line + 1) + "）")
 }
 
 // 重新扫描当前文本标签 ⇒ 刷新右侧控件树（切标签 / 保存 / 手动刷新时调）
 export func refresh_widget_tree(IdeApp app) {
     app.sideTitle.set_text("控件树")
+    app.sideProps.set_text_color(th.MUTED)
+    app.sideProps.set_text("选择一个控件查看属性")
     if app.activeTab < 0 or app.activeTab >= app.tabNames.len() {
         app.sideTree.set_placeholder("还没有工程")
         app.sideTree.set_items([])
@@ -39,7 +51,7 @@ export func refresh_widget_tree(IdeApp app) {
     }
     Array[Dict] items = wt.build_items(app.editor.get_text())
     if items.len() == 0 {
-        app.sideTree.set_placeholder("当前文件没有控件（v1 只列已赋值的 createXxx）")
+        app.sideTree.set_placeholder("当前文件没有控件（未找到 createXxx）")
     } else {
         app.sideTree.set_placeholder("")
     }
@@ -99,6 +111,17 @@ export func build_side(IdeApp app): TabControl {
     })
     propPage.add(app.sideTree, {grow: 1, shrink: 1, align: 3})
     app.sideTree.on_click(func(int id) { goto_widget(app, id) })
+
+    // 树下方：选中控件的属性（只读多行；固定高度，避免把树挤没）
+    var propWrap = SDL3.createVBox({pad_x: 10, pad_y: 6, spacing: 0})
+    app.sideProps = SDL3.createLabel({
+        text: "选择一个控件查看属性",
+        font_size: 12.0,
+        text_color: th.MUTED,
+        wrap: true
+    })
+    propWrap.add(app.sideProps, {grow: 1, shrink: 1, align: 3})
+    propPage.add(propWrap, {basis: 130, shrink: 0, align: 3})
     tabs.setPageLayout(0, propPage)
 
     // ==================== 页 1：引用（查找引用结果）====================

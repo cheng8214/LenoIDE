@@ -61,7 +61,7 @@ ui/
   status_bar.leno        状态栏
 data/
   tree.leno             资源树（从真实目录生成；深度 4 层 / 最多 1200 项）
-  widget_tree.leno      控件树解析（扫当前源码的 createXxx + parent.add 关系）
+  widget_tree.leno      控件树解析（createXxx / 内联控件 + 挂载关系 + 属性提取）
   project.leno          leno.toml 最小解析（name/version/entry/requires）
 assets/icons/            工程自带图标（tools/gen_icons.py 生成）
 assets/syntax/leno.json  高亮配置：extensions（哪些文件高亮）+ 关键字/类型/函数名/注释/引号
@@ -93,10 +93,14 @@ TitleBar（菜单嵌入）
   （变量名取 `=` 左边最后一个标识符，`app.outer` ⇒ `outer`）
 - 识别挂载：`parent.add(child, …)` / `setPageLayout(n, child)` / `setLayout*` / `set_body` /
   `setRoot*` / `set_content` / `set_first` / `set_second` / `add_at`
-- 行尾灰色徽标 = 源码行号；悬停显示节点名与行号；点节点 ⇒ 编辑器跳到该行并交还键盘焦点
+- 行尾灰色徽标 = 源码行号；悬停显示节点名与行号；点节点 ⇒ 编辑器跳到该行并交还键盘焦点，
+  同时树下方属性区显示「类型 · 名称 · 行号 + 常用属性」
 - 标签右侧的 `text` / `title` / `placeholder`（支持 opts 跨多行）会跟显示在类型名后
+- **内联控件**（`root.add(SDL3.createLabel({…}))`，不赋值）也列出，显示为 `(内联)`，
+  父节点取同一行左侧最近的 `.add` / `setXxx` 接收者
+- 属性区只读展示 `text/title/placeholder/x/y/w/h/align/font_size/bg_color/border_color/radius`
 - 刷新时机：打开 / 切换 / 关闭标签、保存、标题右侧刷新按钮
-- v1 限制：只列**本文件内已赋值**的控件；内联 `createXxx`（不赋值）与跨文件挂载暂不列
+- 当前限制：只解析当前文件（跨文件挂载暂不列）；属性区只读，编辑写回源码待做
 
 ## 新建工程
 

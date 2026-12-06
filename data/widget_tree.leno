@@ -6,10 +6,13 @@
 //     （`app.outer` ⇒ `outer`，与 `.add` 调用里的父名口径一致）
 //   · 识别挂载：`parent.add(child, …)` / `setPageLayout(n, child)` / `setLayout*` /
 //     `set_body` / `setRoot*` / `set_content` / `set_first` / `set_second` / `add_at`
-//   · 只认**本文件内已赋值**的控件；内联 createXxx（不赋值）暂不列（v1 限制）
+//   · ★ 2026-12-06 v2：内联 createXxx（不赋值、直接塞进 .add/setXxx）也列出来，
+//     名字显示 "(内联)"，父节点取同一行左侧最近一次 .add/setXxx 的接收者；
+//     同时从调用参数里提取常用属性（text/x/y/w/h…），供右侧属性区只读展示
 //   · 父子成环（a.add(b); b.add(a)）直接跳过第二次挂载，保证树一定能画出来
 //
 // 为什么放 data/：解析只碰文本，不创建控件；ui/side_panel 只负责把结果塞进 TreeView。
+import strings
 const int WT_MAX_DEPTH = 64
 
 // 源码里的一个控件节点（parent = -1 ⇒ 根；否则是 nodes 下标）
@@ -17,6 +20,8 @@ struct WNode {
     string name = ""
     string type = ""
     string extra = ""        // opts 里的 text/title/placeholder（带引号，便于直观看）
+    string props = ""        // 常用属性（多行 "x = 0\ntext = \"…\""），给属性区展示
+    string hint = ""         // 内联控件的父变量名（全部节点建完后解析成 parent 下标）
     int line = 0             // 0-based 行号
     int parent = -1
 }
@@ -144,6 +149,54 @@ func _opt_text(string s, int from): string {
     return s.slice(q, e)                         // 含引号
 }
 
+// 取 `key: value` 里的 value（字符串保留引号；数字/颜色等到 , } ) 为止）。
+// 要求 key 左边不是标识符字符、右边紧跟 ':'（避免 text 命中 text_color）。
+func _opt_value(string s, string key): string {
+    int n = s.len()
+    int kl = key.len()
+    int i = 0
+    while i + kl + 1 <= n {
+        if s.slice(i, i + kl - 1) == key {
+            int after = i + kl
+            bool leftOk = i == 0 or not _is_ident(s[i - 1])
+            if leftOk and after < n and s[after] == ":" {
+                int q = after + 1
+                while q < n and (s[q] == " " or s[q] == "\t") { q = q + 1 }
+                if q >= n { return "" }
+                if s[q] == "\"" {
+                    int e = q + 1
+                    while e < n and s[e] != "\"" { e = e + 1 }
+                    if e < n { return s.slice(q, e) }     // 含引号
+                    return s.slice(q, n - 1)
+                }
+                int e = q
+                while e < n {
+                    string c = s[e]
+                    if c == "," or c == "}" or c == ")" { break }
+                    e = e + 1
+                }
+                int last = e - 1
+                while last >= q and (s[last] == " " or s[last] == "\t") { last = last - 1 }
+                return _ident_from(s, q, last + 1)
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// 一次调用的属性摘要（多行文本）；顺序固定，只列出现的键
+func _props(string span): string {
+    Array[string] keys = ["text", "title", "placeholder", "x", "y", "w", "h",
+                          "align", "font_size", "bg_color", "border_color", "radius"]
+    Array[string] out = []
+    for keys to key {
+        string v = _opt_value(span, key)
+        if v != "" { out.add(key + " = " + v) }
+    }
+    return strings.join(out, "\n")
+}
+
 // 把一次调用（可能跨多行）拼成一段文本：从 openPos 的左括号起配平括号，最多看 20 行。
 //   用途：opts 常写成多行（`createLabel({\n text: "…"`）⇒ 只在同一行找 text 会漏。
 func _call_span(Array[string] lines, int li, int openPos): string {
@@ -235,6 +288,32 @@ func _scan_links(string s, Array[WNode] nodes, Dict[string, int] idx) {
     }
 }
 
+// 内联控件（不赋值）的父：createXxx 左边最近一次 `.add(` / `.setXxx(` 的接收者。
+//   只认同行——内联写法几乎都在一行里；跨行留给后续版本。
+func _inline_parent(string s, int callPos): string {
+    Array[string] methods = ["setLayoutPadded", "setPageLayout", "setLayout",
+                             "set_body", "setRootAt", "setRoot", "set_content",
+                             "set_first", "set_second", "add_at", "add"]
+    string best = ""
+    int bestPos = -1
+    int n = s.len()
+    int i = 0
+    while i < callPos {
+        if s[i] != "." { i = i + 1; continue }
+        for methods to m {
+            int ml = m.len()
+            if i + ml + 1 < n and s.slice(i + 1, i + ml) == m and s[i + ml + 1] == "(" {
+                var pr = _ident_left(s, i)
+                string pname = _ident_from(s, pr[0], pr[1])
+                if pname != "" and i > bestPos { best = pname; bestPos = i }
+                break
+            }
+        }
+        i = i + 1
+    }
+    return best
+}
+
 // ==================== 输出 ====================
 
 func _items(Array[WNode] nodes, int parent, int depth): Array[Dict] {
@@ -251,7 +330,8 @@ func _items(Array[WNode] nodes, int parent, int depth): Array[Dict] {
             "tip": nodes[i].name + " · 行 " + _str(nodes[i].line + 1),
             "expanded": true,
             "data": {"kind": "widget", "name": nodes[i].name,
-                     "type": nodes[i].type, "line": nodes[i].line}
+                     "type": nodes[i].type, "line": nodes[i].line,
+                     "props": nodes[i].props}
         }
         var kids = _items(nodes, i, depth + 1)
         if kids.len() > 0 { d.set("children", kids) }
@@ -271,15 +351,30 @@ export func build_items(string text): Array[Dict] {
         var c = _find_call(ln)
         if c.len() >= 4 {
             string typ = ln.slice(c[1], c[2] - 1)
-            string name = _assign_name(ln, c[0])
-            if typ != "" and name != "" {
+            if typ != "" {
                 string span = _call_span(lines, li, c[3])
+                string name = _assign_name(ln, c[0])
+                string hint = ""
+                if name == "" {
+                    // 内联控件：自己不赋值，父名靠左侧 .add / setXxx 推断
+                    name = "(内联)"
+                    hint = _inline_parent(ln, c[0])
+                }
                 nodes.add(new WNode(name = name, type = typ,
-                                    extra = _opt_text(span, c[0]), line = li))
-                idx.set(name, nodes.len() - 1)
+                                    extra = _opt_text(span, c[0]),
+                                    props = _props(span),
+                                    hint = hint, line = li))
+                if hint == "" { idx.set(name, nodes.len() - 1) }
             }
         }
         li = li + 1
+    }
+
+    // 内联控件的父可能写在后面 ⇒ 全部建完再解析 hint（只连已存在的父）
+    for nodes.len() to i {
+        if nodes[i].hint == "" { continue }
+        int pidx = idx.get(nodes[i].hint, -1)
+        if pidx >= 0 { _link(nodes, pidx, i) }
     }
 
     for lines to ln { _scan_links(ln, nodes, idx) }
