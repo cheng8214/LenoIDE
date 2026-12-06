@@ -15,6 +15,13 @@ import "../lsp/client.leno" as lsp
 import dirs
 import strings
 
+// 编辑后钩子（由应用注入；默认空实现 ⇒ 老行为不变）。
+//   为什么不直接 import app_actions：它已经 import 本模块，反向 import 会成环。
+//   LenoIDE 用它挂"输入时自动补全"。
+var g_onEdited = func(IdeApp app, int tab) { }
+
+export func on_edited(func(IdeApp, int):void cb) { g_onEdited = cb }
+
 export func build_editor(IdeApp app): TabControl {
     app.tabs = SDL3.createTabControl({
         tabs: [],
@@ -262,6 +269,8 @@ export func mark_dirty(IdeApp app, Edit ed) {
             // ★ 2026-12-06：**未保存也跑诊断**（lsp.schedule 内部 800ms 防抖，一轮击键只拉起一次；
             //   check 取的是编辑器内存文本，不是磁盘旧内容）
             if i < app.tabPaths.len() { lsp.schedule(app, app.tabPaths[i]) }
+            // 输入时自动补全（钩子默认空实现；应用注入后才生效）
+            g_onEdited(app, i)
             return
         }
     }

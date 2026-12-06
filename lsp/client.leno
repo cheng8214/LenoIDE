@@ -274,8 +274,62 @@ func ensure_session(IdeApp app, string path): bool {
     return true
 }
 
+// ==================== 补全请求（★ 2026-12-06）====================
+// LSP 是请求/响应：发 textDocument/completion 带自增 id，读循环里按 id 匹配响应。
+// 同时只挂一个补全请求（用户每按一次 Ctrl+Space / 每输入一个字符发一次，后到覆盖先到）。
+int g_reqId = 100
+int g_compId = -1
+var g_compCb = func(Array[Dict] items) { }
+
+export func request_completion(IdeApp app, string path, int line, int col,
+                               func(Array[Dict]):void cb) {
+    if path == "" or not available() { return }
+    if not ensure_session(app, path) { return }
+    ensure_doc(app, path, false)          // 确保服务端有这个文档（未发送过就发 didOpen）
+    g_reqId = g_reqId + 1
+    g_compId = g_reqId
+    g_compCb = cb
+    Dict m = {
+        "jsonrpc": "2.0",
+        "id": g_compId,
+        "method": "textDocument/completion",
+        "params": {
+            "textDocument": {"uri": to_uri(path)},
+            "position": {"line": line, "character": col}
+        }
+    }
+    send_json(m)
+}
+
 // 一帧正文 → 若是 publishDiagnostics 就更新 g_diags（返回 true 表示有更新）
 func handle_frame(string f): bool {
+    // ① 补全响应：带我们发的 id 才认（publishDiagnostics 是通知、没有 id）
+    if g_compId > 0 and strings.has(f, "\"id\"") {
+        var cj = null
+        try { cj = jsons.decode(f) } catch e { return false }
+        if cj is Dict {
+            Dict cd = cj as Dict
+            if _int(cd.get("id", -1)) == g_compId {
+                Array[Dict] items = []
+                var res = cd.get("result", null)
+                if res is Array {
+                    // 直接是 CompletionItem[]
+                    for res to it { if it is Dict { items.add(it as Dict) } }
+                } eif res is Dict {
+                    // 或 { items: [...] }
+                    var arr = (res as Dict).get("items", null)
+                    if arr is Array {
+                        for arr to it2 { if it2 is Dict { items.add(it2 as Dict) } }
+                    }
+                }
+                g_compId = -1
+                var cb = g_compCb
+                g_compCb = func(Array[Dict] items2) { }
+                cb(items)
+                return false
+            }
+        }
+    }
     if not strings.has(f, "publishDiagnostics") { return false }
     var j = null
     try { j = jsons.decode(f) } catch e { return false }

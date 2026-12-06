@@ -1,7 +1,7 @@
 // app/app_actions.leno —— 菜单 / 工具栏 / 树节点的动作
 // 只改状态、不建控件。
 import "SDL3" as SDL3
-use SDL3.(HiSpan, Color)
+use SDL3.(HiSpan, Color, CompletionItem)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "new_project.leno" as newproj
@@ -12,6 +12,7 @@ import "../ui/editor.leno" as editor
 import "../data/tree.leno" as tree
 import "find.leno" as find
 import "../lsp/client.leno" as lsp
+import "settings.leno" as settings
 import "../ui/theme.leno" as th
 import dirs
 import files
@@ -149,10 +150,12 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "about" { about.show_about(app); return }
     if id == "project_props" { props.show_props(app, g_projectRoot); return }
     if id == "project_clean" { clean_cache(app); return }
+    // ⚠ 这些开关都即时落盘（settings.save）：重启后保持上次的选择
     if id == "panel_explorer" {
         app.showExplorer = not app.showExplorer
         app.outer.set_first_visible(app.showExplorer)
         sync_menu_checks(app)
+        settings.save(app)
         app.set_status(if app.showExplorer then "显示 工程资源管理器" else "隐藏 工程资源管理器")
         return
     }
@@ -160,6 +163,7 @@ export func menu(IdeApp app, string menuName, string id) {
         app.showInspector = not app.showInspector
         app.inner.set_second_visible(app.showInspector)
         sync_menu_checks(app)
+        settings.save(app)
         app.set_status(if app.showInspector then "显示 属性面板" else "隐藏 属性面板")
         return
     }
@@ -168,6 +172,7 @@ export func menu(IdeApp app, string menuName, string id) {
         app.colorSwatches = not app.colorSwatches
         for app.editors to ed { ed.set_color_swatches(app.colorSwatches) }
         sync_menu_checks(app)
+        settings.save(app)
         app.set_status(if app.colorSwatches then "颜色色块已开启" else "颜色色块已关闭")
         return
     }
@@ -175,6 +180,7 @@ export func menu(IdeApp app, string menuName, string id) {
         app.wordWrap = not app.wordWrap
         for app.editors to ed { ed.set_word_wrap(app.wordWrap) }
         sync_menu_checks(app)
+        settings.save(app)
         app.set_status(if app.wordWrap then "自动换行已开启" else "自动换行已关闭")
         return
     }
@@ -182,6 +188,7 @@ export func menu(IdeApp app, string menuName, string id) {
         app.indentGuides = not app.indentGuides
         for app.editors to ed { ed.set_indent_guides(app.indentGuides) }
         sync_menu_checks(app)
+        settings.save(app)
         app.set_status(if app.indentGuides then "缩进参考线已开启" else "缩进参考线已关闭")
         return
     }
@@ -189,6 +196,7 @@ export func menu(IdeApp app, string menuName, string id) {
         app.curLine = not app.curLine
         for app.editors to ed { ed.set_current_line(app.curLine) }
         sync_menu_checks(app)
+        settings.save(app)
         app.set_status(if app.curLine then "当前行高亮已开启" else "当前行高亮已关闭")
         return
     }
@@ -220,6 +228,161 @@ int g_runSeq = 0
 const int RUN_IDLE_MS = 120000
 
 export func is_running(): bool { return g_running }
+
+// ==================== 代码补全（★ 2026-12-06）====================
+// 流程：Ctrl+Space → 取光标行列 + "正在输入的词"长度 → LSP `textDocument/completion`
+//       → 结果塞进**编辑器内建**的候选弹层（↑↓ 选、Enter/Tab 接受、Esc 关）
+//       → 接受回调里用 insertText 替换掉那个词。
+// 为什么弹层做进 Edit：键盘是广播的，"列表浮层 + 焦点在编辑器"要靠额外机制；
+// 而且候选框必须贴着光标画，只有 Edit 知道自己光标的屏幕坐标。
+int g_compPrefix = 0        // 光标前正在输入的词长度（接受补全时替换它）
+
+// 候选排序权重：函数/方法/字段/变量在前，关键字垫底
+//   （否则敲 `pr` 时排第一的是关键字 `pri` —— 服务端按 priority 排，关键字权重最高）
+func kind_rank(int k): int {
+    if k == 3 { return 0 }              // 函数
+    if k == 2 { return 1 }              // 方法
+    if k == 5 { return 2 }              // 字段
+    if k == 6 or k == 12 { return 3 }   // 变量 / 值
+    if k == 22 or k == 23 { return 4 }  // 结构体 / 成员
+    if k == 8 or k == 9 { return 5 }    // 模块
+    if k == 14 { return 9 }             // 关键字
+    return 6
+}
+
+// 稳定插入排序（同权重保持服务端顺序）
+func sort_by_kind(Array[CompletionItem] a) {
+    for 1 : a.len() - 1 to i {
+        var cur = a[i]
+        int r2 = kind_rank(cur.kind)
+        int j = i - 1
+        while j >= 0 and kind_rank(a[j].kind) > r2 {
+            a[j + 1] = a[j]
+            j = j - 1
+        }
+        a[j + 1] = cur
+    }
+}
+
+func is_word_char(string c): bool {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+        or (c >= "0" and c <= "9") or c == "_"
+}
+
+// 光标前"正在输入的词"长度（最多 64，够用且防越界）
+func word_prefix_len(string ln, int col): int {
+    int n = 0
+    int i = col - 1
+    while i >= 0 and n < 64 {
+        if not is_word_char(ln[i]) { break }
+        n = n + 1
+        i = i - 1
+    }
+    return n
+}
+
+// ==================== 输入时自动补全（★ 2026-12-06）====================
+// 触发：编辑后**停手 120ms**（防抖）⇒ 光标前是 ≥2 个字符的词、或刚打了 `.` 就请求候选。
+//   `Ctrl+Space` 仍可手动拉（那时前缀可以为空，拉全量）。
+bool g_autoPending = false
+float g_autoLast = 0.0
+const float AUTO_IDLE_MS = 120.0
+
+func auto_tick(IdeApp app) {
+    app.win.addTimerOnce(60, func() {
+        if times.ms() - g_autoLast < AUTO_IDLE_MS { auto_tick(app); return }
+        g_autoPending = false
+        if not editor.is_text_tab(app) { return }
+        var ed = app.editor
+        int line = ed.get_cursor_line()
+        int col = ed.get_cursor_col()
+        string ln = ed.get_line(line)
+        int n = word_prefix_len(ln, col)
+        // "刚打了 ." 要看**词起点前面**那个字符：`io.` 时 n=0、`io.p` 时 n=1，
+        //   两种情况都该继续给成员补全（只看光标前一个字符的话，`io.p` 会被误判成"太短"而关掉）
+        bool afterDot = n < col and ln.slice(col - n - 1, col - n - 1) == "."
+        if n < 2 and not afterDot {
+            ed.close_completion()        // 太短 / 不在词里 ⇒ 收掉弹层（打字中途别闪）
+            return
+        }
+        complete(app)
+    })
+}
+
+// 由 editor 的"编辑后钩子"调进来（见 ui/editor.leno 的 on_edited）
+export func autocomplete(IdeApp app) {
+    if not lsp.available() { return }
+    g_autoLast = times.ms()
+    if g_autoPending { return }
+    g_autoPending = true
+    auto_tick(app)
+}
+
+// 把应用侧的钩子装上（layout.build 里调一次）
+export func install_hooks(IdeApp app) {
+    editor.on_edited(func(IdeApp a, int tab) { autocomplete(a) })
+}
+
+export func complete(IdeApp app) {
+    if not editor.is_text_tab(app) { return }
+    string path = editor.active_path(app)
+    if path == "" { return }
+    var ed = app.editor
+    // ★ 每个文件标签是**各自的 Edit 实例**（`app.editor` 会随标签切换）。
+    //   接受回调必须挂在"当前这个"实例上 —— 只在 layout.build 里挂一次的话，
+    //   打开文件后换成了新实例 ⇒ 弹层能弹、回车却不插入（实测）。
+    ed.on_completion_pick(func(CompletionItem it2) { apply_completion(app, it2) })
+    int line = ed.get_cursor_line()
+    int col = ed.get_cursor_col()
+    string ln = ed.get_line(line)
+    g_compPrefix = word_prefix_len(ln, col)
+    // 已输入的前缀（小写）：服务端目前会返回全量候选，这里按"前缀匹配优先 / 包含次之"再过滤一遍，
+    // 否则敲 `pr` 时排在最前的是关键字 `alias`（priority 更高但根本不相关）
+    string pre = ""
+    if g_compPrefix > 0 { pre = ln.slice(col - g_compPrefix, col - 1).to_lower() }
+    lsp.request_completion(app, path, line, col, func(Array[Dict] items) {
+        Array[CompletionItem] starts = []
+        Array[CompletionItem] conts = []
+        for items to it {
+            string label = _str(it.get("label", ""))
+            if label == "" { continue }
+            string ll = label.to_lower()
+            bool isStart = (pre == "") or strings.starts_with(ll, pre)
+            bool isCont = strings.has(ll, pre)
+            if not isStart and not isCont { continue }
+            var ci = new CompletionItem()
+            ci.label = label
+            string ins = _str(it.get("insertText", ""))
+            ci.insertText = if ins != "" then ins else label
+            ci.detail = _str(it.get("detail", ""))
+            ci.kind = _int(it.get("kind", 1))
+            if isStart { starts.add(ci) } else { conts.add(ci) }
+        }
+        sort_by_kind(starts)
+        sort_by_kind(conts)
+        Array[CompletionItem] cs = []
+        for starts to s2 { cs.add(s2) }
+        for conts to c2 {
+            if cs.len() >= 200 { break }
+            cs.add(c2)
+        }
+        // 自动触发时"没匹配"是常态（每敲一个字都可能没有）⇒ 不刷状态栏，只把弹层收掉
+        ed.set_completion_items(cs)
+    })
+}
+
+// 接受补全项：用 insertText 替换光标前那个词
+export func apply_completion(IdeApp app, CompletionItem it) {
+    var ed = app.editor
+    string text = if it.insertText != "" then it.insertText else it.label
+    int line = ed.get_cursor_line()
+    int col = ed.get_cursor_col()
+    int n = g_compPrefix
+    if n > col { n = col }
+    if n > 0 { ed.select_range(line, col - n, line, col) }
+    ed.insert_text(text)
+    app.set_status("补全：" + it.label)
+}
 
 // 键盘焦点在"编辑器 / 终端"之间切换。
 //   ⚠ 两个坑（都实测过）：
@@ -803,12 +966,15 @@ export func open_node(IdeApp app, string name, int children) {
 }
 
 export func reset_layout(IdeApp app) {
-    app.outer.set_ratio(0.20)
-    app.inner.set_ratio(0.80)
-    app.mid.set_ratio(0.78)
+    // 恢复出厂：默认值写回 app 字段并落盘（否则下次启动又变成重置前的样子）
+    settings.reset(app)
+    var st = settings.get()
+    app.outer.set_ratio(st.rOuter)
+    app.inner.set_ratio(st.rInner)
+    app.mid.set_ratio(st.rMid)
     // 重置布局顺带把被隐藏的侧栏恢复（不然"重置"之后还是空的）
-    if not app.showExplorer { app.showExplorer = true; app.outer.set_first_visible(true) }
-    if not app.showInspector { app.showInspector = true; app.inner.set_second_visible(true) }
+    app.outer.set_first_visible(app.showExplorer)
+    app.inner.set_second_visible(app.showInspector)
     sync_menu_checks(app)
     app.set_status("布局已重置")
 }

@@ -12,6 +12,7 @@ import "app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "app/app_layout.leno" as layout
 import "app/app_actions.leno" as act
+import "app/settings.leno" as settings
 import "app/find.leno" as find
 import "ui/theme.leno" as th
 
@@ -20,10 +21,14 @@ main() {
     // 浅色主题必须在建控件之前设：菜单 / 标题栏 / 输入框都在构造时读主题
     SDL3.setTheme(SDL3.lightTheme())
 
+    // 持久化选项：**建窗口之前**读，窗口尺寸才能恢复
+    settings.load()
+    var st = settings.get()
+
     var app = new IdeApp()
     app.win = SDL3.createWindow({
         title: "LenoIDE",
-        w: 1440, h: 900,
+        w: st.winW, h: st.winH,
         flags: WindowFlag.RESIZABLE
     })
     if not app.win.ok {
@@ -43,6 +48,8 @@ main() {
     app.win.addShortcut("Ctrl+G", func() { find.show_goto(app) })
     app.win.addShortcut("F3", func() { find.do_find_next(app) })
     app.win.addShortcut("F5", func() { act.run(app) })
+    // 代码补全：Ctrl+Space 拉候选（弹层在编辑器内，↑↓ 选、Enter/Tab 接受、Esc 关）
+    app.win.addShortcut("Ctrl+Space", func() { act.complete(app) })
 
     var shot = _env("IDE_SHOT")
     if shot == null { shot = "" }
@@ -84,6 +91,9 @@ main() {
         },
         func(Renderer r) { r.clearColor(th.BG) }
     )
+
+    // 退出前落盘一次：捕捉拖动 splitter / 切页签 / 改窗口大小这些"没有回调"的变化
+    settings.save(app)
 
     SDL3.ttfQuit()
 }

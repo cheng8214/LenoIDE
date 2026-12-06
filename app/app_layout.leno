@@ -8,9 +8,11 @@
 // │                 center(V Splitter): 编辑区 | 底部控制台
 // └── statusBar
 import "SDL3" as SDL3
-use SDL3.(VBox, Splitter)
+use SDL3.(VBox, Splitter, CompletionItem)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
+import "app_actions.leno" as act
+import "settings.leno" as settings
 import "../ui/title_bar.leno" as titlebar
 import "../ui/toolbar.leno" as toolbar
 import "../ui/activity_bar.leno" as activity
@@ -21,24 +23,34 @@ import "../ui/side_panel.leno" as side
 import "../ui/status_bar.leno" as statusbar
 
 export func build(IdeApp app) {
+    // ★ 2026-12-06：先把**持久化的选项**灌进 app 字段（编辑器/面板创建时就按它初始化），
+    //   否则每次启动都回到默认值（用户：选项不该每次重启归 0）。
+    settings.apply_to_app(app)
+    var st = settings.get()
+
     titlebar.build_title(app)
     float titleH = app.title.get_h()
 
     var root = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     root.add(toolbar.build_toolbar(app), {basis: 44, shrink: 0, align: 3})
 
-    // 中间：编辑区 / 底部控制台（纵向 splitter，默认编辑区占 0.78）
+    // 中间：编辑区 / 底部控制台（纵向 splitter；比例来自持久化设置）
     app.mid = SDL3.createSplitter({
-        orientation: 1, ratio: 0.78,
+        orientation: 1, ratio: st.rMid,
         min_first: 240, min_second: 120,
         sep_width: 2, hit_pad: 3
     })
     app.mid.set_first(editor.build_editor(app))
     app.mid.set_second(console.build_console(app))
 
-    // 内栏：中间 | 右侧预留
+    // 补全候选的"接受"回调：弹层回车/Tab 后由 Edit 调回来，我们负责替换光标前那个词
+    app.editor.on_completion_pick(func(CompletionItem it) { act.apply_completion(app, it) })
+    // 输入时自动补全：把钩子挂到编辑器的"编辑后"事件上（默认空实现，这里才真正启用）
+    act.install_hooks(app)
+
+    // 内栏：中间 | 右侧属性面板
     app.inner = SDL3.createSplitter({
-        orientation: 0, ratio: 0.80,
+        orientation: 0, ratio: st.rInner,
         min_first: 480, min_second: 200,
         sep_width: 2, hit_pad: 3
     })
@@ -47,7 +59,7 @@ export func build(IdeApp app) {
 
     // 外栏：左侧资源管理器 | 内栏
     app.outer = SDL3.createSplitter({
-        orientation: 0, ratio: 0.20,
+        orientation: 0, ratio: st.rOuter,
         min_first: 180, min_second: 420,
         sep_width: 2, hit_pad: 3
     })
@@ -62,4 +74,10 @@ export func build(IdeApp app) {
     root.add(statusbar.build_status(app), {basis: 24, shrink: 0, align: 3})
 
     app.win.setRootAt(root, 0, titleH)
+
+    // 面板显隐 / 底部页签：按上次保存的状态恢复（build 里创建完才能设）
+    app.outer.set_first_visible(app.showExplorer)
+    app.inner.set_second_visible(app.showInspector)
+    if st.bottomTab >= 0 and st.bottomTab <= 2 { app.bottomTabs.set_active(st.bottomTab) }
+    act.sync_menu_checks(app)
 }
