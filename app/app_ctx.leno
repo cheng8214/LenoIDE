@@ -28,7 +28,9 @@ export struct IdeApp {
     Edit console
     TabControl bottomTabs           // 底部面板的页签：终端 / 输出 / 问题
     Edit outputEdit                 // 运行、构建日志
-    Edit problemsEdit               // 编译错误汇总
+    // ★ 2026-12-06：问题面板改成**树**（按文件分组、每条带图标与行列尾注、点一下跳转），
+    //   原来是只读 Edit（纯文本，点不了、也没有"多少个警告"）。
+    TreeView problemsTree
     Label statusLeft
     Label statusInfo
     Label sideTitle

@@ -351,6 +351,26 @@ def i_unfold():
     line(b, 16, 30, 24, 39); line(b, 24, 39, 32, 30)
     return b
 
+def i_error():
+    """问题面板：错误（红圈 + 叉）。TreeView 画图标时纹理色是白色（不改色）⇒ 颜色只能烧进 PNG。"""
+    b = blank()
+    red = (220, 38, 38, 255)
+    circle(b, 24, 24, 14, 3.0, red)
+    line(b, 18, 18, 30, 30, 3.0, red)
+    line(b, 30, 18, 18, 30, 3.0, red)
+    return b
+
+def i_warning():
+    """问题面板：警告（琥珀色三角 + 感叹号）。"""
+    b = blank()
+    amb = (217, 119, 6, 255)
+    line(b, 24, 8, 43, 39, 3.0, amb)
+    line(b, 43, 39, 5, 39, 3.0, amb)
+    line(b, 5, 39, 24, 8, 3.0, amb)
+    line(b, 24, 18, 24, 29, 3.0, amb)
+    circle(b, 24, 35, 1.4, 3.2, amb)
+    return b
+
 print('生成 LenoIDE 图标到', os.path.abspath(OUT))
 icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('run', i_run), ('build', i_build), ('search', i_search), ('git', i_git),
@@ -366,6 +386,7 @@ icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('palette', i_palette), ('layout', i_layout), ('props', i_props),
          ('settings', i_settings), ('clean', i_clean), ('exit', i_exit),
          ('stop', i_stop), ('about', i_about),
-         ('fold', i_fold), ('unfold', i_unfold)]
+         ('fold', i_fold), ('unfold', i_unfold),
+         ('error', i_error), ('warning', i_warning)]
 for name, fn in icons:
     save(fn(), name)

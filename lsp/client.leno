@@ -19,6 +19,7 @@ import "SDL3" as SDL3
 use SDL3.(Edit, EditDecoration)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
+import "../ui/theme.leno" as th
 
 // 一条诊断（行列 0 起，和 LSP 一致）
 export struct LspDiag {
@@ -101,10 +102,15 @@ func apply(IdeApp app, string path) {
             for g_diags to d {
                 var dec = new EditDecoration()
                 dec.line = d.line
+                dec.endLine = d.endLine
+                // ★ 2026-12-06：从**诊断起点到行尾**（-1 = 行尾，见 EditDecoration 的说明）。
+                //   LSP 的 range 常常只有一个标识符宽 ⇒ 只画"开头一丢丢"下划线，几乎看不见；
+                //   现在从诊断列一直标到行尾，既明显又不丢"从哪一列开始"的信息。
+                //   ⚠ 不要改成整行（startCol = 0）：用户看过了，从诊断列起更好
                 dec.startCol = d.col
-                dec.endCol = d.endCol
-                if dec.endCol <= dec.startCol { dec.endCol = dec.startCol + 1 }
-                dec.kind = 0
+                dec.endCol = -1
+                dec.kind = 3          // 波浪线（以前是 0 = 实线下划线）
+
                 if d.severity == 1 { dec.color = #F14C4CFF }
                 else if d.severity == 2 { dec.color = #CCA700FF }
                 else { dec.color = #4FC1FFFF }
@@ -113,25 +119,64 @@ func apply(IdeApp app, string path) {
             ed.set_decorations(ds)
         }
     }
-    // 问题面板：一条一行，带 文件:行:列
-    string name = dirs.basename(path)
+    // 问题面板（树）：按 severity 分图标、数出错误/警告，交给 problems_show 渲染
     int ne = 0
     int nw = 0
-    string body = ""
+    Array[Dict] entries = []
     for g_diags to d {
-        string tag = "错误"
-        if d.severity == 2 { tag = "警告" } else if d.severity == 3 { tag = "信息" }
         if d.severity == 1 { ne = ne + 1 } else if d.severity == 2 { nw = nw + 1 }
-        body = body + name + ":" + _str(d.line + 1) + ":" + _str(d.col + 1) + "  [" + tag + "]  "
-             + d.message.replace("\n", " ") + "\n"
+        string img = "about"
+        if d.severity == 1 { img = "error" } else if d.severity == 2 { img = "warning" }
+        entries.add({
+            "text": d.message.replace("\n", " "),
+            "image": th.icon_path(img),
+            "badge": "行 " + _str(d.line + 1) + ", 列 " + _str(d.col + 1),
+            "tip": path + "   第 " + _str(d.line + 1) + " 行，第 " + _str(d.col + 1) + " 列",
+            "data": {"kind": "diag", "path": path, "line": d.line, "col": d.col,
+                     "endLine": d.endLine, "endCol": d.endCol}
+        })
     }
-    if g_diags.len() == 0 {
-        app.problemsEdit.set_text("没有检测到问题（" + name + "）")
+    problems_show(app, dirs.basename(path), path, entries, ne, nw)
+}
+
+// 把一组问题渲染进「问题」页（树）：汇总行（N 个错误，N 个警告）+ 按文件分组 + 每条诊断
+//   entries 每项：{ text, image, badge, tip, data{kind, path, line, col, endLine, endCol} }
+//   `ne`/`nw` 由调用方数好传进来（避免这里再遍历一遍）
+export func problems_show(IdeApp app, string groupName, string groupPath, Array[Dict] entries, int ne, int nw) {
+    Array[Dict] items = []
+    if entries.len() == 0 {
+        items.add({"text": "没有检测到问题（" + groupName + "）", "image": "", "badge": "",
+                   "tip": "", "data": {"kind": "none"}})
     } else {
-        app.problemsEdit.set_text("发现 " + _str(g_diags.len()) + " 个问题（" + name + "）\n\n" + body)
+        items.add({
+            "text": _str(ne) + " 个错误，" + _str(nw) + " 个警告",
+            "image": th.icon_path(if ne > 0 then "error" else "warning"),
+            "badge": "",
+            "tip": "",
+            "data": {"kind": "none"}
+        })
+        items.add({
+            "text": groupName,
+            "image": th.icon_path("file"),
+            "expanded": true,
+            "badge": _str(entries.len()),          // 这个文件有几条
+            "tip": groupPath,
+            "data": {"kind": "file", "path": groupPath},
+            "children": entries
+        })
     }
-    app.problemsEdit.scroll_to_bottom()
-    if g_diags.len() == 0 {
+    app.problemsTree.set_items(items)
+
+    // 页签徽标：总数（与 VSCode 的「问题 45」同款）；有错误用红底、只有警告用琥珀底
+    int total = ne + nw
+    if total > 0 {
+        app.bottomTabs.set_badge(2, _str(total))
+        if ne > 0 { app.bottomTabs.set_badge_color(#FDE2E2FF, #B91C1CFF) }
+        else { app.bottomTabs.set_badge_color(#FEF3C7FF, #92400EFF) }
+    } else {
+        app.bottomTabs.set_badge(2, "")
+    }
+    if total == 0 {
         app.set_status("诊断：没有发现问题")
     } else {
         app.set_status("诊断：" + _str(ne) + " 个错误 / " + _str(nw) + " 个警告")

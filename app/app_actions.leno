@@ -11,6 +11,7 @@ import "../ui/editor.leno" as editor
 import "../data/tree.leno" as tree
 import "find.leno" as find
 import "../lsp/client.leno" as lsp
+import "../ui/theme.leno" as th
 import dirs
 import files
 import strings
@@ -381,6 +382,8 @@ export func output_write(IdeApp app, string msg) {
 }
 
 // 问题页：从编译器输出里挑出错误行汇总（没有匹配行就退化为整段输出）
+//   2026-12-06：问题页从只读 Edit 换成树 ⇒ 这里也走 lsp.problems_show（与 LSP 诊断同一套渲染）。
+//   运行错误的行里没有可靠的文件/行列信息（编译器输出格式不是严格的行列），点击不跳转。
 export func problems_fill(IdeApp app, string log) {
     Array[string] errs = []
     var lines = log.lines()
@@ -390,14 +393,40 @@ export func problems_fill(IdeApp app, string log) {
             errs.add(ln)
         }
     }
+    Array[Dict] entries = []
     if errs.len() == 0 {
-        app.problemsEdit.set_text(if log == "" then "没有检测到问题" else log)
+        for lines.len() to i {
+            string ln = lines[i]
+            if strings.trim(ln) != "" {
+                entries.add({"text": ln, "image": "", "badge": "", "tip": "", "data": {"kind": "none"}})
+            }
+        }
     } else {
-        string text = "发现 " + _str(errs.len()) + " 条错误：\n"
-        for errs to e { text = text + e + "\n" }
-        app.problemsEdit.set_text(text)
+        for errs to e {
+            entries.add({"text": e, "image": th.icon_path("error"), "badge": "", "tip": "",
+                         "data": {"kind": "none"}})
+        }
     }
-    app.problemsEdit.scroll_to_bottom()
+    lsp.problems_show(app, "运行输出", g_projectRoot, entries, entries.len(), 0)
+}
+
+// 问题面板里点中一条诊断 ⇒ 打开文件、选中那个范围、滚到那一行
+export func goto_problem(IdeApp app, int id) {
+    Dict d = app.problemsTree.get_data(id)
+    if d.len() == 0 { return }
+    if _str(d.get("kind", "")) != "diag" { return }
+    string path = _str(d.get("path", ""))
+    if path == "" { return }
+    int line = _int(d.get("line", 0))
+    int col = _int(d.get("col", 0))
+    int el = _int(d.get("endLine", line))
+    int ec = _int(d.get("endCol", col + 1))
+    open_path(app, path)                 // 已打开会切过去，没打开就新开标签
+    app.editor.set_cursor(line, col)
+    app.editor.select_range(line, col, el, ec)
+    app.editor.scroll_to_line(line)
+    app.editor.focus()                   // 点完树焦点还给编辑器，接着就能打字
+    app.set_status("跳转到 " + dirs.basename(path) + ":" + _str(line + 1) + ":" + _str(col + 1))
 }
 
 // children = 该节点的子节点数；0 视为文件

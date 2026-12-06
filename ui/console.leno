@@ -80,14 +80,25 @@ export func build_console(IdeApp app): TabControl {
     outPage.add(app.outputEdit, {grow: 1, shrink: 1, align: 3})
     app.bottomTabs.setPageLayout(1, outPage)
 
-    // ==================== 页 2：问题（编译错误）====================
-    app.problemsEdit = SDL3.createEdit({
-        multiline: true, font_size: 13.0, font_path: th.CODE_FONT,
-        bg_color: th.BG_INPUT, text_color: th.TEXT, border: false, readonly: true
+    // ==================== 页 2：问题（编译 / LSP 诊断）====================
+    // ★ 2026-12-06：从只读 Edit 换成**树**（VSCode 问题面板的形态）：
+    //   第一行是汇总（"2 个错误，5 个警告"），然后按文件分组，每组下面是每条诊断
+    //   （图标分错误/警告，右侧尾注是 "行 6, 列 13"，悬停显示完整路径）。
+    //   点中某条 ⇒ act.goto_problem 打开文件并选中那个范围。
+    app.problemsTree = SDL3.createTreeView({
+        item_h: 22,
+        font_size: 13.0,
+        font_path: th.CODE_FONT,
+        bg_color: th.BG_INPUT,
+        text_color: th.TEXT,
+        image_size: 14,
+        image_gap: 6,
+        show_lines: true,
+        placeholder: "没有检测到问题"
     })
-    app.problemsEdit.set_text("没有检测到问题")
+    app.problemsTree.on_click(func(int id) { act.goto_problem(app, id) })
     var prPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
-    prPage.add(app.problemsEdit, {grow: 1, shrink: 1, align: 3})
+    prPage.add(app.problemsTree, {grow: 1, shrink: 1, align: 3})
     app.bottomTabs.setPageLayout(2, prPage)
 
     return app.bottomTabs
