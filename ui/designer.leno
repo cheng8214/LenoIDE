@@ -6,12 +6,14 @@
 //   · 点预览里的控件 ⇒ 右侧属性表单同步选中；拖非容器控件 ⇒ 松手后把 x/y 写回源码
 //   · 编辑器文本一变（打字 / 属性编辑）⇒ 下一帧自动重解析，预览跟着更新
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, Label, Button, Canvas, Font, Renderer, Widget, Panel, Color, SDL_Rect)
+use SDL3.(VBox, HBox, Label, Button, Canvas, Font, Renderer, Widget, Panel, Color, SDL_Rect, OverlayDialog, TreeView, Edit, CheckBox)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../data/widget_tree.leno" as wt
+import "../data/project.leno" as proj
 import "side_panel.leno" as side
 import "toolbox.leno" as toolbox
+import "editor.leno" as edmod
 import "theme.leno" as th
 import strings
 import times
@@ -54,6 +56,12 @@ float g_pendLx = -1.0, g_pendLy = -1.0   // 待放置时指针在画布内的局
 float g_canvasW = 0.0, g_canvasH = 0.0   // 画布在窗口里的矩形（轮询里判断指针在不在画布上）
 bool  g_pendDown = false                 // 这一轮拖拽里**见到过**按下（否则别急着判定"松手"）
 float g_pendT0 = 0.0                     // 武装时刻（给按下状态一个宽限期）
+
+// 双击选回调（★ 2026-12-06）：画布没有 on_double_click，用两次 down 的时间差自己判。
+//   g_lastDrag 单独记：_on_up 会把 g_dragMoved 清掉，光看它分不出"拖过之后又点一下"。
+int g_lastDownIdx = -1
+float g_lastDownMs = -10000.0
+bool g_lastDrag = false
 
 // 画布 on_mouse_move 调进来（局部坐标，与 on_mouse_down 同一口径）
 func pend_track(float cx, float cy) {
@@ -1143,6 +1151,21 @@ func _on_down(IdeApp app, float cx, float cy, int btn) {
         return
     }
     int i = _hit(cx, cy)
+    // .ui 设计页：450ms 内点同一控件两次 = 双击 ⇒ 弹窗选事件/回调。
+    //   必须在"开始拖动"之前判，否则第二次 down 会把控件拖走。
+    if g_uiMode and i >= 0 and i == g_lastDownIdx
+       and times.ms() - g_lastDownMs < 450.0 and not g_lastDrag {
+        g_lastDownIdx = -1
+        g_dragIdx = -1
+        g_sel = i
+        _show_selected(app)
+        show_bind_dialog(app, i)
+        SDL3.requestRedraw()
+        return
+    }
+    g_lastDownIdx = i
+    g_lastDownMs = times.ms()
+    g_lastDrag = false
     g_sel = i
     if i >= 0 {
         _show_selected(app)
@@ -1186,7 +1209,10 @@ func _on_drag(IdeApp app, float cx, float cy, float dx, float dy) {
         if ny < 0.0 { ny = 0.0 }
         var nd = g_nodes[g_resizeIdx]
         if _absf(nw - g_origW) > 0.5 or _absf(nh - g_origH) > 0.5
-           or _absf(nx - g_origX) > 0.5 or _absf(ny - g_origY) > 0.5 { g_resizeMoved = true }
+           or _absf(nx - g_origX) > 0.5 or _absf(ny - g_origY) > 0.5 {
+            g_resizeMoved = true
+            g_lastDrag = true
+        }
         nd.x = nx; nd.y = ny; nd.w = nw; nd.h = nh
         g_texDirty = true
         SDL3.requestRedraw()
@@ -1203,7 +1229,10 @@ func _on_drag(IdeApp app, float cx, float cy, float dx, float dy) {
     g_texDirty = true
     if nx > g_winW - g_nodes[g_dragIdx].w { nx = g_winW - g_nodes[g_dragIdx].w }
     if ny > g_winH - g_nodes[g_dragIdx].h { ny = g_winH - g_nodes[g_dragIdx].h }
-    if _absf(nx - g_origX) > 0.5 or _absf(ny - g_origY) > 0.5 { g_dragMoved = true }
+    if _absf(nx - g_origX) > 0.5 or _absf(ny - g_origY) > 0.5 {
+        g_dragMoved = true
+        g_lastDrag = true
+    }
     g_nodes[g_dragIdx].x = nx
     g_nodes[g_dragIdx].y = ny
     SDL3.requestRedraw()
@@ -1223,6 +1252,495 @@ func _ui_save(IdeApp app) {
     }
     files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
     app.set_status("已保存 " + g_uiPath)
+}
+
+// ==================== 双击控件 → 选事件 / 选回调（★ 2026-12-06）====================
+//
+// 口径：.ui 节点里存 "on": {"click": "handler名"}，代码里注册 w.bind({"handler名": func(){...}})。
+// 为什么不让设计器直接改源码：结构/绑定声明都是 JSON 数据，写哪里就是哪里；源码只在
+// "选中了一个还不存在的 handler"时追加一段空骨架（追加，不做文本定点替换）。
+// 事件表来自框架 SDL3.ui_events —— 弹窗列出来的事件，运行时 bind 一定认。
+
+struct BindDialog {
+    OverlayDialog dlg
+    Label info
+    TreeView events
+    TreeView handlers
+    Edit nameEd
+    CheckBox jumpChk
+    int lastItemId = -1
+    float lastItemMs = -10000.0
+    string codePath = ""
+    string nodeName = ""
+    string nodeType = ""
+    string curEvent = ""
+    Array[string] existing = []
+    int nodeIdx = -1
+}
+BindDialog? g_bindDlg = null
+
+func _event_label(string ev): string {
+    if ev == "click" { return "点击 click" }
+    if ev == "change" { return "值改变 change" }
+    if ev == "text" { return "文本改变 text" }
+    return ev
+}
+
+// 回调名只保留标识符字符（控件 id 可能带空格/中文，直接拼进 func 名会编译失败）
+func _cb_safe(string s): string {
+    string out = ""
+    for s.len() to i {
+        int b = s[i].byte(0)
+        bool ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90)
+                  or (b >= 97 and b <= 122) or b == 95
+        if ok { out = out + s[i] } else { out = out + "_" }
+    }
+    return out
+}
+
+func _default_handler(string id, string ev): string {
+    string who = if id == "" then "ctrl" else id
+    return "on_" + _cb_safe(who) + "_" + _cb_safe(ev)
+}
+
+func _valid_ident(string s): bool {
+    if s == "" { return false }
+    int b0 = s[0].byte(0)
+    if not ((b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or b0 == 95) { return false }
+    for s.len() to i {
+        int b = s[i].byte(0)
+        if not ((b >= 48 and b <= 57) or (b >= 65 and b <= 90)
+                or (b >= 97 and b <= 122) or b == 95) { return false }
+    }
+    return true
+}
+
+// 扫 .leno 源码里已有的**零参** handler：带参函数不适合当绑定骨架，列出来反而误导
+func _scan_handlers(string code): Array[string] {
+    Array[string] out = []
+    for code.lines() to raw {
+        string ln = raw.trim()
+        if not ln.starts_with("func ") { continue }
+        int p = strings.find(ln, "(", 5)
+        if p < 0 { continue }
+        int close = strings.find(ln, ")", p + 1)
+        if close <= p { continue }
+        if ln.slice(p + 1, close - 1).trim() != "" { continue }
+        string name = ln.slice(5, p - 1).trim()
+        if name == "" or not _valid_ident(name) { continue }
+        bool dup = false
+        for out to o { if o == name { dup = true; break } }
+        if not dup { out.add(name) }
+    }
+    // 也认 w.bind({"名字": func(){...}}) 里的现有绑定名（本设计器自己生成的就是这种）
+    for code.lines() to raw2 {
+        string ln2 = raw2.trim()
+        if not strings.has(ln2, "w.bind({\"") { continue }
+        int a = strings.find(ln2, "\"", 0)
+        if a < 0 { continue }
+        int b = strings.find(ln2, "\"", a + 1)
+        if b <= a { continue }
+        string nm = ln2.slice(a + 1, b - 1).trim()
+        if nm == "" or not _valid_ident(nm) { continue }
+        bool dup2 = false
+        for out to o2 { if o2 == nm { dup2 = true; break } }
+        if not dup2 { out.add(nm) }
+    }
+    return out
+}
+
+export func scan_handlers(string code): Array[string] { return _scan_handlers(code) }
+export func default_handler_name(string id, string ev): string { return _default_handler(id, ev) }
+
+// .ui 对应的入口代码：优先沿父目录找 leno.toml 的 package.entry（和"运行工程"同一口径）
+func _ui_code_path(): string {
+    if g_uiPath == "" { return "" }
+    string dir = dirs.dirname(g_uiPath)
+    for 6 to i {
+        string toml = dirs.join(dir, "leno.toml")
+        if files.exists(toml) {
+            var info = proj.load(dir)
+            string ep = proj.entry_path(info)
+            if ep != "" { return ep }
+        }
+        string parent = dirs.dirname(dir)
+        if parent == "" or parent == dir { break }
+        dir = parent
+    }
+    string here = dirs.dirname(g_uiPath)
+    var guess = [dirs.join(here, "main.leno"), dirs.join(dirs.dirname(here), "main.leno")]
+    for guess to p { if files.exists(p) { return p } }
+    return ""
+}
+
+func _fill_handlers(BindDialog p) {
+    Array[Dict] items = []
+    for p.existing to h {
+        items.add({"text": h, "data": {"kind": "handler", "name": h}, "expanded": true})
+    }
+    items.add({"text": "＋ 新建 " + _default_handler(p.nodeName, p.curEvent),
+               "data": {"kind": "new", "name": ""}, "expanded": true})
+    p.handlers.set_items(items)
+}
+
+// 注册语句要插在 load_ui 之后、win.run 之前 —— win.run 是阻塞的，插到文件末尾
+// 等窗口关了才执行 ⇒ 函数再漂亮也不会被回调（这正是"生成的代码没反应"的根因）。
+func _indent_of(string line): string {
+    string s = ""
+    for line.len() to i {
+        if line[i] == " " or line[i] == "\t" { s = s + line[i] } else { break }
+    }
+    return s
+}
+
+// ★ 设计：.ui 存事件→绑定名，代码在 load_ui 之后用 w.bind({名字: func(){...}}) 内联写行为。
+//   为什么不用"模块级 func 名"：那样函数抓不到 main() 里的局部变量 w（用户实测要 w.label(...)）。
+//   内联闭包既能按 .ui 里的名字注册，又能捕获 w —— 和 w.on_click("id", func(){...}) 一样好用。
+func _bind_block_body(string name, string ev, string ind, Array[string] body): string {
+    string s = ind + "w.bind({\"" + name + "\": func() {\n"
+    if body.len() == 0 { s = s + ind + "    // " + _event_label(ev) + "\n" }
+    else { for body to ln { s = s + ln + "\n" } }
+    return s + ind + "}})"
+}
+
+func _bind_block(string name, string ev, string ind): string {
+    return _bind_block_body(name, ev, ind, [])
+}
+
+// 找旧式 w.on_click("id", func(){...}) 块，返回 [起始行, 结束行]；没有就 []
+// 目的：同一个控件只留一套回调 —— 双击绑定时把旧块**转换**成 w.bind，保留里面的代码，
+// 而不是再插一个空 bind（那样就成两套、互相覆盖）。
+func _on_click_block(string text, string id): Array[int] {
+    if id == "" { return [] }
+    Array[string] ls = text.lines()
+    string key = "w.on_click(\"" + id + "\", func() {"
+    for ls.len() to i {
+        if strings.has(ls[i], key) {
+            int end = i
+            for ls.len() to j {
+                if j > i and strings.has(ls[j], "})") { end = j; break }
+            }
+            return [i, end]
+        }
+    }
+    return []
+}
+
+func _on_click_body(string text, Array[int] blk): Array[string] {
+    Array[string] out = []
+    if blk.len() < 2 { return out }
+    Array[string] ls = text.lines()
+    for ls.len() to i {
+        if i > blk[0] and i < blk[1] { out.add(ls[i]) }
+    }
+    return out
+}
+
+// 插在 win.run 之前（不是 load_ui 紧后面）：闭包里常要用 main() 里后声明的局部变量，
+// Leno 的作用域要求先声明再引用；同时 run 是阻塞的，插它后面等窗口关了才执行。
+func _run_line_index(string text): int {
+    Array[string] ls = text.lines()
+    for ls.len() to i {
+        if strings.has(ls[i], "run(") and i > 0 { return i }
+    }
+    for ls.len() to i {
+        if strings.has(ls[i], "load_ui(") { return i + 1 }
+    }
+    return -1
+}
+
+func _text_with_bind(string text, string name, string ev, string id): string {
+    if strings.has(text, "\"" + name + "\"") { return text }
+    Array[string] ls = text.lines()
+    Array[int] blk = _on_click_block(text, id)
+    if blk.len() >= 2 {
+        // 旧 on_click 块直接原地转换：保留 body，只换头部/尾部 ⇒ 只有一套回调
+        Array[string] out = []
+        for ls.len() to i {
+            if i < blk[0] { out.add(ls[i]) }
+            eif i == blk[0] {
+                string ind = _indent_of(ls[i])
+                out.add(_bind_block_body(name, ev, ind, _on_click_body(text, blk)))
+            }
+            eif i > blk[1] { out.add(ls[i]) }
+        }
+        return strings.join(out, "\n") + "\n"
+    }
+    int li = _run_line_index(text)
+    if li < 0 { return text }
+    int indLine = li - 1
+    if indLine < 0 { indLine = 0 }
+    ls.insert(li, _bind_block(name, ev, _indent_of(ls[indLine])))
+    return strings.join(ls, "\n") + "\n"
+}
+
+// 同一个控件只保留一套回调：有旧 w.on_click("id", func(){...}) 就原地把 body 转成 w.bind；
+// 没有才在 win.run 之前插一个空 bind 闭包。已开标签改内存文本，否则写磁盘。
+func _append_handler(IdeApp app, string path, string name, string ev, string id) {
+    if path == "" or name == "" { return }
+    for app.tabPaths.len() to i {
+        if app.tabPaths[i] != path or not app.tabText[i] { continue }
+        var ed = app.editors[i]
+        string text = ed.get_text()
+        if strings.has(text, "\"" + name + "\"") {
+            app.set_status("入口里已有 " + name + " 的绑定，不重复补"); return
+        }
+        Array[int] blk = _on_click_block(text, id)
+        if blk.len() >= 2 {
+            Array[string] ls = text.lines()
+            string ind = _indent_of(ls[blk[0]])
+            int endCol = ls[blk[1]].len()
+            ed.replace_range(blk[0], 0, blk[1], endCol,
+                             _bind_block_body(name, ev, ind, _on_click_body(text, blk)))
+            app.set_status("已把 " + id + " 的旧 on_click 转成 bind（只保留一套）")
+            return
+        }
+        int runLine = _run_line_index(text)
+        if runLine < 0 { app.set_status("找不到 load_ui(...)，没法插 w.bind"); return }
+        int indLine = runLine - 1
+        if indLine < 0 { indLine = 0 }
+        string ind2 = _indent_of(text.lines()[indLine])
+        ed.replace_range(runLine, 0, runLine, 0, _bind_block(name, ev, ind2) + "\n")
+        app.set_status("已写回 .ui，并在入口补 " + name + " 的 bind 闭包")
+        return
+    }
+    if not files.exists(path) { app.set_status("已写回 .ui，但找不到入口 " + path); return }
+    string text = files.read(path)
+    if strings.has(text, "\"" + name + "\"") {
+        app.set_status("入口里已有 " + name + " 的绑定，不重复补"); return
+    }
+    string converted = _text_with_bind(text, name, ev, id)
+    files.write(path, converted)
+    if strings.has(converted, "w.bind({\"" + name + "\": func() {")
+       and strings.has(text, "w.on_click(\"" + id + "\"") {
+        app.set_status("已把 " + id + " 的旧 on_click 转成 bind（只保留一套）")
+    } else {
+        app.set_status("已写回 .ui，并在入口补 " + name + " 的 bind 闭包")
+    }
+}
+
+func _apply_binding(IdeApp app, int idx, string ev, string name) {
+    if idx < 0 or idx >= g_docs.len() { return }
+    var node = g_docs[idx]
+    var onv = node.get("on", null)
+    Dict ond = {}
+    if onv is Dict { ond = onv as Dict } else { node.set("on", ond) }
+    ond.set(ev, name)
+    _ui_save(app)
+    string path = _ui_code_path()
+    if path == "" {
+        app.set_status("已写回 .ui on." + ev + "，但找不到入口 .leno，未补骨架")
+        return
+    }
+    _append_handler(app, path, name, ev, _str(node.get("id", "")))
+}
+
+// 在入口代码里找 handler：新方案是 w.bind({"名字": func(){...}})，兼容旧的 func 名()
+func _handler_line(string code, string name): int {
+    Array[string] ls = code.lines()
+    for ls.len() to i {
+        if strings.has(ls[i], "\"" + name + "\": func()") { return i }
+        if strings.has(ls[i], "func " + name + "(") { return i }
+    }
+    return -1
+}
+
+// 跳到入口代码里的 handler（必要时会把 main.leno 作为文本标签打开）
+func _jump_to_handler(IdeApp app, string name) {
+    string path = _ui_code_path()
+    if path == "" { app.set_status("找不到入口 .leno，无法跳转"); return }
+    bool open = false
+    for app.tabPaths.len() to i {
+        if app.tabPaths[i] == path or (app.tabText[i] and dirs.basename(app.tabPaths[i]) == dirs.basename(path)) {
+            app.tabs.set_active(i)
+            app.activeTab = i
+            app.editor = app.editors[i]
+            open = true
+            break
+        }
+    }
+    if not open { edmod.open_file(app, path, dirs.basename(path)) }
+    int line = _handler_line(app.editor.get_text(), name)
+    if line < 0 { app.set_status("代码里找不到 " + name); return }
+    app.editor.set_cursor(line, 0)
+    app.editor.scroll_to_line(line)
+    // 键盘只投 Window.focusRef，必须走窗口级聚焦（见 _append_handler 的坑记录）
+    app.win.focus_widget(app.editor)
+    app.set_status("跳到 " + name + "（行 " + _str(line + 1) + "）")
+}
+
+// 对外入口：把一条 on 绑定写回 .ui 并补骨架（双击弹窗确认后走这里；自动化也直接用它）
+export func ui_bind_apply(IdeApp app, int idx, string ev, string name) {
+    _apply_binding(app, idx, ev, name)
+}
+
+func _bind_ok(IdeApp app) {
+    if g_bindDlg is BindDialog => p {
+        string name = p.nameEd.get_text().trim()
+        if not _valid_ident(name) {
+            app.set_status("回调名不合法：字母/数字/下划线，且不能以数字开头")
+            return
+        }
+        string ev = p.curEvent
+        if ev == "" {
+            var evs = SDL3.ui_events(p.nodeType)
+            if evs.len() > 0 { ev = evs[0] }
+        }
+        if ev == "" { app.set_status("该控件没有可绑定事件"); return }
+        p.dlg.hide()
+        _apply_binding(app, p.nodeIdx, ev, name)
+        if p.jumpChk.is_checked() { _jump_to_handler(app, name) }
+    }
+}
+
+func _build_bind_dialog(IdeApp app) {
+    var d = SDL3.createOverlayDialog({
+        w: 640, h: 430, title: "双击控件 → 绑定回调",
+        scrim: 0, dismiss_on_scrim: true,
+        bg_color: th.BG_PANEL, border_color: th.LINE,
+        text_color: th.TEXT, title_size: 15.0,
+        close_hover_color: th.RED
+    })
+    var vb = SDL3.createVBox({x: 0, y: 0, w: 640, h: 390, pad_x: 20, pad_y: 12, spacing: 8})
+    var info = SDL3.createLabel({text: "", font_size: 12.5, text_color: th.MUTED})
+    vb.add(info, {basis: 22, shrink: 0, align: 0})
+
+    var cols = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 10})
+    var evTree = SDL3.createTreeView({
+        font_size: 13.0, item_h: 26, indent: 12, show_lines: false,
+        bg_color: th.BG_INPUT, text_color: th.TEXT, sel_color: th.ACCENT_SOFT,
+        hover_color: th.BG_PANEL2, arrow_color: th.MUTED, placeholder: "这个控件支持的事件"
+    })
+    var hTree = SDL3.createTreeView({
+        font_size: 13.0, item_h: 26, indent: 12, show_lines: false,
+        bg_color: th.BG_INPUT, text_color: th.TEXT, sel_color: th.ACCENT_SOFT,
+        hover_color: th.BG_PANEL2, arrow_color: th.MUTED, placeholder: "代码里已有的 handler"
+    })
+    cols.add(evTree, {grow: 1, shrink: 1, align: 3})
+    cols.add(hTree, {grow: 1, shrink: 1, align: 3})
+    vb.add(cols, {grow: 1, shrink: 1, align: 3})
+
+    var nameRow = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
+    nameRow.add(SDL3.createLabel({text: "回调名（写进 .ui 的 on）", font_size: 12.5,
+                                  text_color: th.MUTED}), {basis: 180, shrink: 0, align: 3})
+    var nameEd = SDL3.createEdit({
+        h: 32, font_size: 13.0, font_path: th.CODE_FONT,
+        bg_color: th.BG_INPUT, text_color: th.TEXT,
+        border: true, border_color: th.LINE, pad_x: 8
+    })
+    nameRow.add(nameEd, {grow: 1, shrink: 1, align: 3})
+    vb.add(nameRow, {basis: 32, shrink: 0, align: 3})
+
+    var jump = SDL3.createCheckBox({
+        text: "确定后跳转到代码（双击右侧 handler 也可直接跳）",
+        font_size: 12.5, text_color: th.MUTED, checked: true
+    })
+    vb.add(jump, {basis: 22, shrink: 0, align: 0})
+
+    var row = SDL3.createHBox({pad_x: 0, pad_y: 6, spacing: 10, justify: 2})
+    var cancel = SDL3.createButton({text: "取消", w: 92, h: 34, font_size: 14,
+                                    bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                    border: false, radius: 4})
+    cancel.on_click(func() { d.hide() })
+    row.add(cancel, {basis: 92, shrink: 0})
+    var ok = SDL3.createButton({text: "确定：写回 .ui 并补骨架", w: 230, h: 34, font_size: 14,
+                                bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                border: false, radius: 4})
+    ok.on_click(func() { _bind_ok(app) })
+    row.add(ok, {basis: 230, shrink: 0})
+    vb.add(row, {basis: 46, shrink: 0, align: 3})
+    d.set_body(vb)
+
+    var p = new BindDialog()
+    p.dlg = d
+    p.info = info
+    p.events = evTree
+    p.handlers = hTree
+    p.nameEd = nameEd
+    p.jumpChk = jump
+    g_bindDlg = p
+    app.win.addOverlayDialog(d)
+
+    evTree.on_click(func(int id) {
+        if g_bindDlg is BindDialog => q {
+            Dict item = evTree.get_data(id)
+            string ev = _str(item.get("name", ""))
+            if ev == "" { return }
+            q.curEvent = ev
+            q.nameEd.set_text(_default_handler(q.nodeName, ev))
+            _fill_handlers(q)
+        }
+    })
+    hTree.on_click(func(int id) {
+        if g_bindDlg is BindDialog => q {
+            Dict item = hTree.get_data(id)
+            string kind = _str(item.get("kind", ""))
+            string nm = _str(item.get("name", ""))
+            if kind == "handler" {
+                q.nameEd.set_text(nm)
+                // TreeView 没有双击事件：450ms 内点同一项两次 = 双击 ⇒ 跳代码
+                if id == q.lastItemId and times.ms() - q.lastItemMs < 450.0
+                   and q.jumpChk.is_checked() and nm != "" {
+                    q.lastItemId = -1
+                    q.dlg.hide()
+                    _jump_to_handler(app, nm)
+                    return
+                }
+            } eif kind == "new" {
+                q.nameEd.set_text(_default_handler(q.nodeName, q.curEvent))
+            }
+            q.lastItemId = id
+            q.lastItemMs = times.ms()
+        }
+    })
+}
+
+export func show_bind_dialog(IdeApp app, int idx) {
+    if idx < 0 or idx >= g_docs.len() { return }
+    var n = g_nodes[idx]
+    var evs = SDL3.ui_events(n.typ)
+    if evs.len() == 0 {
+        app.set_status("「" + n.typ + "」没有可绑定事件")
+        return
+    }
+    string path = _ui_code_path()
+    string code = ""
+    if path != "" {
+        for app.tabPaths.len() to i {
+            if app.tabPaths[i] == path and app.tabText[i] { code = app.editors[i].get_text(); break }
+        }
+        if code == "" and files.exists(path) { code = files.read(path) }
+    }
+    if g_bindDlg == null { _build_bind_dialog(app) }
+    if g_bindDlg is BindDialog => p {
+        p.nodeIdx = idx
+        p.nodeName = n.name
+        p.nodeType = n.typ
+        p.curEvent = evs[0]
+        p.codePath = path
+        p.existing = _scan_handlers(code)
+        // 已绑过就明确提示：再选一个新的会覆盖 .ui 里的 on 和代码里的注册
+        string bound = ""
+        var onv0 = g_docs[idx].get("on", null)
+        if onv0 is Dict {
+            var od0 = onv0 as Dict
+            bound = _str(od0.get(p.curEvent, ""))
+        }
+        p.info.set_text("控件 " + n.typ + " " + n.name + "　·　入口 "
+                        + (if path == "" then "未找到" else dirs.basename(path))
+                        + "（已有 " + _str(p.existing.len()) + " 个零参 handler）"
+                        + if bound == "" then "" else "　·　已绑定 " + bound + "（将覆盖）")
+        p.nameEd.set_text(if bound == "" then _default_handler(n.name, p.curEvent) else bound)
+        if bound != "" { app.set_status(n.name + " 的 " + p.curEvent + " 已绑定 " + bound + "，双击右侧 handler 可跳代码") }
+        Array[Dict] evItems = []
+        for evs to ev {
+            evItems.add({"text": _event_label(ev), "data": {"kind": "event", "name": ev},
+                         "expanded": true})
+        }
+        p.events.set_items(evItems)
+        _fill_handlers(p)
+        p.dlg.show()
+    }
 }
 
 func _on_up(IdeApp app, float cx, float cy, int btn) {
@@ -2140,7 +2658,7 @@ export func build_ui_page(IdeApp app, string path): VBox {
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     var bar = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 6})
     bar.add(SDL3.createLabel({
-        text: "拖动控件改位置（松手写回 .ui）；拖角柄改尺寸；从左栏「UI 设计器 → 控件工具箱」把控件拖进来新增",
+        text: "双击控件选事件/回调（写进 on）；拖动改位置、拖角柄改尺寸；左栏「UI 设计器 → 控件工具箱」拖进来新增",
         font_size: 12.0, text_color: th.MUTED
     }), {grow: 1, shrink: 1, align: 3})
     var sv = SDL3.createButton({

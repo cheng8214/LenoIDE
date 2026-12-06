@@ -61,6 +61,12 @@ export func build(IdeApp app) {
     editor.on_tab_changed(func(IdeApp a, int idx) {
         side.clear_props(a)
         side.refresh_widget_tree(a)
+        // ★ 2026-12-06：键盘现在只投窗口 focusRef（不再广播）。切回文本标签时只改
+        //   app.editor 不够 —— 焦点还停在页签/上一个控件上 ⇒ Enter/字母/数字全没反应。
+        //   显式把窗口焦点交给新标签的 Edit；设计页（非文本）不抢焦点。
+        if editor.is_text_tab(a) {
+            a.win.addTimerOnce(1, func() { a.win.focus_widget(a.editor) })
+        }
     })
     // 引用页点条目 ⇒ 打开文件并跳到那一行
     app.refsTree.on_click(func(int id) { act.open_ref(app, id) })

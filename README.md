@@ -167,14 +167,14 @@ TitleBar（菜单嵌入）
 
 ```
 DemoApp/
-  main.leno        # 入口：load_ui + 按 id 绑事件
+  main.leno        # 入口：load_ui + w.bind 按 on 声明绑事件
   ui/main.ui       # 窗口树（JSON，设计器就是它的可视化编辑器）
   leno.toml
 ```
 
 ```leno
 var w = SDL3.load_ui("ui/main.ui")     // 相对路径按入口脚本所在目录解析
-w.on_click("btnHello", func() { ... }) // 按 id 绑行为
+w.bind({"on_btnHello_click": func() { ... }}) // 按 .ui 里的 on 名字绑行为（只此一套）
 w.label("lblTip").set_text("...")      // 按 id 取控件（类型化，找不到返回 null）
 w.win.run(..., func(Renderer r) { r.clearColor(w.bg) })
 ```
@@ -183,7 +183,7 @@ w.win.run(..., func(Renderer r) { r.clearColor(w.bg) })
 { "title": "DemoApp", "w": 640, "h": 420, "bg": "#F7F8FA",
   "children": [
     { "id": "btnHello", "type": "Button", "x": 28, "y": 108, "w": 140, "h": 38,
-      "text": "点我", "style": "primary" }
+      "text": "点我", "style": "primary", "on": { "click": "on_btnHello_click" } }
   ] }
 ```
 
@@ -207,10 +207,14 @@ w.win.run(..., func(Renderer r) { r.clearColor(w.bg) })
 | 一个窗口一个 `.ui` | 放 `ui/` 下；`main.leno` 里 `SDL3.load_ui("ui/main.ui")` |
 | 每个控件必须 `id` | 设计器新增控件会自动给 `ctrlN`；代码**只按 id** 找控件/绑事件 |
 | `type` vs `style` | `type` 是控件类型；按钮样式写 `style: "primary"` |
-| 事件在代码里绑 | `w.on_click("id", cb)` / `on_combo` / `on_slider` / `on_check` / `on_text` |
-| `.ui` 不含代码 | 找不到回调只是"没反应"，不会崩；`.ui` 永远可以单独预览 |
+| 事件只有一套绑定 | `.ui` 存 `"on": {"事件": "handler名"}`，代码用 `w.bind({...})` 按名字注册；不再另写 `w.on_click`，设计器遇到旧 `on_click` 会原地转成 `bind` |
+| `.ui` 只存绑定名 | handler 没注册/签名不对会在 `w.bind` 时明确报错并返回未绑定名单；`.ui` 本身不含代码，永远可单独预览 |
 
-**计划中的「双击控件选回调」**（下一步做）：`.ui` 节点里存绑定名，代码里注册同名函数：
+### 双击控件选回调（2026-12-06 已实现）
+
+在 `.ui` 设计页**双击控件** → 弹窗左列是该控件支持的事件（`click` / `change` / `text`，
+事件表来自框架 `SDL3.ui_events`，和运行时 `bind` 同源），右列是入口 `.leno` 里已有的零参 handler
+＋一条「＋ 新建 …」；选完写进 `.ui` 的 `on`，并在入口代码末尾补一个空函数骨架（已存在则不重复补）。
 
 ```json
 { "id": "btnHello", "type": "Button", "text": "点我",
@@ -218,13 +222,33 @@ w.win.run(..., func(Renderer r) { r.clearColor(w.bg) })
 ```
 
 ```leno
+var w = SDL3.load_ui("ui/main.ui")
 w.bind({
     "on_btnHello_click": func() { ... }
 })
 ```
 
-设计器双击控件 → 弹窗列出「该控件支持的事件（click / change / text）」+「代码里已有的 handler」，
-选完写进 `.ui` 的 `on`，并在当前 `.leno` 里补一个空函数骨架。
+确定时**自动在 `load_ui` 之后、`win.run` 之前插入一段内联闭包骨架**（已存在同名绑定则不重复）：
+
+```leno
+w.bind({
+    "on_btnHello_click": func() {
+        // 点击 click
+    }
+})
+```
+
+`w.bind({...})` 会返回**没绑定成功的名字**，并直接打印错误：`.ui` 里写了名字但代码没注册、
+闭包签名不对（必须零参）、或事件名不被该控件支持，都会在运行时明确报出来，不再"点了没反应"。
+`w.unbound()` 可随时列出 `.ui` 已声明但还没兑现的名字。
+
+用内联闭包而不是模块级具名函数，是因为后者抓不到 `main()` 里的局部 `w`（写不了 `w.label(...)`）；
+闭包既能按 `.ui` 里的名字注册，又能像 `w.on_click("id", func(){...})` 一样捕获 `w`。
+不要再另写 `w.on_click("btnHello", on_btnHello_click())` —— 带括号是立刻调用，不是传函数。
+
+带参事件（下拉/滑块/勾选/列表/选项卡的 `change`）由框架
+在 `bind` 里包一层丢弃实参的适配器，所以不用为签名分心。入口文件按 `leno.toml` 的
+`package.entry` 找（没有就用同级 `main.leno`）；已打开的标签改内存文本并标脏，否则直接写磁盘。
 
 ## 工程文件 `.lenoide`（2026-12-06）
 

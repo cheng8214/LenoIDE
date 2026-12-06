@@ -761,7 +761,10 @@ func focus_term(IdeApp app) {
 func focus_editor(IdeApp app) {
     app.win.addTimerOnce(1, func() {
         app.console.blur()
-        app.editor.focus()
+        // ★ 2026-12-06：键盘现在只投 Window.focusRef，ed.focus() 只点亮光标不改窗口焦点
+        //   （实测：双击选回调补完骨架后 Enter/字母/数字全不响应，重开标签才恢复）。
+        //   统一走窗口级聚焦，让焦点引用和 Edit 自身状态一起换。
+        app.win.focus_widget(app.editor)
     })
 }
 
