@@ -15,6 +15,7 @@ import "find.leno" as find
 import "../lsp/client.leno" as lsp
 import "settings.leno" as settings
 import "../ui/theme.leno" as th
+import "../ui/side_panel.leno" as side
 import dirs
 import files
 import strings
@@ -69,8 +70,8 @@ export func open_project_dir(IdeApp app, string dir) {
     app.title.set_title(ctx.window_title(app))
     app.explorer.set_items(tree.dir_nodes(root))
     term_cwd_set(app, root)           // 终端提示符跟着工程目录
-    // 右侧「属性 → 控件树」：还没接控件解析，先给个明确提示（原来空态写"还没有工程"）
-    app.sideTree.set_placeholder("控件树：下一阶段接入")
+    // 右侧「属性 → 控件树」：当前没有标签 ⇒ 空态（打开 main.leno 后会由切标签钩子刷新）
+    side.refresh_widget_tree(app)
     app.set_status("已打开工程: " + root)
 
     var mainPath = dirs.join(root, "main.leno")
@@ -89,6 +90,7 @@ export func open_path(IdeApp app, string path) {
             app.tabs.set_active(i)
             app.activeTab = i
             app.editor = app.editors[i]
+            side.refresh_widget_tree(app)     // 同一个标签也刷新（可能刚在侧边打开过别的）
             app.set_status("打开 " + path)
             return
         }
@@ -933,6 +935,7 @@ export func save(IdeApp app) {
         }
         files.write(path, body)
         editor.mark_saved(app, app.activeTab)
+        side.refresh_widget_tree(app)      // 结构可能刚改过 ⇒ 保存后刷新控件树
         app.set_status("已保存 " + path)
         // 保存后跑一次 LSP 诊断（异步，不阻塞界面）。force：文本可能没变，
         // 但磁盘上被 import 的模块可能变了 ⇒ 强发一次 didChange 让服务端重编

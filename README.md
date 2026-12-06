@@ -58,7 +58,8 @@ ui/
   side_panel.leno        右侧面板：属性（控件树）/ AI 助手 两个等分页签
   status_bar.leno        状态栏
 data/
-  tree.leno             资源树（从真实目录生成；深度 4 层 / 最多 600 项）
+  tree.leno             资源树（从真实目录生成；深度 4 层 / 最多 1200 项）
+  widget_tree.leno      控件树解析（扫当前源码的 createXxx + parent.add 关系）
 assets/icons/            工程自带图标（tools/gen_icons.py 生成）
 assets/syntax/leno.json  高亮配置：extensions（哪些文件高亮）+ 关键字/类型/函数名/注释/引号
 tools/
@@ -80,6 +81,19 @@ TitleBar（菜单嵌入）
 ```
 
 三条分割线都可拖；`视图 → 重置布局` 恢复默认比例。
+
+## 控件树（2026-12-06）
+
+右侧「属性 → 控件树」解析**当前文本标签**的源码，列出控件层级：
+
+- 识别 `var x = SDL3.createButton(…)` / `Button b = win.addButton(…)` / `app.foo = createBar(…)`
+  （变量名取 `=` 左边最后一个标识符，`app.outer` ⇒ `outer`）
+- 识别挂载：`parent.add(child, …)` / `setPageLayout(n, child)` / `setLayout*` / `set_body` /
+  `setRoot*` / `set_content` / `set_first` / `set_second` / `add_at`
+- 行尾灰色徽标 = 源码行号；悬停显示节点名与行号；点节点 ⇒ 编辑器跳到该行并交还键盘焦点
+- 标签右侧的 `text` / `title` / `placeholder`（支持 opts 跨多行）会跟显示在类型名后
+- 刷新时机：打开 / 切换 / 关闭标签、保存、标题右侧刷新按钮
+- v1 限制：只列**本文件内已赋值**的控件；内联 `createXxx`（不赋值）与跨文件挂载暂不列
 
 ## 新建工程
 
@@ -253,7 +267,7 @@ TitleBar（菜单嵌入）
 - `ImageView(upscale: false)`：小图按原始尺寸居中显示（图片预览用，不放大糊图）
 - `Splitter.set_first_visible / set_second_visible`：单侧隐藏（另一侧占满、分割条不画不拖，ratio 保留）
 - `TabControl(tab_fill: true)`：页签等分铺满面板宽度（右侧 属性/AI 助手）
-- `TreeView.set_placeholder`：运行时改空态提示（还没有工程 → 控件树：下一阶段接入）
+- `TreeView.set_placeholder`：运行时改空态提示（控件树的空态 / 侧边预览都靠它）
 - `Edit(color_swatches: true)`：颜色字面量彩色底 + 点击弹 SV/色相拾色器，拖动写回十六进制
   （默认关；`set_color_swatches(bool)` 可运行时开关）
 - `TitleBar(title_align: "center")`：标题按**整个窗口**居中（有嵌入式菜单时不再偏右）
@@ -272,4 +286,5 @@ Consolas + 雅黑 fallback 会让汉字下沉且发虚，Noto Sans SC VF 也发�
 
 - 新建工程向导（Windows / Linux 目标、控制台 / 桌面模板）
 - 真实工程读写（`leno.toml` + 模块图）、运行 / 调试 / 打包接线
-- 右侧属性页接可视化设计器、AI 面板接入
+- 控件树 v1 已完成（层级 + 行号跳转）；下一步：属性查看/编辑、可视化设计器
+- AI 面板接入

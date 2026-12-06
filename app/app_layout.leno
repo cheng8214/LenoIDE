@@ -56,6 +56,8 @@ export func build(IdeApp app) {
     })
     app.inner.set_first(app.mid)
     app.inner.set_second(side.build_side(app))
+    // 切标签 / 打开 / 关闭后刷新右侧控件树（editor 只暴露钩子，避免反向 import 成环）
+    editor.on_tab_changed(func(IdeApp a, int idx) { side.refresh_widget_tree(a) })
 
     // 外栏：左侧资源管理器 | 内栏
     app.outer = SDL3.createSplitter({

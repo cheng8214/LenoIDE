@@ -3,10 +3,48 @@
 // 设计稿（2026-12-06）：顶部两个页签占满面板宽度（属性 / AI 助手，激活页蓝字 + 下划线），
 // 属性页里是「控件树」（空态显示"还没有工程"）。原来的 代码结构 / 属性 / AI 三段竖排已去掉。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, TabControl, TreeView, Label)
+use SDL3.(VBox, HBox, TabControl, TreeView, Label, Button)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
+import "../data/widget_tree.leno" as wt
 import "theme.leno" as th
+
+// 控件树里点一个节点 ⇒ 光标跳到源码那一行（与问题面板同口径）
+func goto_widget(IdeApp app, int id) {
+    Dict d = app.sideTree.get_data(id)
+    if _str(d.get("kind", "")) != "widget" { return }
+    int line = _int(d.get("line", 0))
+    app.editor.set_cursor(line, 0)
+    app.editor.scroll_to_line(line)
+    // 键盘现在只投焦点控件：点树后必须把焦点交还编辑器，否则接着打字没反应
+    app.win.focus_widget(app.editor)
+    app.set_status("控件树：" + _str(d.get("type", "")) + " "
+                   + _str(d.get("name", "")) + "（行 " + _str(line + 1) + "）")
+}
+
+// 重新扫描当前文本标签 ⇒ 刷新右侧控件树（切标签 / 保存 / 手动刷新时调）
+export func refresh_widget_tree(IdeApp app) {
+    app.sideTitle.set_text("控件树")
+    if app.activeTab < 0 or app.activeTab >= app.tabNames.len() {
+        app.sideTree.set_placeholder("还没有工程")
+        app.sideTree.set_items([])
+        return
+    }
+    string title = app.tabNames[app.activeTab]
+    app.sideTitle.set_text("控件树 · " + title)
+    if app.activeTab >= app.tabText.len() or not app.tabText[app.activeTab] {
+        app.sideTree.set_placeholder("当前标签不是文本文件")
+        app.sideTree.set_items([])
+        return
+    }
+    Array[Dict] items = wt.build_items(app.editor.get_text())
+    if items.len() == 0 {
+        app.sideTree.set_placeholder("当前文件没有控件（v1 只列已赋值的 createXxx）")
+    } else {
+        app.sideTree.set_placeholder("")
+    }
+    app.sideTree.set_items(items)
+}
 
 export func build_side(IdeApp app): TabControl {
     var tabs = SDL3.createTabControl({
@@ -30,12 +68,20 @@ export func build_side(IdeApp app): TabControl {
 
     // ==================== 页 0：属性 → 控件树 ====================
     var propPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
-    var head = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 6})
+    var head = SDL3.createHBox({pad_x: 12, pad_y: 4, spacing: 6})
     app.sideTitle = SDL3.createLabel({
         text: "控件树", font_size: th.FS_SMALL, text_color: th.MUTED
     })
     head.add(app.sideTitle, {grow: 1, shrink: 1, align: 3})
-    propPage.add(head, {basis: 32, shrink: 0, align: 3})
+    // 手动刷新（编辑结构后不必切标签；自动刷新覆盖打开/切标签/保存）
+    var rf = SDL3.createButton({
+        text: "", w: 26, h: 26, image_path: th.icon_path("refresh"), image_size: 16,
+        image_tint: th.ICON_FG, bg_color: th.BG_PANEL, hover_color: th.BG_PANEL2,
+        border: false, shadow: false, radius: 4, tip: "刷新控件树"
+    })
+    rf.on_click(func() { refresh_widget_tree(app) })
+    head.add(rf, {basis: 26, shrink: 0, align: 3})
+    propPage.add(head, {basis: 36, shrink: 0, align: 3})
 
     app.sideTree = SDL3.createTreeView({
         font_size: 13.0,
@@ -52,6 +98,7 @@ export func build_side(IdeApp app): TabControl {
         placeholder: "还没有工程"
     })
     propPage.add(app.sideTree, {grow: 1, shrink: 1, align: 3})
+    app.sideTree.on_click(func(int id) { goto_widget(app, id) })
     tabs.setPageLayout(0, propPage)
 
     // ==================== 页 1：AI 助手（占位）====================
@@ -60,5 +107,6 @@ export func build_side(IdeApp app): TabControl {
                                  text_color: th.DIM}), {basis: 22, shrink: 0, align: 0})
     tabs.setPageLayout(1, aiPage)
 
+    refresh_widget_tree(app)      // 初始空态（没有工程 / 没有标签）
     return tabs
 }

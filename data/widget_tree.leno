@@ -1,0 +1,288 @@
+// data/widget_tree.leno —— 右侧「属性 → 控件树」的源码解析（★ 2026-12-06）
+//
+// 口径（v1，只读、不执行源码）：
+//   · 识别 `var x = SDL3.createButton(…)` / `Button b = win.addButton(…)` /
+//     `app.foo = createBar(…)` —— 变量名取 `=` 左边最后一个标识符
+//     （`app.outer` ⇒ `outer`，与 `.add` 调用里的父名口径一致）
+//   · 识别挂载：`parent.add(child, …)` / `setPageLayout(n, child)` / `setLayout*` /
+//     `set_body` / `setRoot*` / `set_content` / `set_first` / `set_second` / `add_at`
+//   · 只认**本文件内已赋值**的控件；内联 createXxx（不赋值）暂不列（v1 限制）
+//   · 父子成环（a.add(b); b.add(a)）直接跳过第二次挂载，保证树一定能画出来
+//
+// 为什么放 data/：解析只碰文本，不创建控件；ui/side_panel 只负责把结果塞进 TreeView。
+const int WT_MAX_DEPTH = 64
+
+// 源码里的一个控件节点（parent = -1 ⇒ 根；否则是 nodes 下标）
+struct WNode {
+    string name = ""
+    string type = ""
+    string extra = ""        // opts 里的 text/title/placeholder（带引号，便于直观看）
+    int line = 0             // 0-based 行号
+    int parent = -1
+}
+
+// ==================== 扫描原语 ====================
+
+func _is_ident(string c): bool {
+    if c == "" { return false }
+    int b = c.byte(0)
+    if b >= 48 and b <= 57 { return true }       // 0-9
+    if b >= 65 and b <= 90 { return true }       // A-Z
+    if b >= 97 and b <= 122 { return true }      // a-z
+    return b == 95                               // _
+}
+
+func _is_upper(string c): bool {
+    if c == "" { return false }
+    int b = c.byte(0)
+    return b >= 65 and b <= 90
+}
+
+// 取 [start, end) 这段标识符；start < 0 / 空区间 ⇒ ""
+func _ident_from(string s, int start, int end): string {
+    if start < 0 or end <= start { return "" }
+    return s.slice(start, end - 1)               // slice 是闭区间
+}
+
+// 从 pos（不含）向左跳空白后取一个标识符，返回 [start, end)；没有 ⇒ [-1, -1]
+func _ident_left(string s, int pos): Array[int] {
+    int i = pos - 1
+    while i >= 0 {
+        string c = s[i]
+        if c == " " or c == "\t" { i = i - 1; continue }
+        break
+    }
+    int e = i + 1
+    while i >= 0 and _is_ident(s[i]) { i = i - 1 }
+    return [i + 1, e]
+}
+
+// 在 s 里从 from 找子串，返回起始下标；没有 ⇒ -1
+func _find_from(string s, string sub, int from): int {
+    int m = sub.len()
+    if m == 0 { return -1 }
+    int i = from
+    while i + m <= s.len() {
+        if s.slice(i, i + m - 1) == sub { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// 从 typeStart 扫一个类型标识符，要求紧跟 '('。
+// 返回 [类型结束(不含), 左括号下标]；不满足 ⇒ [-1, -1]
+func _type_at(string s, int typeStart): Array[int] {
+    int n = s.len()
+    int j = typeStart
+    while j < n and _is_ident(s[j]) { j = j + 1 }
+    if j <= typeStart or j >= n or s[j] != "(" { return [-1, -1] }
+    return [j, j]
+}
+
+// 找本行第一个控件创建调用：`createXxx(` 或 `.addXxx(`（排除 `.add(` / `.addZ(`）。
+// 返回 [调用起点, 类型起点, 类型结束(不含), 左括号下标]；没有 ⇒ []
+func _find_call(string s): Array[int] {
+    int n = s.len()
+    int i = 0
+    while i + 7 <= n {
+        if s.slice(i, i + 5) == "create"
+           and (i == 0 or not _is_ident(s[i - 1]))
+           and _is_upper(s[i + 6]) {
+            var r = _type_at(s, i + 6)
+            if r[0] > 0 { return [i, i + 6, r[0], r[1]] }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i + 5 <= n {
+        if s.slice(i, i + 4) == ".add" and _is_upper(s[i + 4]) {
+            var r = _type_at(s, i + 4)
+            // `.addZ(` 是"按 z 值注册"，不是创建 Z 控件
+            if r[0] > 0 and s.slice(i + 4, r[0] - 1) != "Z" {
+                return [i, i + 4, r[0], r[1]]
+            }
+        }
+        i = i + 1
+    }
+    return []
+}
+
+// `=` 左边的变量名（`var x =` / `Button b =` / `app.outer =` ⇒ x / b / outer）
+func _assign_name(string s, int callPos): string {
+    int k = callPos - 1
+    // 先跳过调用前缀：`SDL3.createXxx` 的 `SDL3.`、`win.addXxx` 的 `win`
+    while k >= 0 and (_is_ident(s[k]) or s[k] == ".") { k = k - 1 }
+    while k >= 0 and (s[k] == " " or s[k] == "\t") { k = k - 1 }
+    if k < 0 or s[k] != "=" { return "" }
+    // 排除 == / <= / >= / !=
+    if k >= 1 {
+        string p = s[k - 1]
+        if p == "=" or p == "<" or p == ">" or p == "!" { return "" }
+    }
+    if k + 1 < s.len() and s[k + 1] == "=" { return "" }
+    var r = _ident_left(s, k)
+    return _ident_from(s, r[0], r[1])
+}
+
+// opts 里的 display 文本：text / title / placeholder（取本行最先出现的那个）
+func _opt_text(string s, int from): string {
+    Array[string] keys = ["text:", "title:", "placeholder:"]
+    int n = s.len()
+    int best = -1
+    string bestKey = ""
+    for keys to key {
+        int p = _find_from(s, key, from)
+        if p >= 0 and (best < 0 or p < best) { best = p; bestKey = key }
+    }
+    if best < 0 { return "" }
+    int q = best + bestKey.len()
+    while q < n and s[q] != "\"" { q = q + 1 }
+    if q >= n { return "" }
+    int e = q + 1
+    while e < n and s[e] != "\"" { e = e + 1 }
+    if e >= n { return s.slice(q, n - 1) }
+    return s.slice(q, e)                         // 含引号
+}
+
+// 把一次调用（可能跨多行）拼成一段文本：从 openPos 的左括号起配平括号，最多看 20 行。
+//   用途：opts 常写成多行（`createLabel({\n text: "…"`）⇒ 只在同一行找 text 会漏。
+func _call_span(Array[string] lines, int li, int openPos): string {
+    string acc = lines[li]
+    int depth = 1
+    int i = openPos + 1
+    while i < acc.len() {
+        string c = acc[i]
+        if c == "(" { depth = depth + 1 }
+        if c == ")" { depth = depth - 1 }
+        if depth == 0 { return acc }
+        i = i + 1
+    }
+    int k = li + 1
+    while k < lines.len() and depth > 0 and k <= li + 20 {
+        string ln = lines[k]
+        acc = acc + " " + ln
+        int j = 0
+        while j < ln.len() {
+            string c = ln[j]
+            if c == "(" { depth = depth + 1 }
+            if c == ")" { depth = depth - 1 }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    return acc
+}
+
+// ==================== 挂载关系 ====================
+
+func _chain_hits(Array[WNode] nodes, int from, int target): bool {
+    int cur = from
+    int guard = 0
+    while cur >= 0 and guard <= nodes.len() {
+        if cur == target { return true }
+        cur = nodes[cur].parent
+        guard = guard + 1
+    }
+    return false
+}
+
+func _link(Array[WNode] nodes, int p, int c) {
+    if p < 0 or c < 0 or p == c { return }
+    if nodes[c].parent >= 0 { return }            // 已经有父节点（第一次挂载为准）
+    if _chain_hits(nodes, p, c) { return }        // 会成环
+    nodes[c].parent = p
+}
+
+// 扫描 `parent.method(args…)` 里的参数：把已知控件变量挂到 parent 下
+func _scan_args(string s, int from, int pidx, Array[WNode] nodes, Dict[string, int] idx) {
+    int n = s.len()
+    int j = from
+    while j < n {
+        if _is_ident(s[j]) {
+            int a = j
+            while j < n and _is_ident(s[j]) { j = j + 1 }
+            string tok = s.slice(a, j - 1)
+            int cidx = idx.get(tok, -1)
+            if cidx >= 0 { _link(nodes, pidx, cidx) }
+        } else {
+            j = j + 1
+        }
+    }
+}
+
+func _scan_links(string s, Array[WNode] nodes, Dict[string, int] idx) {
+    Array[string] methods = ["setLayoutPadded", "setPageLayout", "setLayout",
+                             "set_body", "setRootAt", "setRoot", "set_content",
+                             "set_first", "set_second", "add_at", "add"]
+    int n = s.len()
+    int i = 0
+    while i < n {
+        if s[i] != "." { i = i + 1; continue }
+        for methods to m {
+            int ml = m.len()
+            // `.method(`：方法名 [i+1, i+ml]，左括号在 i+ml+1
+            if i + ml + 1 < n and s.slice(i + 1, i + ml) == m and s[i + ml + 1] == "(" {
+                var pr = _ident_left(s, i)
+                string pname = _ident_from(s, pr[0], pr[1])
+                int pidx = idx.get(pname, -1)
+                if pidx >= 0 {
+                    _scan_args(s, i + ml + 2, pidx, nodes, idx)
+                }
+                break
+            }
+        }
+        i = i + 1
+    }
+}
+
+// ==================== 输出 ====================
+
+func _items(Array[WNode] nodes, int parent, int depth): Array[Dict] {
+    Array[Dict] out = []
+    if depth > WT_MAX_DEPTH { return out }
+    for nodes.len() to i {
+        if nodes[i].parent != parent { continue }
+        string label = nodes[i].type + "  " + nodes[i].name
+        if nodes[i].extra != "" { label = label + "  " + nodes[i].extra }
+        Dict d = {
+            "text": label,
+            "image": "",
+            "badge": "行 " + _str(nodes[i].line + 1),
+            "tip": nodes[i].name + " · 行 " + _str(nodes[i].line + 1),
+            "expanded": true,
+            "data": {"kind": "widget", "name": nodes[i].name,
+                     "type": nodes[i].type, "line": nodes[i].line}
+        }
+        var kids = _items(nodes, i, depth + 1)
+        if kids.len() > 0 { d.set("children", kids) }
+        out.add(d)
+    }
+    return out
+}
+
+// 入口：把一段 Leno 源码解析成 TreeView 的 items（每个节点带 data.line 供跳转）
+export func build_items(string text): Array[Dict] {
+    Array[string] lines = text.replace("\r\n", "\n").replace("\r", "\n").lines()
+    Array[WNode] nodes = []
+    Dict[string, int] idx = {}
+
+    int li = 0
+    for lines to ln {
+        var c = _find_call(ln)
+        if c.len() >= 4 {
+            string typ = ln.slice(c[1], c[2] - 1)
+            string name = _assign_name(ln, c[0])
+            if typ != "" and name != "" {
+                string span = _call_span(lines, li, c[3])
+                nodes.add(new WNode(name = name, type = typ,
+                                    extra = _opt_text(span, c[0]), line = li))
+                idx.set(name, nodes.len() - 1)
+            }
+        }
+        li = li + 1
+    }
+
+    for lines to ln { _scan_links(ln, nodes, idx) }
+
+    return _items(nodes, -1, 0)
+}

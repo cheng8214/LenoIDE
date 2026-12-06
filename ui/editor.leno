@@ -22,6 +22,12 @@ var g_onEdited = func(IdeApp app, int tab) { }
 
 export func on_edited(func(IdeApp, int):void cb) { g_onEdited = cb }
 
+// 切换 / 打开 / 关闭标签后的钩子（默认空实现）。应用用它刷新右侧控件树；
+//   同样不直接 import app_actions（会成环）。
+var g_onTabChanged = func(IdeApp app, int tab) { }
+
+export func on_tab_changed(func(IdeApp, int):void cb) { g_onTabChanged = cb }
+
 export func build_editor(IdeApp app): TabControl {
     app.tabs = SDL3.createTabControl({
         tabs: [],
@@ -55,6 +61,7 @@ export func build_editor(IdeApp app): TabControl {
             app.activeFile = app.tabNames[idx]
             if idx < app.editors.len() { app.editor = app.editors[idx] }
             app.set_status("打开 " + app.activeFile)
+            g_onTabChanged(app, idx)
         }
     })
     app.tabs.on_close(func(int idx) { close_tab(app, idx) })
@@ -96,6 +103,7 @@ export func close_tab_now(IdeApp app, int idx) {
         app.statusLeft.set_text(app.activeFile + "   行 1，列 1")
     }
     app.set_status("已关闭 " + name)
+    g_onTabChanged(app, app.activeTab)
 }
 
 // 关闭所有标签（切换工程时用；有未保存修改也直接关，不弹确认）
@@ -157,6 +165,7 @@ func add_view_page(IdeApp app, string title, string path, VBox page) {
     app.activeTab = idx
     app.activeFile = title
     app.statusLeft.set_text(title)
+    g_onTabChanged(app, idx)
 }
 
 func open_image(IdeApp app, string path, string title) {
@@ -255,6 +264,7 @@ export func open_file(IdeApp app, string path, string title) {
     app.editor = e
     app.statusLeft.set_text(title + "   行 1，列 1")
     app.set_status("打开 " + path)
+    g_onTabChanged(app, idx)
 }
 
 // 编辑器内容变化：按对象身份找到对应标签，打脏标记 + 标题加 •（保存后由 mark_saved 清掉）
