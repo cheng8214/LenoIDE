@@ -1,0 +1,73 @@
+// app/workspace.leno —— LenoIDE 专属工程文件（*.lenoide，★ 2026-12-06）
+//
+// 为什么要有它：LenoIDE 不是通用编辑器，"打开文件夹"这套对它太松 ——
+//   一个工程该带的信息（入口、有哪些窗口 .ui、显示名）没地方放。
+//   所以给一个自己的工程文件：双击 / 命令行 / 文件对话框都能直接开整套。
+//
+// 文件内容（JSON，放在工程根目录下）：
+//   { "kind": "lenoide.workspace", "version": 1,
+//     "name": "Win1",
+//     "entry": "main.leno",
+//     "windows": ["ui/main.ui"] }
+//   · 根目录 = 这个文件所在目录（不存绝对路径，工程可以整体搬走 / 进 git）
+//   · layout / 打开过的标签仍走全局 settings.json（那是"这台机器"的状态，不是工程的）
+import dirs
+import files
+import jsons
+
+export const EXT = ".lenoide"
+export const KIND = "lenoide.workspace"
+
+// 工程根下的默认工作区文件路径
+export func default_path(string root, string name): string {
+    string nm = if name == "" then dirs.basename(root) else name
+    return dirs.join(root, nm + EXT)
+}
+
+// 根目录里找第一个 *.lenoide（没有 ⇒ ""）
+export func find_in(string root): string {
+    if root == "" or not dirs.is_dir(root) { return "" }
+    var names = dirs.listdir(root)
+    for names.len() to i {
+        string nm = names[i]
+        if nm.to_lower().ends_with(EXT) { return dirs.join(root, nm) }
+    }
+    return ""
+}
+
+// 写工程文件
+export func save(string path, string name, string entry, Array[string] windows) {
+    Dict d = {
+        "kind": KIND,
+        "version": 1,
+        "name": name,
+        "entry": entry,
+        "windows": windows
+    }
+    files.write(path, jsons.encode_pretty(d) + "\n")
+}
+
+// 读工程文件；坏文件返回 {}
+export func read(string path): Dict {
+    if not files.exists(path) { return {} }
+    var d = null
+    try { d = jsons.decode(files.read(path)) } catch e { return {} }
+    if not (d is Dict) { return {} }
+    return d as Dict
+}
+
+// 扫工程里的窗口文件（ui/*.ui，相对路径）
+export func scan_windows(string root): Array[string] {
+    Array[string] out = []
+    string u = dirs.join(root, "ui")
+    if not dirs.is_dir(u) { return out }
+    var names = dirs.listdir(u)
+    for names.len() to i {
+        string nm = names[i]
+        if nm.to_lower().ends_with(".ui") { out.add("ui/" + nm) }
+    }
+    return out
+}
+
+export func name_of(Dict d): string { return _str(d.get("name", "")) }
+export func entry_of(Dict d): string { return _str(d.get("entry", "main.leno")) }

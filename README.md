@@ -224,6 +224,24 @@ w.bind({
 设计器双击控件 → 弹窗列出「该控件支持的事件（click / change / text）」+「代码里已有的 handler」，
 选完写进 `.ui` 的 `on`，并在当前 `.leno` 里补一个空函数骨架。
 
+## 工程文件 `.lenoide`（2026-12-06）
+
+LenoIDE 不是通用编辑器，"打开文件夹"太松：工程该带的信息（显示名、入口、有哪些窗口）没地方放。
+所以有了自己的工程文件 —— 一个工程一个 `<名字>.lenoide`，放在工程根：
+
+```json
+{ "kind": "lenoide.workspace", "version": 1,
+  "name": "Win1",
+  "entry": "main.leno",
+  "windows": ["ui/main.ui"] }
+```
+
+- **根目录 = 文件所在目录**（不存绝对路径 ⇒ 工程能整体搬走、能进 git）
+- 三种打开方式：`文件 → 打开工作区 (.lenoide)...`、资源管理器/新建时自动生成、
+  **命令行**：`leno ide.leno <工程目录|xxx.lenoide>`
+- 打开文件夹时若没有 `.lenoide` 会自动补一个（名字取 `leno.toml` 的 name，窗口列表扫 `ui/*.ui`）
+- 布局比例 / 打开过的标签仍存全局 `settings.json`：那是"这台机器"的状态，不是工程内容
+
 ## 工程、运行与打包（2026-12-06）
 
 - **工程模型**：打开工程时解析 `leno.toml`（`[package]` 的 name/version/description/entry、

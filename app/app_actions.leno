@@ -14,6 +14,7 @@ import "../data/tree.leno" as tree
 import "find.leno" as find
 import "../lsp/client.leno" as lsp
 import "../ui/designer.leno" as designer
+import "workspace.leno" as ws
 import "settings.leno" as settings
 import "../ui/theme.leno" as th
 import "../ui/side_panel.leno" as side
@@ -56,6 +57,25 @@ export func new_project(IdeApp app) {
     if g_newDialog is NewProjectDialog => dlg { newproj.show(dlg) }
 }
 
+// 「打开工作区文件」——直接选 *.lenoide（LenoIDE 专属工程文件）
+export func open_workspace_file(IdeApp app) {
+    SDL3.showOpenFileDialog(app.win, func(Array[string] paths, int filter) {
+        if paths.len() > 0 { open_workspace(app, paths[0]) }
+    }, {default_location: g_lastDir, filters: ["LenoIDE 工程 (*.lenoide)", "*.lenoide"]})
+}
+
+// 打开 .lenoide：工程根 = 文件所在目录；有入口就顺手打开
+export func open_workspace(IdeApp app, string path) {
+    if not files.exists(path) { app.set_status("找不到工作区文件: " + path); return }
+    var d = ws.read(path)
+    if d.len() == 0 { app.set_status("不是有效的 .lenoide: " + path); return }
+    string root = dirs.dirname(path)
+    open_project_dir(app, root)
+    string ep = dirs.join(root, ws.entry_of(d))
+    if files.exists(ep) { open_path(app, ep) }
+    app.set_status("已打开工作区 " + ws.name_of(d))
+}
+
 // 「打开已有工程」——先选目录（菜单项与对话框里的按钮共用）
 export func open_project(IdeApp app) {
     SDL3.showOpenFolderDialog(app.win, func(Array[string] paths, int filter) {
@@ -83,6 +103,12 @@ export func open_project_dir(IdeApp app, string dir) {
     app.projectName = info.name
     app.title.set_title(ctx.window_title(app))
     app.explorer.set_items(tree.dir_nodes(root))
+    // 工程文件：没有就按当前信息补一个（以后双击它就能开整套）
+    string wf = ws.find_in(root)
+    if wf == "" {
+        string nm = if info.name != "" then info.name else dirs.basename(root)
+        ws.save(ws.default_path(root, nm), nm, info.entry, ws.scan_windows(root))
+    }
     term_cwd_set(app, root)           // 终端提示符跟着工程目录
     // 右侧「属性 → 控件树」：当前没有标签 ⇒ 空态（打开入口后由切标签钩子刷新）
     side.refresh_widget_tree(app)
@@ -341,6 +367,7 @@ export func menu(IdeApp app, string menuName, string id) {
     }
     if id == "build" { build(app); return }
     if id == "new_project" { new_project(app); return }
+    if id == "open_workspace" { open_workspace_file(app); return }
     if id == "open_project" { open_project(app); return }
     if strings.starts_with(id, "recent:") {
         int idx = _int(id.slice(7, id.len() - 1))

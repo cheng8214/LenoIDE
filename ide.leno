@@ -15,6 +15,8 @@ import "app/app_actions.leno" as act
 import "app/settings.leno" as settings
 import "app/find.leno" as find
 import "ui/theme.leno" as th
+import files
+import dirs
 
 main() {
     SDL3.ttfInit()
@@ -55,8 +57,23 @@ main() {
     // 代码补全：Ctrl+Space 拉候选（弹层在编辑器内，↑↓ 选、Enter/Tab 接受、Esc 关）
     app.win.addShortcut("Ctrl+Space", func() { act.complete(app) })
 
-    // ★ 2026-12-06：恢复上次会话（打开的标签 / 活动文件 / 光标）
-    act.restore_session(app)
+    // ★ 2026-12-06：命令行参数可以带工程 —— `leno ide.leno Win1.lenoide` 或目录
+    //   （以后做文件关联后，双击 .lenoide 就是走这条路）
+    bool openedByArg = false
+    var args = _args()
+    for args.len() to i {
+        string a = args[i]
+        if a.starts_with("-") { continue }
+        if files.exists(a) or dirs.exists(a) {
+            if a.to_lower().ends_with(".lenoide") { act.open_workspace(app, a) }
+            else if dirs.is_dir(a) { act.open_project_dir(app, a) }
+            else { continue }
+            openedByArg = true
+            break
+        }
+    }
+    // 没有命令行工程才恢复上次会话（否则会被旧标签覆盖）
+    if not openedByArg { act.restore_session(app) }
 
     var shot = _env("IDE_SHOT")
     if shot == null { shot = "" }

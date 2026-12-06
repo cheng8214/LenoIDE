@@ -40,6 +40,7 @@ export func build_title(IdeApp app) {
     var mFile = mb.addMenu("文件")
     mb.addItem(mFile, {label: "新建工程", id: "new_project", shortcut: "Ctrl+N", image: th.icon_path("new")})
     mb.addItem(mFile, {label: "打开工程...", id: "open_project", shortcut: "Ctrl+O", image: th.icon_path("open")})
+    mb.addItem(mFile, {label: "打开工作区 (.lenoide)...", id: "open_workspace", image: th.icon_path("open")})
     // 最近工程：子菜单由 act.sync_menu_checks → refresh_recent_menu 动态重建
     app.recentMenuIdx = mFile
     app.recentItemIdx = mb.addItem(mFile, {label: "最近工程", id: "recent_root",
