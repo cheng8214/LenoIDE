@@ -16,6 +16,9 @@ export func build_title(IdeApp app) {
         h: 38,
         font_size: 14,
         title_align: "center",
+        // ★ 2026-12-06：标题前带应用图标（任务栏图标是 exe 资源的事，这里先让窗口里看得见）
+        title_icon: th.asset("lenoide.png"),
+        title_icon_size: 17.0,
         bg_color: th.BG_TITLE,
         text_color: th.TEXT,
         icon_color: th.TEXT,

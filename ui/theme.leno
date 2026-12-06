@@ -1,3 +1,4 @@
+import dirs
 // ui/theme.leno —— LenoIDE 浅色主题（唯一事实来源）
 //
 // 白底 + 极浅灰侧栏 + 低对比边框 + 蓝色强调，走 VSCode Light 的现代观感，
@@ -38,6 +39,17 @@ export const CODE_FONT   = "C:\\Windows\\Fonts\\msyh.ttc"
 // 图标资源：全部用 LenoIDE 自己的图标（tools/gen_icons.py 生成），不依赖任何其它工程
 const ICON_DIR = "D:\\CLeno\\LenoIDE\\assets\\icons\\"
 export func icon_path(string name): string { return ICON_DIR + name + ".png" }
+
+// ★ 2026-12-06：assets/ 下的文件（应用图标这类），按入口脚本目录解析 ⇒ 打包后也对
+export func asset(string name): string { return dirs.join(dirs.res_dir(), "assets/" + name) }
+
+// 按扩展名选图标（页签 / 资源管理器共用）：.leno 用 Leno 图标，.ui 用 LenoIDE 图标
+export func file_icon(string path): string {
+    string low = path.to_lower()
+    if low.ends_with(".leno") { return asset("leno.png") }
+    if low.ends_with(".ui") { return asset("lenoide.png") }
+    return icon_path("file")
+}
 
 // 终端里的命令行着色（浅色主题，取 VSCode Light+ 对应色；只上文字色，不动背景）
 export const TERM_PROMPT  = #267F99FF     // `PS …>` 提示符（青）

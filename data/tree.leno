@@ -53,7 +53,7 @@ func dir_kids(string path, int depth, Array[int] budget): Array[Dict] {
                           children: kids})
         } else {
             // 文件节点带 data.path：点一下按真实路径打开（ui/explorer.leno 用）
-            filesOnly.add({text: n, image: th.icon_path("file"),
+            filesOnly.add({text: n, image: th.file_icon(full),
                            data: {path: full, is_dir: false}})
         }
     }

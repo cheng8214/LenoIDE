@@ -165,6 +165,7 @@ export func add_view_page(IdeApp app, string title, string path, VBox page) {
     app.tabText.add(false)
     app.tabCrlf.add(false)
     int idx = app.tabs.addPage(title)
+    app.tabs.set_tab_icon(idx, th.file_icon(path))
     app.tabs.setPageLayout(idx, page)
     app.tabs.set_active(idx)
     app.activeTab = idx
@@ -274,6 +275,7 @@ export func open_file(IdeApp app, string path, string title) {
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     page.add(e, {grow: 1, shrink: 1, align: 3})
     int idx = app.tabs.addPage(title)
+    app.tabs.set_tab_icon(idx, th.file_icon(path))
     app.tabs.setPageLayout(idx, page)
     app.tabs.set_active(idx)
     app.activeTab = idx
