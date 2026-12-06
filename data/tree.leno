@@ -49,17 +49,31 @@ func dir_kids(string path, int depth, Array[int] budget): Array[Dict] {
             // data.path/is_dir 供资源管理器右键菜单判断"文件 or 文件夹"（两种菜单不同）
             dirsOnly.add({text: n, image: th.icon_path("open"),
                           expanded: false,
+                          tip: "文件夹（点一下展开 / 收起）",
                           data: {path: full, is_dir: true},
                           children: kids})
         } else {
             // 文件节点带 data.path：点一下按真实路径打开（ui/explorer.leno 用）
             filesOnly.add({text: n, image: th.file_icon(full),
+                           tip: file_tip(n),
                            data: {path: full, is_dir: false}})
         }
     }
     for dirsOnly to d { out.add(d) }
     for filesOnly to f { out.add(f) }
     return out
+}
+
+// 文件类型说明（悬停提示用）：.lenoide / .toml / .ui / .leno 各是什么
+export func file_tip(string name): string {
+    string low = name.to_lower()
+    if low.ends_with(".lenoide") { return "LenoIDE 工程文件\n记录工程名 / 入口 / 窗口(.ui) 列表\n用「文件 → 打开工作区」可整套打开" }
+    if low.ends_with(".toml") { return "工程配置 leno.toml\n名字 / 版本 / 依赖 / 入口文件" }
+    if low.ends_with(".ui") { return "窗口布局（JSON）\n在「UI 设计器」里可视化编辑，双击启动后由 load_ui 创建窗口" }
+    if low.ends_with(".leno") { return "Leno 源码\nF5 运行；保存时自动做语法/语义检查" }
+    if low.ends_with(".md") { return "Markdown 文档" }
+    if low.ends_with(".json") { return "JSON 数据文件" }
+    return ""
 }
 
 export func dir_nodes(string root): Array[Dict] {

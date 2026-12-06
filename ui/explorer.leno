@@ -8,6 +8,7 @@ import "../app/app_actions.leno" as act
 import "theme.leno" as th
 import dirs
 import files
+import "../data/tree.leno" as tree
 
 // 标题右侧的小图标按钮（工具栏同款做法）
 func toolBtn(string ico, string tip, func():void cb): Button {
@@ -101,7 +102,8 @@ func _scan_ui(string root, string rel, int depth, Array[Dict] out) {
         if dirs.is_dir(full) {
             _scan_ui(root, r2, depth + 1, out)
         } eif nm.to_lower().ends_with(".ui") {
-            out.add({"text": r2, "image": th.file_icon(full), "data": {"path": full}})
+            out.add({"text": r2, "image": th.file_icon(full), "tip": tree.file_tip(r2),
+                     "data": {"path": full}})
         }
     }
 }
