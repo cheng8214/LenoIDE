@@ -43,6 +43,7 @@ main() {
     app.win.addShortcut("Ctrl+N", func() { act.new_project(app) })
     app.win.addShortcut("Ctrl+O", func() { act.open_project(app) })
     app.win.addShortcut("Ctrl+S", func() { act.save(app) })
+    app.win.addShortcut("Ctrl+Shift+S", func() { act.save_all(app) })
     app.win.addShortcut("Ctrl+F", func() { find.show_find(app) })
     app.win.addShortcut("Ctrl+H", func() { find.show_find(app) })
     app.win.addShortcut("Ctrl+G", func() { find.show_goto(app) })

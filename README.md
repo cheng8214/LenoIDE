@@ -43,7 +43,8 @@ app/
   app_actions.leno       菜单 / 工具栏 / 树节点的动作（保存 / 运行 / 清理缓存）
   new_project.leno       新建工程浮层对话框 + 三种模板
   about.leno             关于 LenoIDE 浮层
-  project_props.leno     工程属性浮层
+  project_props.leno     工程属性浮层（读 leno.toml：名称/版本/入口/依赖）
+  options.leno           「文件 → 选项」浮层（视图/编辑器开关，落盘）
   confirm.leno           通用确认浮层（关闭未保存标签）
   find.leno              查找 / 替换浮层 + 跳转行浮层
 ui/
@@ -60,6 +61,7 @@ ui/
 data/
   tree.leno             资源树（从真实目录生成；深度 4 层 / 最多 1200 项）
   widget_tree.leno      控件树解析（扫当前源码的 createXxx + parent.add 关系）
+  project.leno          leno.toml 最小解析（name/version/entry/requires）
 assets/icons/            工程自带图标（tools/gen_icons.py 生成）
 assets/syntax/leno.json  高亮配置：extensions（哪些文件高亮）+ 关键字/类型/函数名/注释/引号
 tools/
@@ -122,6 +124,21 @@ TitleBar（菜单嵌入）
 
 现在把对话框状态放回 `IdeApp` struct 也不会错位；当前仍放在 `app_actions.leno` 的模块级
 变量里，只是因为它是**单例**，并不是在规避这个坑。
+
+## 工程、运行与打包（2026-12-06）
+
+- **工程模型**：打开工程时解析 `leno.toml`（`[package]` 的 name/version/description/entry、
+  `[requires]` 的模块名）；入口 = `entry` 键，缺省用 `main.leno`。`文件 → 工程属性` 展示这些信息。
+- **运行工程**：`运行 → 运行工程` 打开入口文件并运行（自动保存当前文件）；`运行当前文件` 仍是 F5。
+- **打包**：`构建 → 打包 / 发布`（工具栏 build 图标）执行 `leno -p --onefile <入口>`，
+  产物在工程 `dist/`，输出实时进终端；打包用的 leno 默认为当前解释器，
+  LenoIDE 自身打包后可用环境变量 `LENO_EXE` 指定编译用的 `leno.exe`。
+- **保存全部**：`文件 → 保存全部`（Ctrl+Shift+S）；**关闭全部标签**：`文件 → 关闭全部标签`
+  （有未保存时确认一次）。
+- **编辑菜单已接线**：撤销 / 重做 / 复制 / 剪切 / 粘贴 / 全选 / 缩进，以及
+  `插入窗口 / 插入按钮 / 插入文本`（在光标处插入代码片段）。
+- **选项**：`文件 → 选项` 提供自动换行 / 缩进参考线 / 当前行高亮 / 颜色色块四个开关，
+  应用后即时生效并落盘。
 
 ## LSP（代码诊断，2026-12-06）
 
@@ -284,7 +301,9 @@ Consolas + 雅黑 fallback 会让汉字下沉且发虚，Noto Sans SC VF 也发�
 
 ## 下一步
 
-- 新建工程向导（Windows / Linux 目标、控制台 / 桌面模板）
-- 真实工程读写（`leno.toml` + 模块图）、运行 / 调试 / 打包接线
-- 控件树 v1 已完成（层级 + 行号跳转）；下一步：属性查看/编辑、可视化设计器
+- 新建工程向导（Windows / Linux 目标选项）
+- 工程模型 v2：模块图 / 工程属性可编辑 / 最近工程列表
+- 调试（DAP）接线；打包补 Linux 目标
+- 控件树 v2（属性编辑、内联控件、跨文件）；可视化设计器
 - AI 面板接入
+- 完整清单见 [docs/ROADMAP.md](docs/ROADMAP.md)

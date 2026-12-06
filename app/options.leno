@@ -1,0 +1,91 @@
+// app/options.leno —— 「文件 → 选项」浮层（视图 / 编辑器开关，保存即落盘）
+//
+// 只放**能即时生效**的开关（与「视图」菜单同一批状态）；保存后：
+//   ① 应用到所有已打开编辑器；② 回写菜单勾选；③ settings.save 落盘。
+import "SDL3" as SDL3
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Toggle)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../ui/theme.leno" as th
+
+export struct OptionsDialog {
+    OverlayDialog dlg
+    Toggle tgWrap
+    Toggle tgGuides
+    Toggle tgCur
+    Toggle tgColors
+    func():void onApplied = null
+}
+
+export OptionsDialog? g_opt = null
+
+func opt_row(VBox vb, string caption, Toggle tg) {
+    var h = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
+    h.add(SDL3.createLabel({text: caption, font_size: 13.0, text_color: th.TEXT}),
+          {grow: 1, shrink: 1, align: 0})
+    h.add(tg, {basis: 52, shrink: 0, align: 2})
+    vb.add(h, {basis: 32, shrink: 0, align: 3})
+}
+
+func apply_options(IdeApp app, OptionsDialog od) {
+    app.wordWrap = od.tgWrap.is_on()
+    app.indentGuides = od.tgGuides.is_on()
+    app.curLine = od.tgCur.is_on()
+    app.colorSwatches = od.tgColors.is_on()
+    for app.editors to ed {
+        ed.set_word_wrap(app.wordWrap)
+        ed.set_indent_guides(app.indentGuides)
+        ed.set_current_line(app.curLine)
+        ed.set_color_swatches(app.colorSwatches)
+    }
+    if od.onApplied != null { od.onApplied() }
+    od.dlg.hide()
+}
+
+export func show_options(IdeApp app, func():void onApplied) {
+    if g_opt == null {
+        var d = SDL3.createOverlayDialog({
+            w: 420, h: 300, title: "选项",
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 15.0,
+            close_hover_color: th.RED
+        })
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 420, h: 260,
+                                  pad_x: 24, pad_y: 12, spacing: 6})
+        vb.add(SDL3.createLabel({text: "编辑器 / 视图", font_size: 12.0,
+                                 text_color: th.MUTED}), {basis: 24, shrink: 0, align: 0})
+        var tgWrap = SDL3.createToggle({w: 46, h: 24, text: ""})
+        var tgGuides = SDL3.createToggle({w: 46, h: 24, text: ""})
+        var tgCur = SDL3.createToggle({w: 46, h: 24, text: ""})
+        var tgColors = SDL3.createToggle({w: 46, h: 24, text: ""})
+        opt_row(vb, "自动换行", tgWrap)
+        opt_row(vb, "缩进参考线", tgGuides)
+        opt_row(vb, "当前行高亮", tgCur)
+        opt_row(vb, "颜色色块", tgColors)
+
+        var btns = SDL3.createHBox({pad_x: 0, pad_y: 8, spacing: 10, justify: 1})
+        var cancel = SDL3.createButton({text: "取消", w: 90, h: 34, font_size: 14,
+                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                        border_color: th.LINE, radius: 4})
+        var apply = SDL3.createButton({text: "应用", w: 96, h: 34, font_size: 14,
+                                       bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                       border: false, radius: 4})
+        btns.add(cancel, {basis: 90, shrink: 0})
+        btns.add(apply, {basis: 96, shrink: 0})
+        vb.add(btns, {basis: 50, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        var od = new OptionsDialog(dlg = d, tgWrap = tgWrap, tgGuides = tgGuides,
+                                   tgCur = tgCur, tgColors = tgColors)
+        g_opt = od
+        cancel.on_click(func() { d.hide() })
+        apply.on_click(func() { apply_options(app, od) })
+        app.win.addOverlayDialog(d)
+    }
+    g_opt.tgWrap.set_on(app.wordWrap)
+    g_opt.tgGuides.set_on(app.indentGuides)
+    g_opt.tgCur.set_on(app.curLine)
+    g_opt.tgColors.set_on(app.colorSwatches)
+    g_opt.onApplied = onApplied
+    g_opt.dlg.show()
+}

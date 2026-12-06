@@ -1,16 +1,22 @@
-// app/project_props.leno —— 「工程属性」浮层（窗口内模态卡片）
+// app/project_props.leno —— 「工程属性」浮层（读取 leno.toml 的只读信息）
 //
-// 只读信息：工程名 / 工程路径 / 运行环境。真正的工程配置（leno.toml 的可编辑项）
-// 等有配置页再接；现在先把菜单项做成真的，不再是一行"下一阶段接入"。
+// 2026-12-06：工程模型接入后不再只是"名字 + 路径"，补上版本 / 入口 / 模块依赖 / 描述。
+// 仍然只读：真正的配置编辑（写回 leno.toml）留到后续阶段。
 import "SDL3" as SDL3
 use SDL3.(OverlayDialog, VBox, HBox, Label, Button)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
+import "../data/project.leno" as proj
 import "../ui/theme.leno" as th
+import strings
 
 export struct ProjectPropsDialog {
     OverlayDialog dlg
     Label nameVal
+    Label versionVal
+    Label entryVal
+    Label depsVal
+    Label descVal
     Label pathVal
 }
 
@@ -22,20 +28,33 @@ func put_row(VBox vb, string caption, Label value) {
     vb.add(value, {basis: 22, shrink: 0, align: 0})
 }
 
+func clip_text(string s, int maxLen): string {
+    if s.len() <= maxLen { return s }
+    return s.slice(0, maxLen - 1) + "…"
+}
+
 export func show_props(IdeApp app, string root) {
     if g_props == null {
         var d = SDL3.createOverlayDialog({
-            w: 460, h: 280, title: "工程属性",
+            w: 520, h: 440, title: "工程属性",
             bg_color: th.BG_PANEL, border_color: th.LINE,
             text_color: th.TEXT, title_size: 15.0,
             close_hover_color: th.RED
         })
 
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 460, h: 240,
-                                  pad_x: 24, pad_y: 12, spacing: 4})
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 520, h: 400,
+                                  pad_x: 24, pad_y: 12, spacing: 2})
         var nameVal = SDL3.createLabel({text: "", font_size: 14.0, text_color: th.TEXT})
+        var versionVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.TEXT})
+        var entryVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.TEXT})
+        var depsVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.TEXT})
+        var descVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.MUTED})
         var pathVal = SDL3.createLabel({text: "", font_size: 13.0, text_color: th.TEXT})
         put_row(vb, "工程名称", nameVal)
+        put_row(vb, "版本", versionVal)
+        put_row(vb, "入口文件", entryVal)
+        put_row(vb, "模块依赖", depsVal)
+        put_row(vb, "描述", descVal)
         put_row(vb, "工程路径", pathVal)
         put_row(vb, "运行环境", SDL3.createLabel({text: ctx.IDE_TARGET, font_size: 13.0,
                                                    text_color: th.MUTED}))
@@ -49,16 +68,30 @@ export func show_props(IdeApp app, string root) {
         vb.add(row, {basis: 50, shrink: 0, align: 3})
         d.set_body(vb)
 
-        var p = new ProjectPropsDialog()
-        p.dlg = d
-        p.nameVal = nameVal
-        p.pathVal = pathVal
+        var p = new ProjectPropsDialog(dlg = d, nameVal = nameVal, versionVal = versionVal,
+                                       entryVal = entryVal, depsVal = depsVal,
+                                       descVal = descVal, pathVal = pathVal)
         g_props = p
         app.win.addOverlayDialog(d)
     }
     if g_props is ProjectPropsDialog => p {
-        p.nameVal.set_text(if app.projectName == "" then "（未打开工程）" else app.projectName)
-        p.pathVal.set_text(if root == "" then "—" else root)
+        if root == "" {
+            p.nameVal.set_text("（未打开工程）")
+            p.versionVal.set_text("—")
+            p.entryVal.set_text("—")
+            p.depsVal.set_text("—")
+            p.descVal.set_text("—")
+            p.pathVal.set_text("—")
+        } else {
+            var info = proj.load(root)
+            p.nameVal.set_text(if info.name == "" then "（未命名）" else info.name)
+            p.versionVal.set_text(if info.version == "" then "—" else info.version)
+            p.entryVal.set_text(if info.entry == "" then "（无：缺少 entry 与 main.leno）" else info.entry)
+            p.depsVal.set_text(if info.requires.len() == 0 then "（无）"
+                               else strings.join(info.requires, "、"))
+            p.descVal.set_text(if info.description == "" then "—" else clip_text(info.description, 56))
+            p.pathVal.set_text(root)
+        }
         p.dlg.show()
     }
 }

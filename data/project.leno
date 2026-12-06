@@ -1,0 +1,94 @@
+// data/project.leno —— 工程元数据（leno.toml 最小解析）
+//
+// 只读 [package]（name/version/description/entry）与 [requires] 的键（模块名）。
+// 不追求完整 TOML：注释、空行、`key = "value"` 这一层足够描述 Leno 工程；
+// 解析失败不报错 —— 缺字段就用目录名/空串兜底，绝不因此打不开工程。
+import dirs
+import files
+import strings
+
+export struct ProjectInfo {
+    string root = ""
+    string name = ""
+    string version = ""
+    string description = ""
+    string entry = ""                  // 相对路径（如 main.leno）；"" = 没有可运行入口
+    Array[string] requires = []
+    Array[string] warnings = []
+}
+
+// 去掉引号外的 # 注释
+func _strip_comment(string s): string {
+    bool inQ = false
+    int i = 0
+    while i < s.len() {
+        string c = s[i]
+        if c == "\"" { inQ = not inQ }
+        if c == "#" and not inQ {
+            if i == 0 { return "" }
+            return s.slice(0, i - 1)
+        }
+        i = i + 1
+    }
+    return s
+}
+
+// 引号外的第一个 '='；没有 ⇒ -1
+func _find_eq(string s): int {
+    bool inQ = false
+    int i = 0
+    while i < s.len() {
+        string c = s[i]
+        if c == "\"" { inQ = not inQ }
+        if c == "=" and not inQ { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+func _unquote(string v): string {
+    if v.len() >= 2 and v.starts_with("\"") and strings.ends_with(v, "\"") {
+        return v.slice(1, v.len() - 2)
+    }
+    return v
+}
+
+export func load(string root): ProjectInfo {
+    var info = new ProjectInfo(root = root, name = dirs.basename(root))
+    string toml = dirs.join(root, "leno.toml")
+    if not files.exists(toml) {
+        info.warnings.add("缺少 leno.toml")
+    } else {
+        string sec = ""
+        for files.read(toml).lines() to raw {
+            string ln = _strip_comment(raw).trim()
+            if ln == "" { continue }
+            if ln.starts_with("[") and strings.ends_with(ln, "]") {
+                sec = ln.slice(1, ln.len() - 2).trim()
+                continue
+            }
+            int eq = _find_eq(ln)
+            if eq < 0 { continue }
+            string k = ln.slice(0, eq - 1).trim()
+            string v = _unquote(ln.slice(eq + 1, ln.len() - 1).trim())
+            if sec == "package" {
+                if k == "name" { info.name = v }
+                eif k == "version" { info.version = v }
+                eif k == "description" { info.description = v }
+                eif k == "entry" { info.entry = v }
+            } eif sec == "requires" {
+                info.requires.add(k)
+            }
+        }
+    }
+    if info.entry == "" and files.exists(dirs.join(root, "main.leno")) {
+        info.entry = "main.leno"
+    }
+    return info
+}
+
+// 入口文件的绝对路径；没有 ⇒ ""
+export func entry_path(ProjectInfo info): string {
+    if info.root == "" or info.entry == "" { return "" }
+    return dirs.join(info.root, info.entry)
+}

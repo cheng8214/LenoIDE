@@ -41,6 +41,8 @@ export func build_title(IdeApp app) {
     mb.addItem(mFile, {label: "新建工程", id: "new_project", shortcut: "Ctrl+N", image: th.icon_path("new")})
     mb.addItem(mFile, {label: "打开工程...", id: "open_project", shortcut: "Ctrl+O", image: th.icon_path("open")})
     mb.addItem(mFile, {label: "保存", id: "save", shortcut: "Ctrl+S", image: th.icon_path("save")})
+    mb.addItem(mFile, {label: "保存全部", id: "save_all", shortcut: "Ctrl+Shift+S", image: th.icon_path("save")})
+    mb.addItem(mFile, {label: "关闭全部标签", id: "close_all_tabs", image: th.icon_path("exit")})
     mb.addSeparator(mFile)
     mb.addItem(mFile, {label: "工程属性", id: "project_props", image: th.icon_path("props")})
     mb.addItem(mFile, {label: "清理缓存", id: "project_clean", image: th.icon_path("clean")})
@@ -86,12 +88,16 @@ export func build_title(IdeApp app) {
     mb.addItem(mView, {label: "重置布局", id: "reset_layout", image: th.icon_path("layout")})
 
     var mRun = mb.addMenu("运行")
-    mb.addItem(mRun, {label: "运行", id: "run", shortcut: "F5", image: th.icon_path("run")})
+    mb.addItem(mRun, {label: "运行工程", id: "run_project", image: th.icon_path("run")})
+    mb.addItem(mRun, {label: "运行当前文件", id: "run", shortcut: "F5", image: th.icon_path("run")})
     mb.addItem(mRun, {label: "调试", id: "debug", shortcut: "F9", image: th.icon_path("debug")})
     mb.addSeparator(mRun)
     mb.addItem(mRun, {label: "检查代码（LSP）", id: "lsp_check", image: th.icon_path("search")})
     mb.addSeparator(mRun)
     mb.addItem(mRun, {label: "停止", id: "stop", image: th.icon_path("stop")})
+
+    var mBuild = mb.addMenu("构建")
+    mb.addItem(mBuild, {label: "打包 / 发布（Windows 单文件）", id: "build", image: th.icon_path("build")})
 
     var mHelp = mb.addMenu("帮助")
     mb.addItem(mHelp, {label: "关于 LenoIDE", id: "about", image: th.icon_path("about")})
