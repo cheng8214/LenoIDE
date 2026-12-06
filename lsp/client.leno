@@ -136,6 +136,14 @@ func wrap_hint(string s, int width): string {
     return out
 }
 
+// 当前激活的编辑器是否就是 path（不是 ⇒ null，避免把诊断画到别的文件上）
+func _editor_for(IdeApp app, string path): Edit? {
+    int at = app.activeTab
+    if at < 0 or at >= app.tabPaths.len() { return null }
+    if app.tabPaths[at] != path { return null }
+    return app.editor
+}
+
 // 把 path 的检查结果（诊断）挂到编辑器 + 问题面板
 func apply(IdeApp app, string path) {
     if g_chkEd is Edit => ed {
@@ -612,7 +620,9 @@ func _open_idx(string key): int {
 func sync_doc(IdeApp app, string path, bool force) {
     string text = text_of(app, path)
     string uri = to_uri(path)
-    g_chkEd = app.editor
+    // ★ 2026-12-06：只有"当前标签就是被检查的文件"时才能把诊断挂到编辑器上 ——
+    //   否则像"打开工程后立刻切到 leno.toml"这种，main.leno 的诊断会画到 toml 上（实测）。
+    g_chkEd = _editor_for(app, path)
     int i = _open_idx(_doc_key(path))
     if i >= 0 {
         g_docPath = g_openPaths[i]
@@ -694,7 +704,9 @@ export func check(IdeApp app, string path, bool force = false) {
     if path == "" { return }
     if text_of(app, path) == "" and not files.exists(path) { return }
     if not ensure_session(app, path) { return }
-    g_chkEd = app.editor
+    // ★ 2026-12-06：只有"当前标签就是被检查的文件"时才能把诊断挂到编辑器上 ——
+    //   否则像"打开工程后立刻切到 leno.toml"这种，main.leno 的诊断会画到 toml 上（实测）。
+    g_chkEd = _editor_for(app, path)
     ensure_doc(app, path, force)
     app.set_status("正在检查 " + dirs.basename(path) + " …")
 }

@@ -39,6 +39,10 @@ string g_projectRoot = ""
 
 // 供其它模块读工程根（explorer 的 .ui 列表要扫它）
 export func project_root(): string { return g_projectRoot }
+
+// ★ 2026-12-06：只有 .leno 才跑 LSP / 悬停 / 补全 / 诊断。
+//   实测：打开 leno.toml 时把 TOML 当 Leno 代码分析 ⇒ 报 9 个"未定义的变量: package/name/…"。
+export func is_leno_file(string path): bool { return path.to_lower().ends_with(".leno") }
 string g_lastDir = "D:\\CLeno"                    // 新建 / 打开工程对话框的默认目录（不参与工程判定）
 ProjectInfo? g_project = null                     // 当前工程的 leno.toml 元数据（没有工程 ⇒ null）
 bool g_restoringSession = false                   // 恢复会话期间不逐文件拉起 LSP 检查
@@ -169,8 +173,7 @@ func _open_text(IdeApp app, string path, string title) {
     if g_termCwd == "" { term_cwd_set(app, dirs.dirname(path)) }
     // 打开后延时跑一次诊断（等控件布局稳定 + 服务端启动）
     // .ui 是 JSON，不是 Leno 代码 ⇒ 不用跑语法诊断
-    if not g_restoringSession and editor.is_text_tab(app)
-       and not path.to_lower().ends_with(".ui") {
+    if not g_restoringSession and editor.is_text_tab(app) and is_leno_file(path) {
         string p = path
         app.win.addTimerOnce(250, func() { lsp.check(app, p) })
     }
@@ -240,7 +243,7 @@ export func restore_session(IdeApp app) {
             app.editor.scroll_to_line(ln)
         }
         string ap = editor.active_path(app)
-        if ap != "" { app.win.addTimerOnce(250, func() { lsp.check(app, ap) }) }
+        if ap != "" and is_leno_file(ap) { app.win.addTimerOnce(250, func() { lsp.check(app, ap) }) }
     }
     app.set_status("已恢复上次会话（" + _str(app.tabNames.len()) + " 个标签）")
 }
@@ -304,6 +307,7 @@ export func menu(IdeApp app, string menuName, string id) {
         if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
         string p = editor.active_path(app)
         if p == "" { app.set_status("没有打开的文件"); return }
+        if not is_leno_file(p) { app.set_status("只有 .leno 文件支持 LSP 诊断"); return }
         app.bottomTabs.set_active(2)      // 手动检查：切到「问题」页看结果
         lsp.check(app, p)
         return
@@ -615,7 +619,7 @@ export func hover_pos(IdeApp app, int line, int col, float mx, float my) {
     SDL3.tipClearEx(HOVER_OWNER)
     if line < 0 or not editor.is_text_tab(app) { return }
     string path = editor.active_path(app)
-    if path == "" { return }
+    if path == "" or not is_leno_file(path) { return }
     g_hoverX = mx
     g_hoverY = my
     app.win.addTimerOnce(350, func() {
@@ -692,6 +696,7 @@ export func install_hooks(IdeApp app) {
 }
 
 export func complete(IdeApp app) {
+    if not is_leno_file(editor.active_path(app)) { return }
     if not editor.is_text_tab(app) { return }
     string path = editor.active_path(app)
     if path == "" { return }
@@ -1361,7 +1366,7 @@ export func save(IdeApp app) {
         app.set_status("已保存 " + path)
         // 保存后跑一次 LSP 诊断（异步，不阻塞界面）。force：文本可能没变，
         // 但磁盘上被 import 的模块可能变了 ⇒ 强发一次 didChange 让服务端重编
-        lsp.check(app, path, true)
+        if is_leno_file(path) { lsp.check(app, path, true) }
     } catch e {
         app.set_status("保存失败: " + path)
     }
