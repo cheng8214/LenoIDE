@@ -16,12 +16,12 @@ import "../ui/theme.leno" as th
 // ==================== 模板定义 ====================
 // 模板 id：0=控制台 1=窗口 2=纯库
 export func template_names(): Array[string] {
-    return ["控制台程序", "窗口程序 (SDL3 · .ui 布局)", "纯库 / 模块（无窗口无控制台）"]
+    return ["控制台程序", "窗口程序 (SDL3 · .ui 布局)", "窗口程序 (SDL3 · 手写代码布局)", "纯库 / 模块（无窗口无控制台）"]
 }
 
 func toml_content(string name, int tmpl): string {
     string dep = ""
-    if tmpl == 1 { dep = "\n[requires]\nLenoSDL3 = \">=0.1.0\"\n" }
+    if tmpl == 1 or tmpl == 2 { dep = "\n[requires]\nLenoSDL3 = \">=0.1.0\"\n" }
     return "[package]\n"
          + "name = \"" + name + "\"\n"
          + "version = \"0.1.0\"\n"
@@ -85,6 +85,38 @@ func main_ui(string name): string {
          + "}\n"
 }
 
+// 手写代码布局（不用 .ui）：想完全掌控就选这个
+func main_window_code(string name): string {
+    return "// " + name + " —— 窗口程序（手写代码布局，不用 .ui）\n"
+         + "import \"SDL3\" as SDL3\n"
+         + "use SDL3.(Event, Renderer, WindowFlag)\n"
+         + "\n"
+         + "main() {\n"
+         + "    SDL3.ttfInit()\n"
+         + "    SDL3.setTheme(SDL3.lightTheme())\n"
+         + "    var win = SDL3.createWindow({\n"
+         + "        title: \"" + name + "\", w: 640, h: 420, flags: WindowFlag.RESIZABLE\n"
+         + "    })\n"
+         + "    if not win.ok { return }\n"
+         + "\n"
+         + "    // 控件直接在代码里建、用 x/y 摆位（Label 不用写 w/h，宽度跟文字走）\n"
+         + "    var title = SDL3.createLabel({x: 28, y: 24, text: \"" + name + "\", font_size: 22})\n"
+         + "    var tip = SDL3.createLabel({x: 28, y: 68, text: \"点下面的按钮试试\", font_size: 14})\n"
+         + "    var btn = SDL3.createButton({x: 28, y: 108, w: 140, h: 38,\n"
+         + "                                text: \"点我\", type: \"primary\"})\n"
+         + "    btn.on_click(func() { tip.set_text(\"你好，" + name + "！\") })\n"
+         + "\n"
+         + "    win.add(title)\n"
+         + "    win.add(tip)\n"
+         + "    win.add(btn)\n"
+         + "\n"
+         + "    win.run(\n"
+         + "        func(Event e): bool { return not e.isQuit() },\n"
+         + "        func(Renderer r) { r.clearColor(#F7F8FAFF) })\n"
+         + "    SDL3.ttfQuit()\n"
+         + "}\n"
+}
+
 func lib_module(string name): string {
     return "// " + name + " —— 纯库模块（无窗口无控制台）\n"
          + "// 其它工程用 import \"" + name + "\" 引入\n"
@@ -104,7 +136,8 @@ export func create_project(string root, string name, int tmpl): string {
     string mainRel = "main.leno"
     string mainBody = ""
     if tmpl == 1 { mainBody = main_window(name) }
-    eif tmpl == 2 {
+    eif tmpl == 2 { mainBody = main_window_code(name) }
+    eif tmpl == 3 {
         mainRel = "lib\\" + name + ".leno"
         dirs.mkdir_p(dirs.join(proj, "lib"))
         mainBody = lib_module(name)
@@ -156,14 +189,14 @@ export func create_dialog(Window win, string defaultRoot,
     np.onOpen = onOpen
 
     np.dlg = SDL3.createOverlayDialog({
-        w: 480, h: 400, title: "新建 Leno 工程",
+        w: 480, h: 436, title: "新建 Leno 工程",
         bg_color: th.BG_PANEL, border_color: th.LINE,
         text_color: th.TEXT, title_size: 15.0,
         close_hover_color: th.RED,
         dismiss_on_scrim: false
     })
 
-    var body = SDL3.createVBox({x: 0, y: 0, w: 480, h: 360, pad_x: 20, pad_y: 12, spacing: 8})
+    var body = SDL3.createVBox({x: 0, y: 0, w: 480, h: 396, pad_x: 20, pad_y: 12, spacing: 8})
 
     body.add(SDL3.createLabel({text: "工程名称", font_size: 13.0,
                                text_color: th.MUTED}), {basis: 22, shrink: 0, align: 0})

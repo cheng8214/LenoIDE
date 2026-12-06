@@ -138,6 +138,8 @@ TitleBar（菜单嵌入）
 - **控制台程序**：`main.leno` + `leno.toml`，用 `print` 输出
 - **窗口程序 (SDL3 · .ui 布局)**：`leno.toml`（含 `[requires] LenoSDL3`）+ `main.leno` + **`ui/main.ui`**
   —— **一个窗口一个 .ui**：结构和样式都在 JSON 里，`main.leno` 只写行为（按 id 绑事件）
+- **窗口程序 (SDL3 · 手写代码布局)**：`main.leno` + `leno.toml`，控件直接在代码里
+  `createXxx({x,y,…})` 建、`win.add()` 摆位（不用 .ui，想完全掌控就选这个）
 - **纯库 / 模块**：`lib/<工程名>.leno` + `leno.toml`，无窗口无控制台，导出 `add(a,b)` 示例
 
 创建后在父目录下生成 `<工程名>/` 文件夹，IDE **直接进入这个真实工程**：标题栏显示工程名、
