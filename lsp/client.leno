@@ -50,6 +50,12 @@ string g_schedPath = ""
 float g_lastEdit = 0.0
 const float EDIT_IDLE_MS = 700.0
 
+// ★ 2026-12-06：日志回调 —— 由 UI 注册到「日志」页（这里不 import UI，避免循环依赖）。
+//   默认是空实现（Leno 不支持 `var x: 类型` 标注，用 lambda 的推断类型来定）。
+var g_logCb = func(string s) { }
+export func on_log(func(string):void cb) { g_logCb = cb }
+func logmsg(string s) { g_logCb(s) }
+
 // 可执行文件位置（跟随入口脚本目录：ide.leno 旁边）
 export func exe_path(): string {
     string base = dirs.dirname(_script())
@@ -167,6 +173,8 @@ func apply(IdeApp app, string path) {
         })
     }
     problems_show(app, dirs.basename(path), path, entries, ne, nw)
+    // 「日志」页：每次诊断一条（文件 + 条数），便于确认 LSP 在干活
+    logmsg("诊断 " + dirs.basename(path) + "：" + _str(ne) + " 错误 / " + _str(nw) + " 警告")
 }
 
 // 把一组问题渲染进「问题」页（树）：汇总行（N 个错误，N 个警告）+ 按文件分组 + 每条诊断
@@ -237,13 +245,16 @@ func ensure_session(IdeApp app, string path): bool {
     g_version = 0
     if not available() {
         app.set_status("LSP 不可用：找不到 " + exe_path())
+        logmsg("语言服务不可用：找不到 " + exe_path())
         return false
     }
     int h = _spawn_pipe(g_exe, "")
     if h <= 0 {
         app.set_status("LSP 启动失败")
+        logmsg("语言服务启动失败（_spawn_pipe 返回 " + _str(h) + "）")
         return false
     }
+    logmsg("语言服务已启动（handle " + _str(h) + "）")
     g_handle = h
     string rootUri = "file:///" + (if g_root == "" then dirs.dirname(path).replace("\\", "/") else g_root)
     Dict init1 = {
@@ -338,7 +349,10 @@ func drain_frames(): bool {
 
 func stop_session() {
     g_pumping = false
-    if g_handle > 0 { _kill(g_handle) }
+    if g_handle > 0 {
+        _kill(g_handle)
+        logmsg("语言服务已停止")
+    }
     g_handle = -1
     g_buf = ""
     g_docPath = ""

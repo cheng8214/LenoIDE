@@ -221,14 +221,36 @@ const int RUN_IDLE_MS = 120000
 
 export func is_running(): bool { return g_running }
 
-// 程序输出双写：「终端」页（历史文本，输入输出同屏）+「输出」页（完整日志）
+// 键盘焦点在"编辑器 / 终端"之间切换。
+//   ⚠ 两个坑（都实测过）：
+//   ① 不用 `win.focus_widget()`：它要求控件在窗口焦点链里（TabControl 页里的控件不保证在
+//      ⇒ 静默忽略，焦点根本不动）。
+//   ② **必须推迟一帧**：工具栏按钮是在 `mouse down` 就回调的（`sdl_button.leno` 里
+//      `if ev.isMouseButtonDown() { … onClick() }`），而这次 mouse down 会**继续广播**
+//      给终端 Edit ⇒ 它判定"点不在我身上" ⇒ `blur()`，把刚设上的焦点当场清掉
+//      （症状：点运行后光标还在编辑器里闪，非要用鼠标点一下终端才行）。
+//      推迟到事件派发结束之后（1ms 定时器）再切，就绕开了这次广播。
+func focus_term(IdeApp app) {
+    app.win.addTimerOnce(1, func() {
+        app.editor.blur()
+        app.console.focus()      // focus() 会立刻显示光标（见 sdl_edit 的 focus）
+    })
+}
+
+func focus_editor(IdeApp app) {
+    app.win.addTimerOnce(1, func() {
+        app.console.blur()
+        app.editor.focus()
+    })
+}
+
+// 程序输出只进「终端」（★ 2026-12-06：原来还抄一份到「输出」页，纯重复 —— 那页改接 IDE 日志了）
 //   ⚠ text 按**原文**追加（可能不带换行）—— 程序把提示打成半行时（`input("请输入…")`），
 //     这里若自己补 \n，用户随后敲的字就会另起一行（真终端里应该接在同一行）。
 func run_echo(IdeApp app, string text) {
     if text == "" { return }
     g_termHist = g_termHist + text
     term_refresh(app)
-    output_write(app, text)
 }
 
 func run_cleanup() {
@@ -277,23 +299,25 @@ func run_finish(IdeApp app, int code) {
     run_cleanup()
     g_termCur = ""
     term_refresh(app)                  // 恢复提示符行
+    int cost = _int(times.ms() - g_runStart)
     if isFile {
         // ★ 终端里**不打印**"[完成] 进程已退出，代码 0"（真 shell 没这句，用户对比过）；
-        //   这些收尾信息只进「输出」页，状态栏给结果
+        //   收尾信息只进「日志」页，状态栏给结果
+        string name = dirs.basename(editor.active_path(app))
         if code == 0 {
-            output_write(app, "[完成] 进程已退出，代码 0")
-            app.set_status("运行完成")
+            log_write(app, "运行 " + name + " 结束：退出码 0，耗时 " + _str(cost) + " ms")
+            app.set_status("运行完成（" + _str(cost) + " ms）")
         } else {
-            output_write(app, "[失败] 进程已退出，代码 " + _str(code))
+            log_write(app, "运行 " + name + " 失败：退出码 " + _str(code) + "，耗时 " + _str(cost) + " ms")
             problems_fill(app, g_runAll)   // 失败 ⇒ 错误行汇总到「问题」并切过去
             app.set_status("运行失败（代码 " + _str(code) + "）")
             app.bottomTabs.set_active(2)
         }
-        app.editor.focus()
+        focus_editor(app)
     } else {
-        if code != 0 { output_write(app, "[退出码 " + _str(code) + "]") }
+        if code != 0 { log_write(app, "命令退出码 " + _str(code)) }
         app.set_status("命令完成")
-        app.console.focus()
+        focus_term(app)
     }
 }
 
@@ -375,7 +399,9 @@ export func run(IdeApp app) {
     term_cwd_set(app, dirs.dirname(path))    // 提示符跟着当前文件所在目录
     term_echo_cmd(app, "leno \"" + dirs.basename(path) + "\"")
     app.bottomTabs.set_active(0)      // 切到「终端」：输入输出同屏，光标就在提示符后
-    app.console.focus()
+    // ★ 2026-12-06：点运行后**焦点真的交给终端**（编辑器必须 blur —— 否则两个都 focused，
+    //   键盘事件两边都收，用户看到的是"光标在编辑器闪、打字进不去程序"）
+    focus_term(app)
     app.set_status("运行中…（程序要输入时直接在终端输入后回车）")
     app.win.addTimerOnce(80, func() { run_poll(app) })
 }
@@ -643,7 +669,7 @@ export func stop(IdeApp app) {
     if g_termHist != "" and not strings.ends_with(g_termHist, "\n") { g_termHist = g_termHist + "\n" }
     g_termCur = ""
     run_echo(app, "[已停止]\n")
-    app.editor.focus()
+    focus_editor(app)
     app.set_status("已停止运行")
 }
 
@@ -693,12 +719,20 @@ export func console_write(IdeApp app, string msg) {
     app.console.scroll_to_bottom()
 }
 
-// 输出页（运行 / 构建日志；运行开始会自动切到这一页）
-export func output_write(IdeApp app, string msg) {
+// 日志页：IDE / 语言服务的事件流水（★ 2026-12-06 从「输出」改用途）
+//   程序的 stdout 只进终端 —— 两边都写等于重复一份，用户明确觉得多余。
+//   这里改成"发生了什么"：LSP 启停/诊断条数/耗时/异常，带时间戳。
+export func log_write(IdeApp app, string msg) {
     var old = app.outputEdit.get_text()
     if old.len() > 20000 { old = old.slice(old.len() - 15000, old.len() - 1) }
-    app.outputEdit.set_text(old + msg + "\n")
+    string ts = times.format(times.now(), "%H:%M:%S")
+    app.outputEdit.set_text(old + "[" + ts + "] " + msg + "\n")
     app.outputEdit.scroll_to_bottom()
+}
+
+// 兼容旧调用点（不带时间戳地写日志页）
+export func output_write(IdeApp app, string msg) {
+    log_write(app, msg)
 }
 
 // 问题页：从编译器输出里挑出错误行汇总（没有匹配行就退化为整段输出）
@@ -745,7 +779,7 @@ export func goto_problem(IdeApp app, int id) {
     app.editor.set_cursor(line, col)
     app.editor.select_range(line, col, el, ec)
     app.editor.scroll_to_line(line)
-    app.editor.focus()                   // 点完树焦点还给编辑器，接着就能打字
+    focus_editor(app)                    // 点完树焦点还给编辑器，接着就能打字
     app.set_status("跳转到 " + dirs.basename(path) + ":" + _str(line + 1) + ":" + _str(col + 1))
 }
 

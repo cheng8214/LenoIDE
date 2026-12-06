@@ -1,19 +1,21 @@
-// ui/console.leno —— 底部面板：终端 / 输出 / 问题 三个可点击页签
+// ui/console.leno —— 底部面板：终端 / 日志 / 问题 三个可点击页签
 //
-// 原来是三个 Label 假页签（点了没反应），现在用 TabControl：
-//   终端 —— 欢迎语 + 命令输入（交互）
-//   输出 —— 运行 / 构建日志（app_actions 写入，运行开始自动切过来）
-//   问题 —— 编译错误汇总（运行失败自动切过来）
+// 终端 —— 真终端（历史 + 输入同一块，见 app_actions 的 term_*）
+// 日志 —— IDE / 语言服务事件（LSP 启停、诊断条数、运行耗时）；程序输出**不**写这里
+// 问题 —— 诊断树（LSP + 编译错误），点一条跳转
 import "SDL3" as SDL3
 use SDL3.(VBox, HBox, Edit, Label, Button, TabControl, HiSpan)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
+import "../lsp/client.leno" as lsp
 import "theme.leno" as th
 
 export func build_console(IdeApp app): TabControl {
     app.bottomTabs = SDL3.createTabControl({
-        tabs: ["终端", "输出", "问题"], active: 0,
+        // ★ 2026-12-06：页 1 从「输出」改成「日志」—— 运行输出已经在终端里了，
+        //   再抄一份纯属重复；这里改接 IDE / 语言服务自己的事件（LSP 启停、诊断结果、耗时）
+        tabs: ["终端", "日志", "问题"], active: 0,
         font_size: 13.0,
         tab_h: 28,
         bg_color: th.BG_INPUT,
@@ -51,10 +53,13 @@ export func build_console(IdeApp app): TabControl {
     app.bottomTabs.setPageLayout(0, term)
     act.term_init(app)
 
-    // ==================== 页 1：输出（运行 / 构建日志）====================
+    // ==================== 页 1：日志（IDE / 语言服务事件）====================
+    // 程序的 stdout 只进终端；这里是"发生了什么"的流水（LSP 启动/诊断条数/耗时/异常）
     app.outputEdit = SDL3.createEdit({
         multiline: true, font_size: 13.0, font_path: th.CODE_FONT,
-        bg_color: th.BG_INPUT, text_color: th.TEXT, border: false, readonly: true
+        bg_color: th.BG_INPUT, text_color: th.TEXT, border: false, readonly: true,
+        // 自动换行：日志一行可能很长（路径 + 消息），不换行会被横向滚动把左边裁掉
+        wordWrap: true
     })
     app.outputEdit.set_text("")
     var outPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
@@ -81,6 +86,10 @@ export func build_console(IdeApp app): TabControl {
     var prPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     prPage.add(app.problemsTree, {grow: 1, shrink: 1, align: 3})
     app.bottomTabs.setPageLayout(2, prPage)
+
+    // 语言服务的事件接到「日志」页（lsp 模块不 import UI，用回调注入，避免循环依赖）
+    lsp.on_log(func(string s) { act.log_write(app, s) })
+    act.log_write(app, "LenoIDE 0.1.0 已启动")
 
     return app.bottomTabs
 }
