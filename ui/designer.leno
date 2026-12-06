@@ -51,16 +51,67 @@ string g_pendLabel = ""
 
 // 工具箱（左栏）拖放：把"待放置的控件"告诉设计页（g_pendId 是模块私有的）
 float g_pendLx = -1.0, g_pendLy = -1.0   // 待放置时指针在画布内的局部坐标（-1 = 还没进过画布）
+float g_canvasW = 0.0, g_canvasH = 0.0   // 画布在窗口里的矩形（轮询里判断指针在不在画布上）
+bool  g_pendDown = false                 // 这一轮拖拽里**见到过**按下（否则别急着判定"松手"）
+float g_pendT0 = 0.0                     // 武装时刻（给按下状态一个宽限期）
 
 // 画布 on_mouse_move 调进来（局部坐标，与 on_mouse_down 同一口径）
 func pend_track(float cx, float cy) {
     if g_pendId != "" { g_pendLx = cx; g_pendLy = cy }
 }
 
-export func arm_widget(string id, string label) {
+export func arm_widget(string id, string label, IdeApp app) {
     g_pendLx = -1.0; g_pendLy = -1.0
+    g_pendDown = false
+    g_pendT0 = times.ms()
     g_pendId = id
     g_pendLabel = label
+    pend_tick(app)
+}
+
+// ★ 2026-12-06：拖拽期间**主动轮询**（16ms 一次）。
+//   为什么需要：拖拽开始时指针被工具箱那个格子捕获，画布收不到 motion；整窗又只在"有事件"
+//   时才重绘 ⇒ 幽灵卡在起点、松手也不处理，直到下次按键/鼠标事件才"突然落进去"（用户实测）。
+func pend_tick(IdeApp app) {
+    if g_pendId == "" { return }
+    var[float, float](mpx, mpy) = SDL3.currentMousePos()
+    bool inCanvas = g_canvasW > 0.0 and mpx >= g_canvasX and mpx <= g_canvasX + g_canvasW
+                    and mpy >= g_canvasY and mpy <= g_canvasY + g_canvasH
+    if inCanvas {
+        g_pendLx = mpx - g_canvasX
+        g_pendLy = mpy - g_canvasY
+    }
+    bool downNow = SDL3.mouseLeftDown()
+    if downNow { g_pendDown = true }
+    if not downNow {
+        // 还没见到过"按下"：给 200ms 宽限（按下事件与 SDL 状态之间可能差一拍）
+        if not g_pendDown and times.ms() - g_pendT0 < 200.0 {
+            SDL3.requestRedraw()
+            app.win.addTimerOnce(16, func() { pend_tick(app) })
+            return
+        }
+        string pid = g_pendId
+        float lx = g_pendLx
+        float ly = g_pendLy
+        g_pendId = ""
+        g_pendLabel = ""
+        g_pendLx = -1.0
+        g_pendLy = -1.0
+        if lx >= 0.0 {
+            var p = _to_design(lx, ly)
+            float dx = p[0]
+            float dy = p[1]
+            if dx < 0.0 { dx = 0.0 }
+            if dy < 0.0 { dy = 0.0 }
+            if dx > g_winW - 8.0 { dx = g_winW - 8.0 }
+            if dy > g_winH - 8.0 { dy = g_winH - 8.0 }
+            ui_add(pid, dx, dy)
+        }
+        SDL3.requestRedraw()
+        return
+    }
+    SDL3.requestRedraw()
+    app.win.addTimerOnce(16, func() { pend_tick(app) })
 }
 export func is_pending(string id): bool { return g_pendId == id }
 
@@ -1395,6 +1446,8 @@ func _ui_add_widget(string pid, float x, float y) {
 func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     g_canvasX = ox
     g_canvasY = oy
+    g_canvasW = cw
+    g_canvasH = ch
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }
     float margin = 10.0
     float topPad = 22.0
@@ -1415,39 +1468,8 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
                    + "    " + dirs.basename(g_uiPath),
                    g_ox, g_oy - 17.0, th.MUTED)
     }
-    // 拖放：只在这里**记录指针**（幽灵本身在窗口叠加层画，见 draw_drag_ghost）
-    if g_pendId != "" {
-        var[float, float](mpx, mpy) = SDL3.currentMousePos()
-        // ⚠ 拖拽是从**左栏工具箱**开始的 ⇒ 指针被那个格子捕获，画布收不到 motion。
-        //   所以"指针在画布内"只能在这里用自己的指针位置记（局部坐标 = 窗口坐标 - 画布原点）。
-        if mpx >= ox and mpx <= ox + cw and mpy >= oy and mpy <= oy + ch {
-            g_pendLx = mpx - ox
-            g_pendLy = mpy - oy
-        }
-        if not SDL3.mouseLeftDown() and g_pendLx < 0.0 {
-            // 松手时指针不在画布里（比如又落回工具箱）⇒ 取消，别留一个幽灵跟着鼠标
-            g_pendId = ""
-            g_pendLabel = ""
-        }
-        if not SDL3.mouseLeftDown() and g_pendLx >= 0.0 {
-            // ⚠ 落点用**画布局部坐标**换算（_to_design 与点选/拖动同一套），
-            //   不能拿窗口坐标去减 g_ox/g_oy —— 一旦画布不在窗口原点，就会整体偏移
-            //   （用户实测：拖进来的控件跑到画布外面/下面去了）。
-            var p = _to_design(g_pendLx, g_pendLy)
-            float dx = p[0]
-            float dy = p[1]
-            if dx < 0.0 { dx = 0.0 }
-            if dy < 0.0 { dy = 0.0 }
-            if dx > g_winW - 8.0 { dx = g_winW - 8.0 }
-            if dy > g_winH - 8.0 { dy = g_winH - 8.0 }
-            string pid = g_pendId
-            g_pendId = ""
-            g_pendLabel = ""
-            g_pendLx = -1.0
-            g_pendLy = -1.0
-            ui_add(pid, dx, dy)
-        }
-    }
+    // 拖放的"记录指针 / 松手落点"都在 pend_tick()（16ms 轮询）里做 ——
+    //   绘制只在有帧时跑，拖拽期间可能根本没有帧（幽灵卡住、松手不生效，用户实测）。
     bool tex = _render_offscreen(r)
     if tex {
         r.drawTextureAt(g_tex, g_ox, g_oy, ww, wh)

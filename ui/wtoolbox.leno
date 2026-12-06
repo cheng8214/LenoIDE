@@ -112,7 +112,7 @@ func _item(IdeApp app, string pid, string label, string typ): Canvas {
     })
     c.on_mouse_down(func(float mx, float my, int btn) {
         if btn != 1 { return }
-        designer.arm_widget(pid, label)
+        designer.arm_widget(pid, label, app)
         app.set_status("拖到画布上放置「" + label + "」")
         SDL3.requestRedraw()
     })
