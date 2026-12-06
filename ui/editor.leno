@@ -206,7 +206,9 @@ export func is_text_tab(IdeApp app): bool {
 // 打开一个磁盘文件为新标签（新建工程创建后调用）
 export func open_file(IdeApp app, string path, string title) {
     import files
+    import dirs
     if not files.exists(path) { app.set_status("打不开文件: " + path); return }
+    if dirs.is_dir(path) { return }   // 目录不是文件（资源管理器点文件夹时保护一下）
     // 图片 / 二进制先分流，绝不再把字节当文本塞进 Edit
     if is_image_ext(path) { open_image(app, path, title); return }
     if is_binary_ext(path) { open_binary_info(app, path, title); return }

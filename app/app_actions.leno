@@ -109,6 +109,7 @@ export func open_path(IdeApp app, string path) {
         app.set_status("打不开文件: " + path)
         return
     }
+    if dirs.is_dir(path) { return }   // 目录不是文件（双保险：打开标签的入口只处理文件）
     string title = dirs.basename(path)
     for app.tabNames.len() to i {
         if app.tabNames[i] == title {
