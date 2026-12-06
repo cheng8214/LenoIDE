@@ -132,6 +132,10 @@ func add_prop_row(IdeApp app, int line, string key, string raw) {
     var e = SDL3.createEdit({h: 24, font_size: 12.0, text: shown,
                              bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
     e.on_enter(func() { commit_prop(app, propLine, propKey, e.get_text(), propQuoted) })
+    // ★ 2026-12-06：改完不按回车、直接点别处也应该生效（用户实测：输完没反应）
+    e.on_blur(func() {
+        if e.get_text() != shown { commit_prop(app, propLine, propKey, e.get_text(), propQuoted) }
+    })
     row.add(e, {grow: 1, shrink: 1, align: 3})
     app.sidePropsBox.add(row, {basis: 26, shrink: 0, align: 3})
 }
@@ -186,6 +190,10 @@ func build_prop_form(IdeApp app, Dict d) {
         text: typ + " · " + name + " · 行 " + _str(line + 1),
         font_size: 12.0, text_color: th.MUTED
     }), {basis: 20, shrink: 0, align: 3})
+    // 明确写出提交方式（原来只有回车生效，用户输完点别处会以为没反应）
+    app.sidePropsBox.add(SDL3.createLabel({
+        text: "改完按回车或点别处生效", font_size: 11.0, text_color: th.DIM
+    }), {basis: 16, shrink: 0, align: 3})
     if props == "" {
         app.sidePropsBox.add(SDL3.createLabel({
             text: "源码里没有常见属性", font_size: 12.0, text_color: th.DIM
