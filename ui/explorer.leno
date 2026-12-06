@@ -145,7 +145,8 @@ export func build_ui_list(IdeApp app): VBox {
 // 左栏外壳：两个页签（资源管理器 / UI 设计器）
 export func build_left_tabs(IdeApp app): TabControl {
     var tc = SDL3.createTabControl({
-        tabs: ["资源管理器", "UI 设计器"], active: 0, font_size: 13.0
+        tabs: ["资源管理器", "UI 设计器"], active: 0, font_size: 13.0,
+        tab_radius: 0          // 方形页签（默认 8 是胶囊形，贴在左栏顶上看着别扭）
     })
     tc.setPageLayout(0, build_explorer(app))
     tc.setPageLayout(1, build_ui_list(app))
