@@ -67,14 +67,10 @@ export func build(IdeApp app) {
         eif id == "lsp_refs" { act.find_references(a) }
     })
 
-    // 左栏内部：资源管理器 / 控件工具箱（纵向 splitter；工具箱由视图菜单显隐）
-    app.leftSplit = SDL3.createSplitter({
-        orientation: 1, ratio: st.rLeft,
-        min_first: 120, min_second: 120,
-        sep_width: 2, hit_pad: 3
-    })
-    app.leftSplit.set_first(explorer.build_explorer(app))
-    app.leftSplit.set_second(toolbox.build_toolbox(app))
+    // 左栏内部：资源管理器（撑满）+ 控件工具箱（底部固定高度，内容刚好放下）
+    app.leftPanel = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    app.leftPanel.add(explorer.build_explorer(app), {grow: 1, shrink: 1, align: 3})
+    app.leftPanel.add(toolbox.build_toolbox(app), {basis: ctx.TOOLBOX_H, shrink: 0, align: 3})
 
     // 外栏：左栏 | 内栏
     app.outer = SDL3.createSplitter({
@@ -82,7 +78,7 @@ export func build(IdeApp app) {
         min_first: 180, min_second: 420,
         sep_width: 2, hit_pad: 3
     })
-    app.outer.set_first(app.leftSplit)
+    app.outer.set_first(app.leftPanel)
     app.outer.set_second(app.inner)
 
     var body = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0})

@@ -167,14 +167,20 @@ export func restore_session(IdeApp app) {
 
 // 「视图」菜单里那些开关项的勾，与 IdeApp 的布尔状态对齐。
 // 每次切换后（以及构建菜单时）调一次 —— MenuBar 的勾是绘制态，不会自己去看 app。
-// 左栏整体显隐：资源管理器 / 工具箱都关 ⇒ 整列收起（编辑区占满）；
-// 否则整列显示，内部再按各自开关收起对应半栏。
+// 左栏显隐：资源管理器 / 工具箱都关 ⇒ 整列收起（编辑区占满）；
+// 否则按各自开关把两块装回 leftPanel（VBox 里"摘下"就等于不占高度）。
 export func apply_left_visibility(IdeApp app) {
     bool showLeft = app.showExplorer or app.showToolbox
     app.outer.set_first_visible(showLeft)
     if not showLeft { return }
-    app.leftSplit.set_first_visible(app.showExplorer)
-    app.leftSplit.set_second_visible(app.showToolbox)
+    app.leftPanel.remove(app.explorerPanel)
+    app.leftPanel.remove(app.toolbox)
+    if app.showExplorer {
+        app.leftPanel.add(app.explorerPanel, {grow: 1, shrink: 1, align: 3})
+    }
+    if app.showToolbox {
+        app.leftPanel.add(app.toolbox, {basis: ctx.TOOLBOX_H, shrink: 0, align: 3})
+    }
 }
 
 export func sync_menu_checks(IdeApp app) {
@@ -1846,7 +1852,6 @@ export func reset_layout(IdeApp app) {
     app.outer.set_ratio(st.rOuter)
     app.inner.set_ratio(st.rInner)
     app.mid.set_ratio(st.rMid)
-    app.leftSplit.set_ratio(st.rLeft)
     // 重置布局顺带把被隐藏的侧栏恢复（不然"重置"之后还是空的）
     apply_left_visibility(app)
     app.inner.set_second_visible(app.showInspector)

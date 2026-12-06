@@ -5,7 +5,7 @@
 //   · 文件里没有 `import "SDL3"` 时顺带补一行 import
 //   · 搜索框真正过滤控件目录
 import "SDL3" as SDL3
-use SDL3.(GroupBox, VBox, GridLayout, Edit, Button)
+use SDL3.(VBox, HBox, GridLayout, Edit, Button, Label)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
@@ -135,8 +135,9 @@ func fill_grid(IdeApp app, GridLayout grid, string filter): int {
         }
         string id = d.id
         var b = SDL3.createButton({text: d.label, w: 76, h: 28, font_size: 12,
-                                   bg_color: th.BG_PANEL2, text_color: th.TEXT,
-                                   border_color: th.LINE, tip: "插入 " + d.typ})
+                                   bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
+                                   text_color: th.TEXT, border_color: th.LINE,
+                                   shadow: false, radius: 4, tip: "插入 " + d.typ})
         b.on_click(func() { insert_widget(app, id) })
         grid.add(b, {})
         n = n + 1
@@ -144,12 +145,19 @@ func fill_grid(IdeApp app, GridLayout grid, string filter): int {
     return n
 }
 
-export func build_toolbox(IdeApp app): GroupBox {
-    var box = SDL3.createGroupBox({title: "控件工具箱", font_size: th.FS_TITLE,
-                                  bg_color: th.BG_PANEL, title_color: th.MUTED,
-                                  border_color: th.LINE})
-    var vb = SDL3.createVBox({pad_x: 4, pad_y: 6, spacing: 6})
+// 左栏底部区块：与资源管理器同款标题行 + 搜索 + 3×3 按钮（无外框，高度固定）
+export func build_toolbox(IdeApp app): VBox {
+    var sec = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    // 顶部 1px 分隔线（与上方资源管理器分开）
+    sec.add(SDL3.createSeparator({dir: 0, thickness: 1, color: th.LINE, alpha: 255}),
+            {basis: 1, shrink: 0, align: 3})
 
+    var head = SDL3.createHBox({pad_x: 12, pad_y: 4, spacing: 6})
+    head.add(SDL3.createLabel({text: "控件工具箱", font_size: th.FS_SMALL,
+                               text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
+    sec.add(head, {basis: 28, shrink: 0, align: 3})
+
+    var body = SDL3.createVBox({pad_x: 8, pad_y: 4, spacing: 6})
     var search = SDL3.createEdit({h: 26, font_size: 12, placeholder: "搜索控件（按钮 / 文本）",
                                  bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
     var grid = SDL3.createGridLayout({cols: 3, spacing: 6, pad_x: 0, pad_y: 0,
@@ -158,12 +166,12 @@ export func build_toolbox(IdeApp app): GroupBox {
         int n = fill_grid(app, grid, search.get_text())
         app.set_status("工具箱：匹配 " + _str(n) + " 个控件")
     })
-    vb.add(search, {basis: 26, shrink: 0, align: 3})
+    body.add(search, {basis: 26, shrink: 0, align: 3})
 
     fill_grid(app, grid, "")
-    vb.add(grid, {grow: 1, shrink: 1, align: 3})
+    body.add(grid, {grow: 1, shrink: 1, align: 3})
+    sec.add(body, {grow: 1, shrink: 1, align: 3})
 
-    box.setLayoutPadded(vb, 6)
-    app.toolbox = box
-    return box
+    app.toolbox = sec
+    return sec
 }

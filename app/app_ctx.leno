@@ -3,7 +3,7 @@
 // 约定：ui/*.leno 里的 build_xxx(app) 负责创建控件并写回这里；
 //       app/app_actions.leno 只通过这里的引用改状态，不创建控件。
 import "SDL3" as SDL3
-use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel, MenuBar, GroupBox)
+use SDL3.(Window, TitleBar, TreeView, TabControl, Edit, Label, Splitter, Button, Panel, MenuBar, VBox)
 
 export struct IdeApp {
     Window win
@@ -14,11 +14,12 @@ export struct IdeApp {
     Splitter outer      // 左栏 | 中+右
     Splitter inner      // (编辑区/底部) | 右栏
     Splitter mid        // 编辑区 | 底部面板
-    Splitter leftSplit  // 左栏内部：资源管理器 | 控件工具箱
+    VBox leftPanel      // 左栏内部：资源管理器 + 控件工具箱（固定高度）
 
     Array[Button] activity
     TreeView explorer
-    GroupBox toolbox                // 控件工具箱（视图菜单显隐用）
+    VBox explorerPanel              // 资源管理器整块（显隐时从 leftPanel 摘下/装回）
+    VBox toolbox                    // 控件工具箱（视图菜单显隐用）
     TabControl tabs
     Edit editor
     Array[Edit] editors
@@ -66,6 +67,9 @@ export func window_title(IdeApp app): string {
     if app.projectName == "" { return "LenoIDE" }
     return "LenoIDE — " + app.projectName
 }
+
+// 左栏底部「控件工具箱」的固定高度（3 列 × 3 行按钮 + 搜索框，刚好放下）
+export const TOOLBOX_H = 176.0
 
 // 版本信息（工具栏与「关于」共用同一份，避免两处各写一个号）
 export const IDE_VERSION = "0.1.0"

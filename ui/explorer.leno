@@ -73,5 +73,6 @@ export func build_explorer(IdeApp app): VBox {
         act.open_node(app, n.text, n.children.len())
     })
     vb.add(app.explorer, {grow: 1, shrink: 1, align: 3})
+    app.explorerPanel = vb
     return vb
 }
