@@ -47,6 +47,8 @@ main() {
     app.win.addShortcut("Ctrl+F", func() { find.show_find(app) })
     app.win.addShortcut("Ctrl+H", func() { find.show_find(app) })
     app.win.addShortcut("Ctrl+G", func() { find.show_goto(app) })
+    app.win.addShortcut("F12", func() { act.goto_definition(app) })
+    app.win.addShortcut("Shift+F12", func() { act.find_references(app) })
     app.win.addShortcut("F3", func() { find.do_find_next(app) })
     app.win.addShortcut("F5", func() { act.run(app) })
     // 代码补全：Ctrl+Space 拉候选（弹层在编辑器内，↑↓ 选、Enter/Tab 接受、Esc 关）

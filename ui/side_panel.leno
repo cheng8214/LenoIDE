@@ -48,7 +48,7 @@ export func refresh_widget_tree(IdeApp app) {
 
 export func build_side(IdeApp app): TabControl {
     var tabs = SDL3.createTabControl({
-        tabs: ["属性", "AI 助手"],
+        tabs: ["属性", "引用", "AI 助手"],
         active: 0,
         font_size: 13.0,
         tab_h: 34,
@@ -101,12 +101,33 @@ export func build_side(IdeApp app): TabControl {
     app.sideTree.on_click(func(int id) { goto_widget(app, id) })
     tabs.setPageLayout(0, propPage)
 
-    // ==================== 页 1：AI 助手（占位）====================
+    // ==================== 页 1：引用（查找引用结果）====================
+    //   点击跳转由 app_layout 注册（这里拿不到 app_actions.open_path，避免循环 import）
+    var refPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    app.refsTree = SDL3.createTreeView({
+        font_size: 13.0,
+        item_h: 24,
+        indent: 8,
+        image_size: 16,
+        image_gap: 6,
+        show_lines: false,
+        bg_color: th.BG_PANEL,
+        text_color: th.TEXT,
+        sel_color: th.ACCENT_SOFT,
+        hover_color: th.BG_PANEL2,
+        arrow_color: th.MUTED,
+        placeholder: "还没有引用（编辑 → 查找引用）"
+    })
+    refPage.add(app.refsTree, {grow: 1, shrink: 1, align: 3})
+    tabs.setPageLayout(1, refPage)
+
+    // ==================== 页 2：AI 助手（占位）====================
     var aiPage = SDL3.createVBox({pad_x: 12, pad_y: 10, spacing: 6})
     aiPage.add(SDL3.createLabel({text: "（AI 助手后续接入）", font_size: 13.0,
                                  text_color: th.DIM}), {basis: 22, shrink: 0, align: 0})
-    tabs.setPageLayout(1, aiPage)
+    tabs.setPageLayout(2, aiPage)
 
+    app.sideTabs = tabs
     refresh_widget_tree(app)      // 初始空态（没有工程 / 没有标签）
     return tabs
 }

@@ -5,7 +5,7 @@
 // ★ 2026-12-06：启动时**不带任何演示标签**（以前预加载 ide.leno/app_ctx.leno/README.md
 //   这套假工程）—— 没有工程就没有标签，由「新建工程 / 打开工程」装载真实文件。
 import "SDL3" as SDL3
-use SDL3.(TabControl, VBox, Edit, Label)
+use SDL3.(TabControl, VBox, Edit, Label, MenuBar)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/confirm.leno" as confirm
@@ -27,6 +27,11 @@ export func on_edited(func(IdeApp, int):void cb) { g_onEdited = cb }
 var g_onTabChanged = func(IdeApp app, int tab) { }
 
 export func on_tab_changed(func(IdeApp, int):void cb) { g_onTabChanged = cb }
+
+// 编辑器右键菜单里的自定义项（id 原样回给应用；默认空实现）
+var g_onEditorCtx = func(IdeApp app, string id) { }
+
+export func on_editor_ctx(func(IdeApp, string):void cb) { g_onEditorCtx = cb }
 
 export func build_editor(IdeApp app): TabControl {
     app.tabs = SDL3.createTabControl({
@@ -253,6 +258,16 @@ export func open_file(IdeApp app, string path, string title) {
             app.set_status((if folded then "已折叠第 " else "已展开第 ") + _str(line + 1) + " 行")
         }
     })
+    // ★ 2026-12-06：编辑器右键菜单追加 LSP 动作（Edit 自带的菜单对象可扩展；
+    //   自定义 id 经 on_context_select 回给应用 —— 本模块不 import app_actions，避免循环）
+    var cm = e.get_context_menu()
+    if cm is MenuBar => mb {
+        int ch = e.get_context_menu_handle()
+        mb.addContextSeparator(ch)
+        mb.addContextItem(ch, {label: "跳转定义", id: "lsp_def", shortcut: "F12"})
+        mb.addContextItem(ch, {label: "查找引用", id: "lsp_refs", shortcut: "Shift+F12"})
+    }
+    e.on_context_select(func(string id) { g_onEditorCtx(app, id) })
 
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     page.add(e, {grow: 1, shrink: 1, align: 3})

@@ -78,6 +78,15 @@ func to_uri(string path): string {
     return "file:///" + p
 }
 
+// file URI → 本地路径（定义/引用响应里带的是 URI）
+export func uri_to_path(string uri): string {
+    string p = uri
+    if p.starts_with("file:///") { p = p.slice(8, p.len() - 1) }
+    eif p.starts_with("file://") { p = p.slice(7, p.len() - 1) }
+    p = p.replace("%3A", ":").replace("%3a", ":")
+    return p.replace("/", "\\")
+}
+
 // 按路径找到 IDE 里打开的文本标签对应的编辑器（没有就 null）
 func editor_of(IdeApp app, string path): Edit? {
     string want = dirs.abspath(path).replace("\\", "/").to_lower()
@@ -327,6 +336,66 @@ export func request_hover(IdeApp app, string path, int line, int col, func(strin
 }
 
 // 一帧正文 → 若是 publishDiagnostics 就更新 g_diags（返回 true 表示有更新）
+//   Location 响应统一形状：{uri:"file:///…", range:{start:{line,character}, end:{…}}}
+func parse_locations(any res): Array[Dict] {
+    Array[Dict] out = []
+    if res is Dict => d {
+        out.add(d)
+    } eif res is Array {
+        for res to it {
+            if it is Dict => d2 { out.add(d2) }
+        }
+    }
+    return out
+}
+
+// ==================== 跳转定义 / 查找引用（★ 2026-12-06）====================
+int g_defId = -1
+var g_defCb = func(Array[Dict] locs) { }
+int g_refsId = -1
+var g_refsCb = func(Array[Dict] locs) { }
+
+export func request_definition(IdeApp app, string path, int line, int col,
+                               func(Array[Dict]):void cb) {
+    if path == "" or not available() { return }
+    if not ensure_session(app, path) { return }
+    ensure_doc(app, path, false)
+    g_reqId = g_reqId + 1
+    g_defId = g_reqId
+    g_defCb = cb
+    Dict m = {
+        "jsonrpc": "2.0",
+        "id": g_defId,
+        "method": "textDocument/definition",
+        "params": {
+            "textDocument": {"uri": to_uri(path)},
+            "position": {"line": line, "character": col}
+        }
+    }
+    send_json(m)
+}
+
+export func request_references(IdeApp app, string path, int line, int col,
+                               func(Array[Dict]):void cb) {
+    if path == "" or not available() { return }
+    if not ensure_session(app, path) { return }
+    ensure_doc(app, path, false)
+    g_reqId = g_reqId + 1
+    g_refsId = g_reqId
+    g_refsCb = cb
+    Dict m = {
+        "jsonrpc": "2.0",
+        "id": g_refsId,
+        "method": "textDocument/references",
+        "params": {
+            "textDocument": {"uri": to_uri(path)},
+            "position": {"line": line, "character": col},
+            "context": {"includeDeclaration": true}
+        }
+    }
+    send_json(m)
+}
+
 func handle_frame(string f): bool {
     // ① 补全响应：带我们发的 id 才认（publishDiagnostics 是通知、没有 id）
     if g_compId > 0 and strings.has(f, "\"id\"") {
@@ -376,6 +445,38 @@ func handle_frame(string f): bool {
                 var cb = g_hoverCb
                 g_hoverCb = func(string s) { }
                 cb(hv)
+                return false
+            }
+        }
+    }
+    // ③ 跳转定义响应：result = Location | Location[] | null
+    if g_defId > 0 and strings.has(f, "\"id\"") {
+        var dj = null
+        try { dj = jsons.decode(f) } catch e { return false }
+        if dj is Dict {
+            Dict dd = dj as Dict
+            if _int(dd.get("id", -1)) == g_defId {
+                var locs = parse_locations(dd.get("result", null))
+                g_defId = -1
+                var cb = g_defCb
+                g_defCb = func(Array[Dict] l0) { }
+                cb(locs)
+                return false
+            }
+        }
+    }
+    // ④ 查找引用响应：result = Location[]
+    if g_refsId > 0 and strings.has(f, "\"id\"") {
+        var rj = null
+        try { rj = jsons.decode(f) } catch e { return false }
+        if rj is Dict {
+            Dict rd = rj as Dict
+            if _int(rd.get("id", -1)) == g_refsId {
+                var locs = parse_locations(rd.get("result", null))
+                g_refsId = -1
+                var cb = g_refsCb
+                g_refsCb = func(Array[Dict] l1) { }
+                cb(locs)
                 return false
             }
         }

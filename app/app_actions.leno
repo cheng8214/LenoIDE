@@ -181,6 +181,8 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "find" { find.show_find(app); return }
     if id == "find_next" { find.do_find_next(app); return }
     if id == "goto_line" { find.show_goto(app); return }
+    if id == "lsp_def" { goto_definition(app); return }
+    if id == "lsp_refs" { find_references(app); return }
     if id == "fold" {
         if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
         app.editor.fold_line(app.editor.get_cursor_line())
@@ -1287,6 +1289,98 @@ export func goto_problem(IdeApp app, int id) {
     app.editor.scroll_to_line(line)
     focus_editor(app)                    // 点完树焦点还给编辑器，接着就能打字
     app.set_status("跳转到 " + dirs.basename(path) + ":" + _str(line + 1) + ":" + _str(col + 1))
+}
+
+// ==================== LSP：跳转定义 / 查找引用（★ 2026-12-06）====================
+export func goto_definition(IdeApp app) {
+    if not lsp.available() { app.set_status("语言服务不可用（lsp/win64/leno_lsp.exe）"); return }
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+    string p = editor.active_path(app)
+    if p == "" { app.set_status("没有打开的文件"); return }
+    int line = app.editor.get_cursor_line()
+    int col = app.editor.get_cursor_col()
+    app.set_status("查找定义…")
+    lsp.request_definition(app, p, line, col, func(Array[Dict] locs) {
+        if locs.len() == 0 { app.set_status("未找到定义"); return }
+        var loc = locs[0]
+        string path = lsp.uri_to_path(_str(loc.get("uri", "")))
+        if path == "" { app.set_status("未找到定义"); return }
+        int ln = 0
+        int c0 = 0
+        var rg = loc.get("range", null)
+        if rg is Dict => r {
+            var st = r.get("start", null)
+            if st is Dict => s {
+                ln = _int(s.get("line", 0))
+                c0 = _int(s.get("character", 0))
+            }
+        }
+        open_path(app, path)
+        app.editor.set_cursor(ln, c0)
+        app.editor.scroll_to_line(ln)
+        focus_editor(app)
+        app.set_status("跳转定义：" + dirs.basename(path) + ":" + _str(ln + 1) + ":" + _str(c0 + 1))
+    })
+}
+
+export func find_references(IdeApp app) {
+    if not lsp.available() { app.set_status("语言服务不可用（lsp/win64/leno_lsp.exe）"); return }
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+    string p = editor.active_path(app)
+    if p == "" { app.set_status("没有打开的文件"); return }
+    int line = app.editor.get_cursor_line()
+    int col = app.editor.get_cursor_col()
+    app.set_status("查找引用…")
+    lsp.request_references(app, p, line, col, func(Array[Dict] locs) {
+        show_refs(app, locs)
+    })
+}
+
+func show_refs(IdeApp app, Array[Dict] locs) {
+    int n = locs.len()
+    Array[Dict] items = []
+    for locs to loc {
+        string path = lsp.uri_to_path(_str(loc.get("uri", "")))
+        int ln = 0
+        int c0 = 0
+        var rg = loc.get("range", null)
+        if rg is Dict => r {
+            var st = r.get("start", null)
+            if st is Dict => s {
+                ln = _int(s.get("line", 0))
+                c0 = _int(s.get("character", 0))
+            }
+        }
+        items.add({
+            "text": dirs.basename(path) + "    行 " + _str(ln + 1) + ", 列 " + _str(c0 + 1),
+            "image": th.icon_path("file"),
+            "badge": "",
+            "tip": path,
+            "data": {"kind": "ref", "path": path, "line": ln, "col": c0}
+        })
+    }
+    if n == 0 {
+        items.add({"text": "没有找到引用", "image": "", "badge": "", "tip": "",
+                   "data": {"kind": "none"}})
+    }
+    app.refsTree.set_items(items)
+    app.sideTabs.set_active(1)       // 切到「引用」页签
+    app.set_status(if n == 0 then "没有找到引用" else "引用：" + _str(n) + " 处")
+}
+
+// 点「引用」页里的条目 ⇒ 打开文件并定位
+export func open_ref(IdeApp app, int id) {
+    Dict d = app.refsTree.get_data(id)
+    if _str(d.get("kind", "")) != "ref" { return }
+    string path = _str(d.get("path", ""))
+    if path == "" { return }
+    int line = _int(d.get("line", 0))
+    int col = _int(d.get("col", 0))
+    open_path(app, path)
+    app.editor.set_cursor(line, col)
+    app.editor.scroll_to_line(line)
+    focus_editor(app)
+    app.set_status("引用：" + dirs.basename(path) + ":" + _str(line + 1) + ":" + _str(col + 1))
 }
 
 // ==================== 资源管理器右键菜单（★ 2026-12-06）====================

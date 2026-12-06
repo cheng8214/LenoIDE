@@ -34,7 +34,9 @@ export struct IdeApp {
     Label statusLeft
     Label statusInfo
     Label sideTitle
-    TreeView sideTree               // 右侧「属性 → 控件树」
+    TabControl sideTabs             // 右侧面板页签：属性 / 引用 / AI 助手
+    TreeView sideTree               // 属性页：控件树
+    TreeView refsTree               // 引用页：查找引用结果（点击跳转）
 
     bool wantQuit = false
     bool showExplorer = true         // 视图 → 工程资源管理器（左栏显隐）
