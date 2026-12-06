@@ -149,6 +149,9 @@ TitleBar（菜单嵌入）
   结束语（`[完成] 代码 0`）不进终端，只在「输出」页和状态栏
 - 命令行按 shell 风格着色：`PS …>` 提示符青、命令名棕黄、引号参数棕红、`-x`/`/x` 选项深蓝；
   程序输出不参与着色（`app_actions.term_highlight`，颜色在 `ui/theme.leno` 的 `TERM_*`）
+- **编码**：中文 Windows 的命令输出是 GBK（`cmd` 报错、`ipconfig` 等），管道会按
+  “不是合法 UTF-8 就按系统 ANSI 转成 UTF-8” 兜底（`src/module/sys/sys.c` 的 `_pipe_read`）——
+  不会再把非法字节塞进字符串导致整段乱码/错位
 - `视图 → 颜色色块`（**IDE 默认开启**，可随时关）：`#RRGGBB` / `#RRGGBBAA` 字面量加**彩色底**
   （不占位、不压后面的字），点字面量 → 弹出 SV + 色相拾色器，拖动即时写回代码
 

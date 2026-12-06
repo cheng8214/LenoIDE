@@ -349,7 +349,9 @@ export func run(IdeApp app) {
     g_runDone = dirs.join(tmp, tag + ".done")
     g_runBat = dirs.join(tmp, tag + ".bat")
 
-    // .bat：只做"合并 stderr + 落退出码"两件事（输出本身走管道，不再重定向到文件）
+    // .bat：只做"合并 stderr + 落退出码"（输出本身走管道，不重定向到文件）
+    //   ⚠ 不加 chcp 65001：实测加了之后 cmd 自己的消息会退化成英文；
+    //     中文 Windows 的 GBK 输出由 `_pipe_read` 的编码兜底统一转成 UTF-8（见 sys.c）
     string bat = "@echo off\r\n"
                + "\"" + _executable() + "\" \"" + path + "\" 2>&1\r\n"
                + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
@@ -593,6 +595,7 @@ func term_exec(IdeApp app, string line) {
     string tmp = _tmpdir()
     g_runDone = dirs.join(tmp, tag + ".done")
     g_runBat = dirs.join(tmp, tag + ".bat")
+    // ⚠ 不写 chcp 65001（会让 cmd 自己的消息变英文）；GBK 输出由 _pipe_read 的编码兜底转换
     string bat = "@echo off\r\n"
                + "cd /d \"" + term_cwd(app) + "\"\r\n"
                + line + " 2>&1\r\n"
