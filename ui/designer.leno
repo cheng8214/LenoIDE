@@ -63,6 +63,18 @@ export func arm_widget(string id, string label) {
     g_pendLabel = label
 }
 export func is_pending(string id): bool { return g_pendId == id }
+
+// 拖拽中的幽灵：在**窗口叠加层**画（画布内画会被裁到画布矩形，指针一进左栏就断了）
+export func draw_drag_ghost(Renderer r) {
+    if g_pendId == "" { return }
+    if g_font == null { g_font = SDL3.createFontAuto(13.0) }
+    var[float, float](mpx, mpy) = SDL3.currentMousePos()
+    r.setColor(#2F6FED83)
+    r.fillRoundedRect(mpx - 36.0, mpy - 13.0, 72.0, 26.0, 4.0)
+    if g_font != null {
+        r.drawTextCentered(g_font, g_pendLabel, mpx - 36.0, 72.0, mpy - 7.0, #FFFFFFFF)
+    }
+}
 // .ui 设计页（主区标签）模式：数据源是 .ui 文件而不是编辑器文本
 bool g_uiMode = false
 string g_uiPath = ""
@@ -1403,7 +1415,7 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
                    + "    " + dirs.basename(g_uiPath),
                    g_ox, g_oy - 17.0, th.MUTED)
     }
-    // 拖放幽灵
+    // 拖放：只在这里**记录指针**（幽灵本身在窗口叠加层画，见 draw_drag_ghost）
     if g_pendId != "" {
         var[float, float](mpx, mpy) = SDL3.currentMousePos()
         // ⚠ 拖拽是从**左栏工具箱**开始的 ⇒ 指针被那个格子捕获，画布收不到 motion。
@@ -1411,11 +1423,6 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
         if mpx >= ox and mpx <= ox + cw and mpy >= oy and mpy <= oy + ch {
             g_pendLx = mpx - ox
             g_pendLy = mpy - oy
-        }
-        r.setColor(#2F6FED66)
-        r.fillRoundedRect(mpx - 34.0, mpy - 12.0, 68.0, 24.0, 4.0)
-        if g_font != null {
-            r.drawTextCentered(g_font, g_pendLabel, mpx - 34.0, 68.0, mpy - 7.0, #FFFFFFFF)
         }
         if not SDL3.mouseLeftDown() and g_pendLx < 0.0 {
             // 松手时指针不在画布里（比如又落回工具箱）⇒ 取消，别留一个幽灵跟着鼠标

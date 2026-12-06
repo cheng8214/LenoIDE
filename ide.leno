@@ -15,6 +15,7 @@ import "app/app_actions.leno" as act
 import "app/settings.leno" as settings
 import "app/find.leno" as find
 import "ui/theme.leno" as th
+import "ui/designer.leno" as designer
 import files
 import dirs
 
@@ -87,6 +88,8 @@ main() {
     // 截图必须在叠加层：控件与弹层都画完之后、present 之前
     app.win.setOverlay(func(Renderer r) {
         frames = frames + 1
+        // 工具箱拖拽的幽灵：画在最上层（不受画布裁剪）
+        designer.draw_drag_ghost(r)
         if shot != "" and frames >= shotAt {
             var sz = app.win.getSize()
             var s = r.readPixelsAt(0, 0, sz.w, sz.h)
