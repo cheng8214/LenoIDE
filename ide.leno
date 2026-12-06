@@ -31,7 +31,9 @@ main() {
     app.win = SDL3.createWindow({
         title: "LenoIDE",
         w: st.winW, h: st.winH,
-        flags: WindowFlag.RESIZABLE
+        flags: WindowFlag.RESIZABLE,
+        // 窗口/任务栏图标（打包成 exe 前只有这个途径能显示图标）
+        icon: dirs.join(dirs.res_dir(), "assets/lenoide.png")
     })
     if not app.win.ok {
         print("创建窗口失败: " + SDL3.getError() + "\n")

@@ -2,30 +2,50 @@
 //
 // 复用框架的 OverlayDialog：✕ / ESC / 点遮罩都能关，背景控件在打开期间收不到事件。
 import "SDL3" as SDL3
-use SDL3.(OverlayDialog, VBox, HBox, Label, Button)
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, ImageView)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../ui/theme.leno" as th
+import dirs
 
 export OverlayDialog? g_about = null   // 模块级单例（与新建工程对话框同一写法）
 
 export func show_about(IdeApp app) {
     if g_about == null {
         var d = SDL3.createOverlayDialog({
-            w: 420, h: 250, title: "关于 LenoIDE",
+            w: 420, h: 306, title: "关于 LenoIDE",
             bg_color: th.BG_PANEL, border_color: th.LINE,
             text_color: th.TEXT, title_size: 15.0,
             close_hover_color: th.RED
         })
 
-        var body = SDL3.createVBox({x: 0, y: 0, w: 420, h: 210,
+        var body = SDL3.createVBox({x: 0, y: 0, w: 420, h: 266,
                                     pad_x: 24, pad_y: 12, spacing: 6})
-        body.add(SDL3.createLabel({text: "LenoIDE", font_size: 22.0,
-                                   text_color: th.TEXT}), {basis: 34, shrink: 0, align: 0})
-        body.add(SDL3.createLabel({text: "版本 " + ctx.IDE_VERSION, font_size: 13.0,
-                                   text_color: th.MUTED}), {basis: 20, shrink: 0, align: 0})
-        body.add(SDL3.createLabel({text: "用 Leno + LenoSDL3 写的 Leno 语言 IDE。",
-                                   font_size: 14.0, text_color: th.TEXT}), {basis: 24, shrink: 0, align: 0})
+        // 图标行：左 LenoIDE 应用图标，右边标题 + 版本
+        var head = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 12})
+        var appIcon = SDL3.createImageView({
+            image_path: dirs.join(dirs.res_dir(), "assets/lenoide.png"),
+            image_mode: 0, upscale: false
+        })
+        head.add(appIcon, {basis: 64, shrink: 0, align: 1})
+        var ht = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 2})
+        ht.add(SDL3.createLabel({text: "LenoIDE", font_size: 22.0,
+                                 text_color: th.TEXT}), {basis: 30, shrink: 0, align: 0})
+        ht.add(SDL3.createLabel({text: "版本 " + ctx.IDE_VERSION, font_size: 13.0,
+                                 text_color: th.MUTED}), {basis: 20, shrink: 0, align: 0})
+        head.add(ht, {grow: 1, shrink: 1, align: 1})
+        body.add(head, {basis: 66, shrink: 0, align: 0})
+        // 「用 Leno 写的」那句前面放 Leno 语言图标
+        var orow = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
+        var lenoIcon = SDL3.createImageView({
+            image_path: dirs.join(dirs.res_dir(), "assets/leno.png"),
+            image_mode: 0, upscale: false
+        })
+        orow.add(lenoIcon, {basis: 22, shrink: 0, align: 1})
+        orow.add(SDL3.createLabel({text: "用 Leno + LenoSDL3 写的 Leno 语言 IDE。",
+                                   font_size: 14.0, text_color: th.TEXT}),
+                 {grow: 1, shrink: 1, align: 1})
+        body.add(orow, {basis: 26, shrink: 0, align: 0})
         body.add(SDL3.createLabel({text: ctx.IDE_TARGET, font_size: 12.0,
                                    text_color: th.DIM}), {basis: 20, shrink: 0, align: 0})
 
