@@ -61,7 +61,9 @@ export func new_project(IdeApp app) {
 export func open_workspace_file(IdeApp app) {
     SDL3.showOpenFileDialog(app.win, func(Array[string] paths, int filter) {
         if paths.len() > 0 { open_workspace(app, paths[0]) }
-    }, {default_location: g_lastDir, filters: ["LenoIDE 工程 (*.lenoide)", "*.lenoide"]})
+    }, {default_location: g_lastDir,
+        filters: [{"name": "LenoIDE 工程", "pattern": "*.lenoide"},
+                  {"name": "所有文件", "pattern": "*.*"}]})
 }
 
 // 打开 .lenoide：工程根 = 文件所在目录；有入口就顺手打开
