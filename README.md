@@ -136,7 +136,8 @@ TitleBar（菜单嵌入）
 填工程名、父目录，选三种模板之一：
 
 - **控制台程序**：`main.leno` + `leno.toml`，用 `print` 输出
-- **窗口程序 (SDL3)**：`main.leno` + `leno.toml`（含 `[requires] LenoSDL3`），带 `createWindow` 主循环
+- **窗口程序 (SDL3 · .ui 布局)**：`leno.toml`（含 `[requires] LenoSDL3`）+ `main.leno` + **`ui/main.ui`**
+  —— **一个窗口一个 .ui**：结构和样式都在 JSON 里，`main.leno` 只写行为（按 id 绑事件）
 - **纯库 / 模块**：`lib/<工程名>.leno` + `leno.toml`，无窗口无控制台，导出 `add(a,b)` 示例
 
 创建后在父目录下生成 `<工程名>/` 文件夹，IDE **直接进入这个真实工程**：标题栏显示工程名、
@@ -157,6 +158,40 @@ TitleBar（菜单嵌入）
 
 现在把对话框状态放回 `IdeApp` struct 也不会错位；当前仍放在 `app_actions.leno` 的模块级
 变量里，只是因为它是**单例**，并不是在规避这个坑。
+
+## 一个窗口一个 .ui（2026-12-06）
+
+窗口工程不再把 UI 写在代码里，而是**一份 .ui（JSON）描述结构 + 一份 .leno 写行为**：
+
+```
+DemoApp/
+  main.leno        # 入口：load_ui + 按 id 绑事件
+  ui/main.ui       # 窗口树（JSON，设计器就是它的可视化编辑器）
+  leno.toml
+```
+
+```leno
+var w = SDL3.load_ui("ui/main.ui")     // 相对路径按入口脚本所在目录解析
+w.on_click("btnHello", func() { ... }) // 按 id 绑行为
+w.label("lblTip").set_text("...")      // 按 id 取控件（类型化，找不到返回 null）
+w.win.run(..., func(Renderer r) { r.clearColor(w.bg) })
+```
+
+```json
+{ "title": "DemoApp", "w": 640, "h": 420, "bg": "#F7F8FA",
+  "children": [
+    { "id": "btnHello", "type": "Button", "x": 28, "y": 108, "w": 140, "h": 38,
+      "text": "点我", "style": "primary" }
+  ] }
+```
+
+要点：
+
+- `type` 是**控件类型**，按钮样式要用 `style`（不写 `type: "primary"`，否则会把控件类型覆盖掉）
+- 颜色写 `"#RRGGBB"` / `"#RRGGBBAA"`；布局容器（HBox/VBox）子项可用 `basis/grow/shrink/align/expand`
+- `w/window` 级别的 `bg` 会读出来给 `clearColor` 用（不用在 .ui 里写颜色映射逻辑）
+- 为什么不是"设计器改源码"：JSON 是数据，改哪里就是哪里 —— 不需要文本扫描和定点替换
+  （之前设计器踩的 `.addXxx` 漏解析、`locate_prop` 定位偏、改完要按回车，全部来自那一层）
 
 ## 工程、运行与打包（2026-12-06）
 

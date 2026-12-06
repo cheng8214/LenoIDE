@@ -16,7 +16,7 @@ import "../ui/theme.leno" as th
 // ==================== 模板定义 ====================
 // 模板 id：0=控制台 1=窗口 2=纯库
 export func template_names(): Array[string] {
-    return ["控制台程序", "窗口程序 (SDL3)", "纯库 / 模块（无窗口无控制台）"]
+    return ["控制台程序", "窗口程序 (SDL3 · .ui 布局)", "纯库 / 模块（无窗口无控制台）"]
 }
 
 func toml_content(string name, int tmpl): string {
@@ -44,23 +44,44 @@ func main_console(string name): string {
          + "}\n"
 }
 
+// 窗口程序：**一个窗口一个 .ui**（结构/样式在 ui/main.ui，行为在 main.leno 里按 id 绑定）
 func main_window(string name): string {
-    return "// " + name + " —— 窗口程序（LenoSDL3）\n"
+    return "// " + name + " —— 窗口程序（布局在 ui/main.ui，这里是行为）\n"
          + "import \"SDL3\" as SDL3\n"
-         + "use SDL3.(Event, Renderer, WindowFlag)\n"
+         + "use SDL3.(Event, Renderer)\n"
          + "\n"
          + "main() {\n"
          + "    SDL3.ttfInit()\n"
-         + "    var win = SDL3.createWindow({\n"
-         + "        title: \"" + name + "\", w: 800, h: 600,\n"
-         + "        flags: WindowFlag.RESIZABLE\n"
+         + "    SDL3.setTheme(SDL3.lightTheme())\n"
+         + "    // 结构 + 样式都从 .ui 读（可以用 LenoIDE 的设计器直接改）\n"
+         + "    var w = SDL3.load_ui(\"ui/main.ui\")\n"
+         + "    if not w.win.ok { return }\n"
+         + "\n"
+         + "    // 行为：按 .ui 里的 id 绑定\n"
+         + "    w.on_click(\"btnHello\", func() {\n"
+         + "        var tip = w.label(\"lblTip\")\n"
+         + "        if tip != null { tip.set_text(\"你好，" + name + "！\") }\n"
          + "    })\n"
-         + "    if not win.ok { return }\n"
-         + "    win.run(\n"
+         + "\n"
+         + "    w.win.run(\n"
          + "        func(Event e): bool { return not e.isQuit() },\n"
-         + "        func(Renderer r) { r.clearColor(#FFFFFFFF) }\n"
-         + "    )\n"
+         + "        func(Renderer r) { r.clearColor(w.bg) })\n"
          + "    SDL3.ttfQuit()\n"
+         + "}\n"
+}
+
+// 窗口布局（JSON）：设计器就是它的可视化编辑器
+func main_ui(string name): string {
+    return "{\n"
+         + "  \"title\": \"" + name + "\", \"w\": 640, \"h\": 420, \"bg\": \"#F7F8FA\",\n"
+         + "  \"children\": [\n"
+         + "    { \"id\": \"lblTitle\", \"type\": \"Label\", \"x\": 28, \"y\": 24, \"w\": 420, \"h\": 32,\n"
+         + "      \"text\": \"" + name + "\", \"font_size\": 22 },\n"
+         + "    { \"id\": \"lblTip\", \"type\": \"Label\", \"x\": 28, \"y\": 68, \"w\": 420, \"h\": 24,\n"
+         + "      \"text\": \"点下面的按钮试试（布局都在 ui/main.ui 里）\", \"font_size\": 14 },\n"
+         + "    { \"id\": \"btnHello\", \"type\": \"Button\", \"x\": 28, \"y\": 108, \"w\": 140, \"h\": 38,\n"
+         + "      \"text\": \"点我\", \"style\": \"primary\" }\n"
+         + "  ]\n"
          + "}\n"
 }
 
@@ -94,6 +115,11 @@ export func create_project(string root, string name, int tmpl): string {
     string mainPath = dirs.join(proj, mainRel)
     files.write(dirs.join(proj, "leno.toml"), toml_content(name, tmpl))
     files.write(mainPath, mainBody)
+    // 窗口项目：同时生成 ui/main.ui（一个窗口一个 .ui）
+    if tmpl == 1 {
+        dirs.mkdir_p(dirs.join(proj, "ui"))
+        files.write(dirs.join(proj, "ui/main.ui"), main_ui(name))
+    }
     return mainPath
 }
 
