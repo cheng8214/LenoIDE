@@ -294,6 +294,46 @@ func ensure_session(IdeApp app, string path): bool {
     return true
 }
 
+// ==================== 流量控制（★ 2026-12-07）====================
+// 为什么必须有这一层（实测，不是理论问题）：
+//   只要文件里有 `import "SDL3"`，服务端**每处理一条消息就要重新编译一遍模块**，
+//   实测单条 0.6~1.8 秒（`[LSP-ANALYZE] … semantic=1780ms`）。而 IDE 的触发是
+//   "每敲一个字发一次补全 + 停手 700ms 发一次 didChange" ⇒ 用户打十几个字，服务端
+//   就攒下十几条、每条 0.9s 的活。服务端是单线程，只顾着算、不再读 stdin；
+//   IDE 侧 `_pipe_write` 在 Windows 上是**阻塞 WriteFile**，而且就在 UI 线程上调用
+//   ⇒ 管道缓冲写满，界面线程当场死等，表现就是"打字/删字后整个 IDE 卡死"。
+//
+// 所以加一条硬规矩：**同一时刻最多一条消息在途，服务器没回话之前不再发新的**。
+//   · 在途 = 已发出、还没收到对应响应/diagnostics 的那一条
+//   · 期间来的 didChange / 补全请求只记住**最后一次**（中间态本来也没人要）
+//   · 响应一到就让出位置，把记住的那条补发出去
+//   · 服务端万一没回话（它偶发的 didChange 解析失败），超时也强制让位，避免永远卡在"忙"
+// 这样管道里永远最多一条消息，服务端一直在读，UI 线程的 `_pipe_write` 就不会堵。
+bool g_busy = false
+float g_busySince = 0.0
+const float BUSY_TIMEOUT_MS = 4000.0
+
+// 忙期间攒下的"最后一次"文档同步
+bool g_pendDoc = false
+string g_pendDocPath = ""
+bool g_pendDocForce = false
+
+// 忙期间攒下的"最后一次"补全请求
+bool g_pendComp = false
+string g_pendCompPath = ""
+int g_pendCompLine = 0
+int g_pendCompCol = 0
+var g_pendCompCb = func(Array[Dict] items) { }
+
+func mark_busy() {
+    g_busy = true
+    g_busySince = times.ms()
+}
+
+func release_busy() {
+    g_busy = false
+}
+
 // ==================== 补全请求（★ 2026-12-06）====================
 // LSP 是请求/响应：发 textDocument/completion 带自增 id，读循环里按 id 匹配响应。
 // 同时只挂一个补全请求（用户每按一次 Ctrl+Space / 每输入一个字符发一次，后到覆盖先到）。
@@ -301,11 +341,7 @@ int g_reqId = 100
 int g_compId = -1
 var g_compCb = func(Array[Dict] items) { }
 
-export func request_completion(IdeApp app, string path, int line, int col,
-                               func(Array[Dict]):void cb) {
-    if path == "" or not available() { return }
-    if not ensure_session(app, path) { return }
-    ensure_doc(app, path, false)          // 确保服务端有这个文档（未发送过就发 didOpen）
+func raw_completion(IdeApp app, string path, int line, int col, func(Array[Dict]):void cb) {
     g_reqId = g_reqId + 1
     g_compId = g_reqId
     g_compCb = cb
@@ -318,7 +354,48 @@ export func request_completion(IdeApp app, string path, int line, int col,
             "position": {"line": line, "character": col}
         }
     }
-    send_json(m)
+    if send_json(m) { mark_busy() }
+}
+
+export func request_completion(IdeApp app, string path, int line, int col,
+                               func(Array[Dict]):void cb) {
+    if path == "" or not available() { return }
+    if not ensure_session(app, path) { return }
+    ensure_doc(app, path, false)          // 确保服务端有这个文档（未发送过就发 didOpen）
+    // didOpen / didChange 刚发出去 ⇒ 服务端已经在忙，补全等诊断回来再发（见 flush_pending）
+    if g_busy or g_pendDoc {
+        g_pendComp = true
+        g_pendCompPath = path
+        g_pendCompLine = line
+        g_pendCompCol = col
+        g_pendCompCb = cb
+        return
+    }
+    raw_completion(app, path, line, col, cb)
+}
+
+// 服务器空出来了 ⇒ 把攒下的最后一条补发出去（文档优先：补全要基于最新文本）
+func flush_pending(IdeApp app) {
+    if g_busy { return }
+    if g_pendDoc {
+        var p = g_pendDocPath
+        var f = g_pendDocForce
+        g_pendDoc = false
+        g_pendDocPath = ""
+        g_pendDocForce = false
+        if p != "" { raw_sync_doc(app, p, f) }
+        if g_busy { return }              // 又发出去了，等下一次
+    }
+    if g_pendComp {
+        var p2 = g_pendCompPath
+        var l2 = g_pendCompLine
+        var c2 = g_pendCompCol
+        var cb2 = g_pendCompCb
+        g_pendComp = false
+        g_pendCompPath = ""
+        g_pendCompCb = func(Array[Dict] items) { }
+        if p2 != "" { raw_completion(app, p2, l2, c2, cb2) }
+    }
 }
 
 // ==================== 悬停请求（★ 2026-12-06）====================
@@ -329,8 +406,11 @@ var g_hoverCb = func(string text) { }
 
 export func request_hover(IdeApp app, string path, int line, int col, func(string):void cb) {
     if path == "" or not available() { return }
+    // ★ 2026-12-07：服务端忙就别再挤 —— 鼠标停一下会反复触发，每条都要 0.9s（见"流量控制"）
+    if g_busy or g_pendDoc { return }
     if not ensure_session(app, path) { return }
     ensure_doc(app, path, false)
+    if g_busy { return }
     g_reqId = g_reqId + 1
     g_hoverId = g_reqId
     g_hoverCb = cb
@@ -343,7 +423,7 @@ export func request_hover(IdeApp app, string path, int line, int col, func(strin
             "position": {"line": line, "character": col}
         }
     }
-    send_json(m)
+    if send_json(m) { mark_busy() }
 }
 
 // 一帧正文 → 若是 publishDiagnostics 就更新 g_diags（返回 true 表示有更新）
@@ -428,6 +508,7 @@ func handle_frame(string f): bool {
                     }
                 }
                 g_compId = -1
+                release_busy()
                 var cb = g_compCb
                 g_compCb = func(Array[Dict] items2) { }
                 cb(items)
@@ -453,6 +534,7 @@ func handle_frame(string f): bool {
                     if hv == "null" { hv = "" }
                 }
                 g_hoverId = -1
+                release_busy()
                 var cb = g_hoverCb
                 g_hoverCb = func(string s) { }
                 cb(hv)
@@ -469,6 +551,7 @@ func handle_frame(string f): bool {
             if _int(dd.get("id", -1)) == g_defId {
                 var locs = parse_locations(dd.get("result", null))
                 g_defId = -1
+                release_busy()
                 var cb = g_defCb
                 g_defCb = func(Array[Dict] l0) { }
                 cb(locs)
@@ -485,6 +568,7 @@ func handle_frame(string f): bool {
             if _int(rd.get("id", -1)) == g_refsId {
                 var locs = parse_locations(rd.get("result", null))
                 g_refsId = -1
+                release_busy()
                 var cb = g_refsCb
                 g_refsCb = func(Array[Dict] l1) { }
                 cb(locs)
@@ -500,6 +584,9 @@ func handle_frame(string f): bool {
     var p = d.get("params", null)
     if not (p is Dict) { return false }
     Dict pp = p as Dict
+    // ★ 2026-12-07：服务端是**串行**处理的 —— 收到任何一条 publishDiagnostics，就说明
+    //   我们先前发的那条 didChange/didOpen 已经处理完了，可以让出"忙"位（见流量控制）。
+    release_busy()
     string uri = _str(pp.get("uri", ""))
     if uri != "" and uri != to_uri(g_docPath) { return false }
     var arr = pp.get("diagnostics", [])
@@ -573,6 +660,15 @@ func stop_session() {
     g_buf = ""
     g_docPath = ""
     g_openKeys = []; g_openPaths = []; g_docTexts = []; g_docVers = []
+    // 会话没了，"在途"和攒下的请求都不成立
+    g_busy = false
+    g_pendDoc = false
+    g_pendDocPath = ""
+    g_pendDocForce = false
+    g_pendComp = false
+    g_pendCompPath = ""
+    g_compId = -1
+    g_hoverId = -1
 }
 
 func pump_loop(IdeApp app) {
@@ -596,11 +692,26 @@ func pump_loop(IdeApp app) {
         stop_session()
         return
     }
+    // ★ 2026-12-07：超时让位 —— 服务端偶尔不回话（它的 didChange 解析有偶发失败），
+    //   不设这个上限的话"忙"位会一直占着，补全/诊断就再也不发了。
+    if g_busy and times.ms() - g_busySince > BUSY_TIMEOUT_MS {
+        g_busy = false
+        logmsg("语言服务超时未响应（" + _str(BUSY_TIMEOUT_MS) + "ms），继续排队")
+    }
+    // 服务器空出来了 ⇒ 把攒下的最后一条补发出去
+    if not g_busy { flush_pending(app) }
     app.win.addTimerOnce(40, func() { pump_loop(app) })
 }
 
 func start_pump(IdeApp app) {
     if g_pumping { return }
+    // 新会话 = 干净状态（上一个会话的"在途/攒着"都不作数）
+    g_busy = false
+    g_pendDoc = false
+    g_pendDocPath = ""
+    g_pendDocForce = false
+    g_pendComp = false
+    g_pendCompPath = ""
     g_pumping = true
     pump_loop(app)
 }
@@ -618,6 +729,23 @@ func _open_idx(string key): int {
 }
 
 func sync_doc(IdeApp app, string path, bool force) {
+    // ★ 2026-12-07：服务端忙（上一条还没回）就只记住"最后一次"要同步的文档，
+    //   等它回话后由 flush_pending 补发 —— 否则每条 didChange 都要重编一遍模块（0.9s），
+    //   积压到管道写满就会把 UI 线程卡在 _pipe_write 里（见"流量控制"）。
+    if g_busy {
+        g_pendDoc = true
+        g_pendDocPath = path
+        if force { g_pendDocForce = true }
+        return
+    }
+    // 只同步当前活动文档时把攒着的旧目标清掉（那个中间态已经没人要看）
+    g_pendDoc = false
+    g_pendDocPath = ""
+    g_pendDocForce = false
+    raw_sync_doc(app, path, force)
+}
+
+func raw_sync_doc(IdeApp app, string path, bool force) {
     string text = text_of(app, path)
     string uri = to_uri(path)
     // ★ 2026-12-06：只有"当前标签就是被检查的文件"时才能把诊断挂到编辑器上 ——
@@ -637,7 +765,7 @@ func sync_doc(IdeApp app, string path, bool force) {
                 "contentChanges": [ch]
             }
         }
-        send_json(msg)
+        if send_json(msg) { mark_busy() }
         g_docTexts[i] = text
         return
     }
@@ -658,7 +786,7 @@ func sync_doc(IdeApp app, string path, bool force) {
             }
         }
     }
-    send_json(open)
+    if send_json(open) { mark_busy() }
 }
 
 func ensure_doc(IdeApp app, string path, bool force) {
@@ -674,7 +802,9 @@ func sync_open_docs(IdeApp app) {
         string p = app.tabPaths[i]
         if p == "" { continue }
         keep.add(_doc_key(p))
-        sync_doc(app, p, false)
+        // 多文档同步是用户显式动作（跳定义/查引用）触发的，必须**每份都真发**，
+        //   不能走 sync_doc 的"忙时只留最后一次"（那样只有一个文件被打开，跨文件查不到）。
+        raw_sync_doc(app, p, false)
     }
     int i = g_openKeys.len() - 1
     while i >= 0 {
