@@ -93,7 +93,8 @@ export func new_project(IdeApp app) {
     // ★ 2026-12-08：对话框是**单例**，目录框只在 create_dialog 时填过一次 ⇒ 每次打开
     //   都按当前默认目录（上次工程的父目录）重填，否则永远停在第一次的那个路径。
     if g_newDialog is NewProjectDialog => dlg {
-        newproj.set_default_dir(dlg, default_dir())
+        // ★ 2026-12-08：把当前工程名传进去，新工程默认名避开它（控制台不再叫 MyLenoApp）
+        newproj.set_default_dir(dlg, default_dir(), app.projectName)
         newproj.show(dlg)
     }
 }
@@ -481,10 +482,6 @@ export func menu(IdeApp app, string menuName, string id) {
         focus_editor(app)
         return
     }
-    // ---- 插入代码片段（光标处）----
-    if id == "insert_window" { insert_snippet(app, id); return }
-    if id == "insert_button" { insert_snippet(app, id); return }
-    if id == "insert_label" { insert_snippet(app, id); return }
     if id == "save_all" { save_all(app); return }
     if id == "close_all_tabs" { close_all_tabs(app); return }
     if id == "options" {
@@ -1574,25 +1571,6 @@ export func insert_code_at_cursor(IdeApp app, string code, string label) {
     } else {
         app.set_status("插入失败（只读文件?）")
     }
-}
-
-// 在光标处插入一段代码（编辑 → 插入窗口 / 按钮 / 文本）
-func insert_snippet(IdeApp app, string kind) {
-    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
-    string s = ""
-    string name = ""
-    if kind == "insert_window" {
-        s = "var win = SDL3.createWindow({title: \"窗口\", w: 800, h: 600, flags: WindowFlag.RESIZABLE})\n"
-        name = "窗口"
-    } eif kind == "insert_button" {
-        s = "var btn = SDL3.createButton({text: \"按钮\", x: 20, y: 20, w: 100, h: 34})\n"
-        name = "按钮"
-    } eif kind == "insert_label" {
-        s = "var lbl = SDL3.createLabel({text: \"文本\", x: 20, y: 20})\n"
-        name = "文本"
-    }
-    if s == "" { return }
-    insert_code_at_cursor(app, s, name + "代码")
 }
 
 // 清理工程缓存（.lenocache / .lenocache_lsp 都是按目录生成的，删掉即强制全量重编）

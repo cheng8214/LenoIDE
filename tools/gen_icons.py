@@ -243,18 +243,6 @@ def i_insert_window():
     line(b, 24, 22, 24, 34); line(b, 18, 28, 30, 28)
     return b
 
-def i_insert_button():
-    b = blank()
-    rect(b, 8, 21, 32, 13)
-    line(b, 24, 8, 24, 16); line(b, 20, 12, 28, 12)
-    return b
-
-def i_insert_label():
-    b = blank()
-    line(b, 12, 12, 36, 12); line(b, 24, 12, 24, 33)
-    line(b, 14, 38, 34, 38)
-    return b
-
 def i_panel_left():
     b = blank()
     rect(b, 7, 9, 34, 30)
@@ -504,8 +492,7 @@ icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('redo', i_redo), ('copy', i_copy), ('paste', i_paste),
          ('search_next', i_search_next), ('goto', i_goto),
          ('indent', i_indent), ('align', i_align),
-         ('insert_window', i_insert_window), ('insert_button', i_insert_button),
-         ('insert_label', i_insert_label),
+         ('insert_window', i_insert_window),
          ('panel_left', i_panel_left), ('panel_right', i_panel_right), ('toolbox', i_toolbox),
          ('wrap', i_wrap), ('guides', i_guides), ('curline', i_curline),
          ('palette', i_palette), ('layout', i_layout), ('props', i_props),

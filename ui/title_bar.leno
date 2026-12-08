@@ -96,10 +96,6 @@ export func build_title(IdeApp app) {
     mb.addSeparator(mEdit)
     mb.addItem(mEdit, {label: "缩进", id: "fmt_indent", image: th.icon_path("indent")})
     mb.addItem(mEdit, {label: "对齐", id: "fmt_align", image: th.icon_path("align")})
-    mb.addSeparator(mEdit)
-    mb.addItem(mEdit, {label: "插入窗口", id: "insert_window", image: th.icon_path("insert_window")})
-    mb.addItem(mEdit, {label: "插入按钮", id: "insert_button", image: th.icon_path("insert_button")})
-    mb.addItem(mEdit, {label: "插入文本", id: "insert_label", image: th.icon_path("insert_label")})
 
     var mView = mb.addMenu("视图")
     mb.addItem(mView, {label: "工程资源管理器", id: "panel_explorer", image: th.icon_path("panel_left"), checkable: true})

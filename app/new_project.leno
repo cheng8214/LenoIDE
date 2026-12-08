@@ -1,8 +1,9 @@
-// app/new_project.leno —— 新建 Leno 工程（浮层对话框 + 三种模板）
+// app/new_project.leno —— 新建 Leno 工程（浮层对话框 + 四种模板）
 //
 // 模板：
-//   1. 控制台版本  —— 只有 main.leno + leno.toml，用 print/io 做命令行程序
-//   2. 窗口版本    —— 依赖 LenoSDL3，带 createWindow + 主循环 + TitleBar
+//   0. 控制台版本  —— 只有 main.leno + leno.toml，用 print/io 做命令行程序
+//   1. 窗口版本    —— 依赖 LenoSDL3，.ui 布局 + 行为绑定
+//   2. 窗口版本    —— 依赖 LenoSDL3，手写代码布局
 //   3. 无控制台无窗口 —— 纯库/模块，只有 lib/ 下的模块文件，没有入口
 //
 // 浮层对话框用框架的 OverlayDialog（模态、焦点链分层、不建 OS 窗口）。
@@ -14,9 +15,33 @@ import dirs
 import "../ui/theme.leno" as th
 
 // ==================== 模板定义 ====================
-// 模板 id：0=控制台 1=窗口 2=纯库
+// 模板 id：0=控制台 1=窗口(.ui) 2=窗口(手写) 3=纯库
 export func template_names(): Array[string] {
     return ["控制台程序", "窗口程序 (SDL3 · .ui 布局)", "窗口程序 (SDL3 · 手写代码布局)", "纯库 / 模块（无窗口无控制台）"]
+}
+
+// ★ 2026-12-08：各模板的默认工程名不再共用 "MyLenoApp"。
+//   实测现象：开着 .ui 窗口工程 MyLenoApp 时按 Ctrl+N，名字框还是 MyLenoApp，
+//   一点「创建」就把原工程的 leno.toml / main.leno 静默覆盖成控制台模板。
+//   控制台 / 窗口 / 纯库各用各的前缀，从源头上避免"新控制台和已开窗口同名"。
+func default_base_name(int tmpl): string {
+    if tmpl == 1 or tmpl == 2 { return "MyLenoApp" }
+    eif tmpl == 3 { return "MyLenoLib" }
+    return "MyConsoleApp"
+}
+
+// 自动挑一个没被占用的名字：跳过当前打开的工程名，也跳过保存位置下已有的
+// 同名目录/文件（dirs.mkdir_p 对已存在目录会成功，不能靠它防覆盖）。
+func available_name(string root, int tmpl, string currentName): string {
+    string base = default_base_name(tmpl)
+    int i = 0
+    while i < 100 {
+        string cand = if i == 0 then base else base + _str(i)
+        string p = dirs.join(root, cand)
+        if cand != currentName and not dirs.exists(p) and not files.exists(p) { return cand }
+        i = i + 1
+    }
+    return base + "_new"
 }
 
 func toml_content(string name, int tmpl): string {
@@ -137,6 +162,9 @@ func lib_module(string name): string {
 export func create_project(string root, string name, int tmpl): string {
     if name == "" or root == "" { return "" }
     string proj = dirs.join(root, name)
+    // ★ 2026-12-08：绝不静默覆盖同名工程。mkdir_p 遇到已存在目录返回 true，
+    //   files.write 又是截断写，原来会把已有工程的 leno.toml / main.leno 直接冲掉。
+    if dirs.exists(proj) or files.exists(proj) { return "" }
     if not dirs.mkdir_p(proj) { return "" }
 
     string mainRel = "main.leno"
@@ -173,6 +201,8 @@ export struct NewProjectDialog {
     func(string, string, int):void onCreated   // (工程目录, 生成的文件, 模板)
     func(string):void onOpen          // 「打开已有工程」：选完目录回调
     bool demoMode = false        // 无头验证用：true 时跳过真实写盘
+    string currentName = ""      // 当前打开的工程名：自动命名要避开它
+    string autoName = ""         // 最近一次自动填的名字（用户手动改过就不再覆盖）
 }
 
 export func build_new_project(OverlayDialog unused, string defaultRoot): NewProjectDialog {
@@ -193,6 +223,7 @@ export func create_dialog(Window win, string defaultRoot,
     var np = new NewProjectDialog()
     np.onCreated = onCreated
     np.onOpen = onOpen
+    np.autoName = available_name(defaultRoot, 0, "")
 
     np.dlg = SDL3.createOverlayDialog({
         w: 480, h: 436, title: "新建 Leno 工程",
@@ -206,7 +237,7 @@ export func create_dialog(Window win, string defaultRoot,
 
     body.add(SDL3.createLabel({text: "工程名称", font_size: 13.0,
                                text_color: th.MUTED}), {basis: 22, shrink: 0, align: 0})
-    np.nameEdit = SDL3.createEdit({h: 32, font_size: 14.0, text: "MyLenoApp",
+    np.nameEdit = SDL3.createEdit({h: 32, font_size: 14.0, text: np.autoName,
                                    bg_color: th.BG_INPUT, text_color: th.TEXT,
                                    border_color: th.LINE, placeholder: "输入工程名"})
     body.add(np.nameEdit, {basis: 32, shrink: 0, align: 3})
@@ -238,7 +269,16 @@ export func create_dialog(Window win, string defaultRoot,
             checked_color: th.ACCENT_SOLID, box: 16, gap: 8
         })
         int idx = i
-        rb.on_change(func(bool v) { if v { np.selected = idx } })
+        rb.on_change(func(bool v) {
+            if v {
+                np.selected = idx
+                // 名字还是自动生成的 ⇒ 跟着模板换；用户手填过就尊重用户输入
+                if np.nameEdit.get_text() == np.autoName {
+                    np.autoName = available_name(np.locEdit.get_text(), idx, np.currentName)
+                    np.nameEdit.set_text(np.autoName)
+                }
+            }
+        })
         np.radios.add(rb)
         body.add(rb, {basis: 28, shrink: 0, align: 0})
     }
@@ -280,22 +320,44 @@ export func create_dialog(Window win, string defaultRoot,
 export func submit(NewProjectDialog np): string {
     string n = np.nameEdit.get_text()
     string root = np.locEdit.get_text()
-    string path = create_project(root, n, np.selected)
-    if path != "" {
-        np.dlg.hide()
-        // 传**工程目录**而不是 main 文件路径：纯库模板的文件在 lib/ 下，dirname 取不到工程根
-        if np.onCreated != null { np.onCreated(dirs.join(root, n), path, np.selected) }
+    if n == "" {
+        SDL3.showMessageBox("新建工程", "工程名称不能为空，请填写名称。", 0)
+        return ""
     }
+    if root == "" {
+        SDL3.showMessageBox("新建工程", "请选择保存位置。", 0)
+        return ""
+    }
+    // ★ 2026-12-08：同名检查 + 提示。之前直接写盘，已存在的工程会被静默覆盖。
+    string proj = dirs.join(root, n)
+    if dirs.exists(proj) or files.exists(proj) {
+        SDL3.showMessageBox("新建工程",
+            "名称「" + n + "」在 " + root + " 中已存在。\n请换一个工程名（不会覆盖已有文件）。", 0)
+        np.autoName = available_name(root, np.selected, np.currentName)
+        np.nameEdit.set_text(np.autoName)
+        return ""
+    }
+    string path = create_project(root, n, np.selected)
+    if path == "" {
+        SDL3.showMessageBox("新建工程", "创建失败：名称或保存位置不合法，请检查后重试。", 0)
+        return ""
+    }
+    np.dlg.hide()
+    // 传**工程目录**而不是 main 文件路径：纯库模板的文件在 lib/ 下，dirname 取不到工程根
+    if np.onCreated != null { np.onCreated(proj, path, np.selected) }
     return path
 }
 
 export func show(NewProjectDialog np) { np.dlg.show() }
 export func hide(NewProjectDialog np)  { np.dlg.hide() }
 
-// 打开对话框前重填「保存位置」（★ 2026-12-08）：
-//   对话框是**单例**（create_dialog 只跑一次），目录输入框只在那时填过一次 ⇒ 之后换了工程
-//   也不会变。由 app_actions 在每次 show 之前按当前默认目录（上次工程的父目录）重填。
-export func set_default_dir(NewProjectDialog np, string dir) {
-    if dir == "" { return }
-    np.locEdit.set_text(dir)
+// 打开对话框前重填「保存位置」+ 默认名（★ 2026-12-08）：
+//   对话框是**单例**（create_dialog 只跑一次），目录/名字框只在那时填过一次 ⇒ 之后换了工程
+//   也不会变。由 app_actions 在每次 show 之前按当前默认目录（上次工程的父目录）+ 当前工程名重填。
+//   currentName 传当前打开的工程名：新工程默认名不能和它一样。
+export func set_default_dir(NewProjectDialog np, string dir, string currentName = "") {
+    np.currentName = currentName
+    if dir != "" { np.locEdit.set_text(dir) }
+    np.autoName = available_name(np.locEdit.get_text(), np.selected, currentName)
+    np.nameEdit.set_text(np.autoName)
 }
