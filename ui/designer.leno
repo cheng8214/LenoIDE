@@ -464,6 +464,11 @@ func _opts_for(Dict p, float dw, float dh, string typ): Dict {
         if p.has(k) { o.set(k, _num(p, k, 0.0)) }
     }
     if p.has("align") { o.set("align", _int(_num(p, "align", 0.0))) }
+    // ★ 2026-12-08：设计器里 x 是**控件框左**（预览按绝对坐标摆）⇒ Label 的对齐要按框宽算，
+    //   否则设「居中」文字会跑到框左边（实测）。与 .ui 运行时 sdl_ui._widget_opts 同一口径 ✓
+    if typ == "Label" and p.has("align") { o.set("align_box", true) }
+    // .ui 里显式写了 align_box（对齐基准选「x 锚点」）⇒ 以文件为准
+    if p.has("align_box") { o.set("align_box", _str(p.get("align_box", "")) == "true") }
     for ["bg_color", "text_color", "border_color"] to k {
         if p.has(k) {
             Color c = _hex(_str(p.get(k, "")), 0)
@@ -2040,6 +2045,13 @@ func ui_prop_label(string key): string {
     if key == "style" { return "风格" }
     if key == "placeholder" { return "占位" }
     if key == "font_size" { return "字号" }
+    if key == "font_path" { return "字体文件" }
+    if key == "font_style" { return "字形" }
+    if key == "cursor" { return "光标" }
+    if key == "hover_shift" { return "悬停位移" }
+    if key == "align_box" { return "对齐基准" }
+    if key == "wrap_w" { return "折行宽" }
+    if key == "scroll_always" { return "常滚动" }
     if key == "text_color" { return "文字色" }
     if key == "border_color" { return "边框色" }
     if key == "radius" { return "圆角" }
@@ -2107,8 +2119,13 @@ func ui_allowed_keys(string typ): Array[string] {
                 "visible", "enabled", "tip", "image_path", "image_size", "shadow", "border"]
     }
     if typ == "Label" {
-        return ["text", "x", "y", "w", "h", "font_size", "text_color", "align",
-                "wrap", "max_w", "tip", "truncate", "visible"]
+        // ★ 2026-12-08：按框架 createLabel 的 @optkeys **全量**列出（原来只列了一部分，
+        //   手写能用的 font_path/font_style/hover_color/cursor/hover_shift/wrap_w/
+        //   scroll_always/enabled/align_box 在面板里都没有 ⇒ 用户："比手写少好多"）
+        return ["text", "x", "y", "w", "h", "font_size", "font_path", "font_style",
+                "text_color", "hover_color", "cursor", "hover_shift", "align", "align_box",
+                "wrap", "wrap_w", "max_w", "tip", "truncate", "scroll_always",
+                "visible", "enabled"]
     }
     if typ == "Edit" {
         return ["text", "placeholder", "x", "y", "w", "h", "font_size", "text_color",
@@ -2200,14 +2217,17 @@ func ui_key_is_num(string k): bool {
          "item_h", "bar_w", "tab_h", "active", "thickness", "margin", "size",
          "alpha", "gap", "pad", "title_pad", "image_h", "title_size",
          "subtitle_size", "border_alpha", "max_w", "image_mode", "image_size",
-         "tab_radius", "anim_speed", "dir"] to n {
+         "tab_radius", "anim_speed", "dir",
+         "cursor", "hover_shift", "wrap_w", "truncate"] to n {
         if k == n { return true }
     }
     return false
 }
 
 func ui_key_is_bool(string k): bool {
-    for ["visible", "enabled", "wrap", "truncate", "checked", "multiline",
+    // ⚠ truncate 是 0/1/2 的枚举（TRUNCATE_NONE/ELLIPSIS/SCROLL），**不是布尔** ——
+    //   原来错收在这里 ⇒ 面板给 false/true，写进 .ui 还真的写成 bool（运行时读不到 ✗）
+    for ["visible", "enabled", "wrap", "align_box", "checked", "multiline",
          "readonly", "password", "underline", "underline_hover", "visited",
          "closable", "tab_fill", "show_text", "show_value", "show_arrow",
          "vertical", "int_mode", "fit_w", "fit_h", "bar_auto_hide", "border",
@@ -2227,8 +2247,10 @@ func ui_key_is_bool(string k): bool {
 //   · mode（环形进度） → sdl_ring.leno：idle / sweep / value
 //   · font_style       → TTF_SetFontStyle 位掩码：1 粗体、2 斜体（3 = 粗+斜）
 func ui_key_choices(string k): Array[string] {
+    if k == "align_box" { return ["false", "true"] }
     if ui_key_is_bool(k) { return ["false", "true"] }
     if k == "align" { return ["0", "1", "2", "3"] }
+    if k == "truncate" { return ["0", "1", "2"] }
     if k == "style" { return ["", "primary", "danger", "success", "warning", "dark"] }
     if k == "image_mode" { return ["0", "1", "2"] }
     if k == "dir" { return ["0", "1"] }
@@ -2248,6 +2270,15 @@ func ui_choice_label(string k, string v): string {
         if v == "1" { return "1 居中" }
         if v == "2" { return "2 末尾" }
         return "3 撑满"
+    }
+    if k == "align_box" {
+        if v == "false" { return "x 锚点（手写同款）" }
+        return "框内（.ui 默认）"
+    }
+    if k == "truncate" {
+        if v == "0" { return "0 不截断" }
+        if v == "1" { return "1 省略号" }
+        return "2 滚动"
     }
     if k == "style" {
         if v == "" { return "默认（无样式）" }
@@ -2496,7 +2527,12 @@ func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
         Array[string] vals = []
         Array[string] labels = []
         // choices 里本来就有空值（style 的"无样式"）⇒ 不必再多一项「默认」，否则两个默认项
-        if absent and not has_empty { vals.add("\x01def"); labels.add("默认") }
+        if absent and not has_empty {
+            vals.add("\x01def")
+            // align_box 在 .ui 里的缺省口径就是"框内"（sdl_ui 自动补 true）—— 默认项写清楚，
+            // 别让人误以为默认还是 x 锚点
+            labels.add(if rowKey == "align_box" then "框内（默认）" else "默认")
+        }
         for choices to v {
             vals.add(v)
             labels.add(ui_choice_label(key, v))

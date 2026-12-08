@@ -477,6 +477,7 @@ string g_runDone = ""
 string g_runBat = ""
 string g_runCR = ""           // 上块末尾的孤立 \r（跨块拼回 \r\n，避免切成两段）
 string g_runAll = ""          // 本次运行的累计输出（失败时喂给「问题」页）
+string g_runName = ""         // 本次运行的入口文件名（日志/状态用；运行工程不需要它开在标签里）
 int g_runSeq = 0
 const int RUN_IDLE_MS = 120000
 
@@ -841,7 +842,7 @@ func run_finish(IdeApp app, int code) {
     if isFile {
         // ★ 终端里**不打印**"[完成] 进程已退出，代码 0"（真 shell 没这句，用户对比过）；
         //   收尾信息只进「日志」页，状态栏给结果
-        string name = dirs.basename(editor.active_path(app))
+        string name = if g_runName != "" then g_runName else dirs.basename(editor.active_path(app))
         if code == 0 {
             log_write(app, "运行 " + name + " 结束：退出码 0，耗时 " + _str(cost) + " ms")
             app.set_status("运行完成（" + _str(cost) + " ms）")
@@ -851,7 +852,8 @@ func run_finish(IdeApp app, int code) {
             app.set_status("运行失败（代码 " + _str(code) + "）")
             app.bottomTabs.set_active(2)
         }
-        focus_editor(app)
+        // 从设计页/资源树运行工程时当前标签不是文本页 ⇒ 不抢焦点（否则键盘全跑到隐藏的编辑器里）
+        if editor.is_text_tab(app) { focus_editor(app) }
     } else {
         if code != 0 { log_write(app, g_cmdLabel + "退出码 " + _str(code)) }
         app.set_status(g_cmdLabel + (if code == 0 then "完成" else "失败")
@@ -905,7 +907,12 @@ export func run(IdeApp app) {
         }
         app.set_status("已自动保存，准备运行…")
     }
+    start_run(app, path)
+}
 
+// 真正拉起进程（run / run_project 共用）：path 是要运行的 .leno，不要求它开在标签里
+func start_run(IdeApp app, string path) {
+    g_runName = dirs.basename(path)
     g_runSeq = g_runSeq + 1
     string tag = "lenoide_run_" + _str(_pid()) + "_" + _str(g_runSeq)
     string tmp = _tmpdir()
@@ -946,7 +953,14 @@ export func run(IdeApp app) {
 }
 
 // 运行工程入口（优先 leno.toml 的 entry，其次 main.leno）
+// ★ 2026-12-08：**不再 open_path(ep) 切到入口文件标签** —— 在 UI 设计页点运行会被
+//   硬拽到 main.leno（用户实测：感觉不好）。现在直接跑入口路径，当前标签保持不动；
+//   脏标签统一写盘，避免跑的是磁盘上的旧代码。
 export func run_project(IdeApp app) {
+    if g_running {
+        app.set_status("已有程序在运行（运行 → 停止 可中止）")
+        return
+    }
     var info = g_project
     if info == null or info.root == "" {
         app.set_status("没有打开工程")
@@ -961,8 +975,14 @@ export func run_project(IdeApp app) {
         app.set_status("入口文件不存在: " + info.entry)
         return
     }
-    open_path(app, ep)         // 已打开会切过去；run 里会自动保存当前文件
-    run(app)
+    save_all(app)
+    for app.tabDirty.len() to i {
+        if app.tabDirty[i] {
+            app.set_status("有标签保存失败，已取消运行")
+            return
+        }
+    }
+    start_run(app, ep)
 }
 
 // 打包工程（Windows 单文件 exe）：`leno -p --onefile <entry>`，输出进终端
