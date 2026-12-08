@@ -51,7 +51,9 @@ export func build_title(IdeApp app) {
     // ★ 2026-12-06：每一项都配图标（MenuBar 的 image 键），开关项加 checkable ⇒ 菜单整列预留勾位
     var mFile = mb.addMenu("文件")
     mb.addItem(mFile, {label: "新建工程", id: "new_project", shortcut: "Ctrl+N", image: th.icon_path("new")})
-    mb.addItem(mFile, {label: "新建浮层（弹窗）...", id: "new_overlay", image: th.icon_path("toolbox")})
+    // ★ 2026-12-08：文件菜单里**不放**「新建浮层」—— 它是 UI 设计器页的动作（左栏页签里的
+    //   「+」按钮和资源管理器右键菜单都能建），挂在文件菜单里既不合语义也挤掉了真正需要的
+    //   「关闭当前工程」（用户反馈）。
     mb.addItem(mFile, {label: "打开工程...", id: "open_project", shortcut: "Ctrl+O", image: th.icon_path("open")})
     mb.addItem(mFile, {label: "打开工作区 (.lenoide)...", id: "open_workspace", image: th.icon_path("open")})
     // 最近工程：子菜单由 act.sync_menu_checks → refresh_recent_menu 动态重建
@@ -61,6 +63,9 @@ export func build_title(IdeApp app) {
     mb.addItem(mFile, {label: "保存", id: "save", shortcut: "Ctrl+S", image: th.icon_path("save")})
     mb.addItem(mFile, {label: "保存全部", id: "save_all", shortcut: "Ctrl+Shift+S", image: th.icon_path("save")})
     mb.addItem(mFile, {label: "关闭全部标签", id: "close_all_tabs", image: th.icon_path("exit")})
+    // 关闭当前工程：回到空工作台（没有工程时禁用，状态由 act.sync_menu_checks 刷新）
+    mb.addItem(mFile, {label: "关闭当前工程", id: "close_project",
+                       image: th.icon_path("close"), enabled: act.project_root() != ""})
     mb.addSeparator(mFile)
     mb.addItem(mFile, {label: "工程属性", id: "project_props", image: th.icon_path("props")})
     mb.addItem(mFile, {label: "清理缓存", id: "project_clean", image: th.icon_path("clean")})

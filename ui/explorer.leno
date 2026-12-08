@@ -14,6 +14,7 @@ import "../app/input_box.leno" as inputbox
 import "../app/confirm.leno" as confirm
 import "../app/workspace.leno" as ws
 import strings
+import jsons
 use SDL3.Splitter
 
 // 标题右侧的小图标按钮（工具栏同款做法）
@@ -161,10 +162,13 @@ func _sync_lenoide(string root) {
     ws.save(wp, ws.name_of(wd), ws.entry_of(wd), ws.scan_windows(root))
 }
 
+// 浮层 .ui 的初始结构（★ 2026-12-08：多了 "code" 字段 —— 告诉设计器"这个 .ui 的代码写在哪"，
+//   不写也认同名 .leno，写了就能随便换/拆文件。加载器不认这个键 ⇒ 运行时无影响）
 func _overlay_json(string title): string {
     return "{\n"
         + "  \"kind\": \"overlay\",\n"
         + "  \"title\": \"" + title + "\",\n"
+        + "  \"code\": \"" + title + ".leno\",\n"
         + "  \"w\": 420,\n"
         + "  \"h\": 260,\n"
         + "  \"radius\": 12,\n"
@@ -178,6 +182,216 @@ func _overlay_json(string title): string {
         + "     \"w\": 96, \"h\": 34, \"text\": \"确定\", \"style\": \"primary\"}\n"
         + "  ]\n"
         + "}\n"
+}
+
+// 导入别名建议：浮层名可能带空格/短横线（文件名合法、标识符不合法）⇒ 统一换成下划线
+// 变成合法的 Leno 标识符（保留字撞上就加后缀，否则生成的代码自己编译不过）
+func _ident_of(string s): string {
+    string out = ""
+    for s.len() to i {
+        string c = s[i]
+        if (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+           or (c >= "0" and c <= "9") or c == "_" {
+            out = out + c
+        } else {
+            out = out + "_"
+        }
+    }
+    if out == "" { out = "ovl" }
+    if out[0] >= "0" and out[0] <= "9" { out = "o_" + out }
+    for ["alias", "struct", "enum", "face", "cstruct", "func", "const", "var", "import",
+         "use", "export", "return", "for", "while", "if", "else", "switch", "case",
+         "default", "new", "self", "extend", "try", "catch", "break", "continue",
+         "true", "false", "null", "and", "or", "not", "match", "main"] to kw {
+        if out == kw { out = out + "_ovl" }
+    }
+    return out
+}
+
+func _alias_of(string name): string { return _ident_of(name) + "_ui" }
+
+// 浮层的事件文件骨架（★ 2026-12-08 定稿的三层结构，见文件里的分区注释）：
+//   文件层 = <name>.ui（数据）｜绑定层 = attach() 里的 d.bind 表（设计器维护）｜逻辑层 = 具名函数
+func _overlay_code(string name): string {
+    string al = _alias_of(name)
+    return "// " + name + ".leno —— " + name + ".ui 的事件（LenoIDE 新建浮层时生成）\n"
+        + "//\n"
+        + "// 三层分工（改的时候只动自己那一层）：\n"
+        + "//   · 文件层 —— " + name + ".ui：结构/样式/事件名，用设计器改\n"
+        + "//   · 绑定层 —— 下面的 attach()：由设计器维护（双击控件→绑定回调→确定，会往表里加一行）\n"
+        + "//   · 逻辑层 —— 文件末尾的具名函数：一个事件一个函数，名字与 .ui 里的 on 值一致\n"
+        + "//\n"
+        + "// 在工程入口里接线（**attach 必须在 show 之前**）：\n"
+        + "//   import \"ui/" + name + ".leno\" as " + al + "\n"
+        + "//   var ov = SDL3.load_ui_overlay(w.win, \"ui/" + name + ".ui\")\n"
+        + "//   " + al + ".attach(ov, w.win)   // ← 少了这句，点按钮不会有**任何**反应\n"
+        + "//   ov.show()\n"
+        + "import \"SDL3\" as SDL3\n"
+        + "use SDL3.(UiWindow, Window)\n"
+        + "\n"
+        + "// ═══ 绑定层（设计器维护，别手改这一块）═══════════════════════════\n"
+        + "export func attach(UiWindow d, Window host) {\n"
+        + "    d.bind({\n"
+        + "    })\n"
+        + "}\n"
+        + "\n"
+        + "// ═══ 逻辑层（自己写）═══════════════════════════════════════════\n"
+}
+
+// 生成浮层的两个文件（.ui + 同名 .leno），返回 [uiPath, lenoPath]；已存在的 .leno 不覆盖
+//   导出成函数是为了能无头验证"新建浮层"这条路径（不必弹输入框）。
+export func create_overlay_files(string root, string name): Array[string] {
+    string uiDir = dirs.join(root, "ui")
+    dirs.mkdir_p(uiDir)
+    string uiPath = dirs.join(uiDir, name + ".ui")
+    string codePath = dirs.join(uiDir, name + ".leno")
+    files.write(uiPath, _overlay_json(name))
+    if not files.exists(codePath) { files.write(codePath, _overlay_code(name)) }
+    return [uiPath, codePath]
+}
+
+// ==================== 浮层接线文件 ui/overlays.leno（★ 2026-12-08）====================
+// 为什么要有它：浮层事件在 <name>.leno 的 attach() 里 —— **漏调 attach 就完全没有反应**，
+//   而且没有任何报错（实测踩过）。把"装载 → attach → 弹出"固定进一份生成文件后，
+//   调用方只写一行 ovl.show_msg(w.win)，漏不掉。
+// 谁维护：设计器。新建 / 重命名 / 删除浮层时**整体重写** ⇒ 别手改（改了下次也被覆盖）。
+// 只给"有代码文件"的浮层生成入口（.ui 的 "code" 字段，或同名 .leno）；
+//   没有的列在文件头注释里（明确告诉你"事件无处可挂"），而不是生成一个点了没反应的入口。
+
+// 扫工程里的浮层：返回 [{fn, name, ui, code}...] 与跳过项 [{skip}...]
+func _collect_overlays(string root): Array[Dict] {
+    Array[Dict] out = []
+    if root == "" or not dirs.exists(root) { return out }
+    Array[Dict] uis = []
+    _scan_ui(root, "", 0, uis)
+    string uiDir = dirs.join(root, "ui")
+    Array[string] used = []
+    for uis to it {
+        var dv = it.data
+        if dv not is Dict { continue }
+        string path = _str((dv as Dict).get("path", ""))
+        if path == "" { continue }
+        var j = null
+        try { j = jsons.decode(files.read(path)) } catch e { j = null }
+        if j not is Dict { continue }
+        Dict d = j as Dict
+        if _str(d.get("kind", "")) != "overlay" { continue }
+        string rel = dirs.relpath(path, root).replace("\\", "/")
+        string stem = dirs.stem(path)
+        string codePath = ""
+        string cv = _str(d.get("code", ""))
+        if cv != "" {
+            string cp = dirs.join(dirs.dirname(path), cv)
+            if files.exists(cp) { codePath = cp }
+        }
+        if codePath == "" {
+            string cp2 = dirs.join(dirs.dirname(path), stem + ".leno")
+            if files.exists(cp2) { codePath = cp2 }
+        }
+        if codePath == "" {
+            out.add({"skip": rel})
+            continue
+        }
+        // 函数名：文件名净化成标识符；不同目录下同名（ui/a/msg.ui、ui/b/msg.ui）再加序号
+        string fn = _ident_of(stem)
+        int n = 2
+        while true {
+            bool dup = false
+            for used to u { if u == fn { dup = true; break } }
+            if not dup { break }
+            fn = _ident_of(stem) + _str(n)
+            n = n + 1
+        }
+        used.add(fn)
+        out.add({"fn": fn, "name": stem, "ui": rel,
+                 "code": dirs.relpath(codePath, uiDir).replace("\\", "/")})
+    }
+    return out
+}
+
+// 生成完后，如果 ui/overlays.leno 正开在标签里 ⇒ 把编辑器内容刷成磁盘版（并清脏标记）。
+//   ⚠ 不刷的话：标签里还是旧内容，用户随手一保存就把刚生成的入口盖回去了（生成文件被吃掉）。
+func _reload_text_tab(IdeApp app, string path) {
+    string want = dirs.abspath(path).replace("\\", "/").to_lower()
+    for app.tabPaths.len() to i {
+        if i >= app.editors.len() or i >= app.tabText.len() { continue }
+        if not app.tabText[i] { continue }
+        if dirs.abspath(app.tabPaths[i]).replace("\\", "/").to_lower() != want { continue }
+        if not files.exists(path) { return }
+        app.editors[i].set_text(files.read(path))
+        if i < app.tabDirty.len() { app.tabDirty[i] = false }
+        return
+    }
+}
+
+// 应用侧统一入口：生成 + 同步已打开的标签（调用方都有 app，避免各写一遍）
+export func regenerate_overlays_for(IdeApp app, string root): string {
+    string p = regenerate_overlays(root)
+    if p != "" { _reload_text_tab(app, p) }
+    return p
+}
+
+
+// 重写 ui/overlays.leno；返回路径（"" = 没有浮层且原来也没有这个文件，不用创建）
+export func regenerate_overlays(string root): string {
+    if root == "" { return "" }
+    string uiDir = dirs.join(root, "ui")
+    string path = dirs.join(uiDir, "overlays.leno")
+    var all = _collect_overlays(root)
+    Array[Dict] real = []
+    Array[string] skips = []
+    for all to it {
+        if it.has("skip") { skips.add(_str(it.get("skip", ""))) }
+        else { real.add(it) }
+    }
+    if real.len() == 0 and not files.exists(path) { return "" }
+    dirs.mkdir_p(uiDir)
+
+    // 按行拼。写法按文档口径（Leno入门篇「$ 只作用于紧跟它的字面量 / 三种前缀别混」）：
+    //   · `$"..."` / `$@"..."`：`{expr}` 是**插值**，字面大括号没有转义写法
+    //     （`{{` 会被当字典字面量、`\{` 是无效转义 —— 实测都报错）
+    //   · `@"..."`：**不插值**，`{ }` 就是普通字符，`""` 表示一个引号 ⇒ 生成代码里
+    //     那些函数体大括号用原始字符串写最干净，参数化的地方逐段 `+`（文档也说了两种拼接都合法）
+    Array[string] ls = []
+    ls.add(@"// ui/overlays.leno —— 浮层接线（★ LenoIDE 生成，新建/重命名/删除浮层时整体重写，别手改）")
+    ls.add("//")
+    ls.add(@"// 用法（在工程入口里）：")
+    ls.add(@"//     import ""ui/overlays.leno"" as ovl")
+    ls.add(@"//     ovl.show_msg(w.win)       // 装载 + 挂事件 + 弹出")
+    ls.add(@"//     var d = ovl.msg(w.win)    // 只要实例（自己决定何时 show；同一实例会被复用）")
+    ls.add("//")
+    ls.add(@"// 为什么要有这个文件：事件在 <name>.leno 的 attach() 里，**漏调 attach 就完全没有反应**")
+    ls.add(@"//   （踩过，而且毫无报错）⇒ 装配顺序固定在这里，调用方只写一行，漏不掉。")
+    if real.len() == 0 {
+        ls.add("//")
+        ls.add("// （当前工程还没有浮层）")
+    }
+    if skips.len() > 0 {
+        ls.add("//")
+        ls.add("// 没有生成入口（.ui 旁边没有同名 .leno，事件无处可挂）：")
+        for skips to sk { ls.add($"//   · {sk}") }
+    }
+    ls.add(@"import ""SDL3"" as SDL3")
+    ls.add("use SDL3.(UiWindow, Window)")
+    for real to o {
+        ls.add($@"import ""{_str(o.get("code", ""))}"" as {_str(o.get("fn", ""))}_ev")
+    }
+    for real to o2 {
+        string fn = _str(o2.get("fn", ""))
+        string uiq = "\"" + _str(o2.get("ui", "")) + "\""      // 带引号的 .ui 路径（普通字符串，无大括号顾虑）
+        ls.add("")
+        ls.add($"UiWindow? _{fn} = null")
+        ls.add(@"export func " + fn + @"(Window host): UiWindow {")
+        ls.add(@"    if _" + fn + @" is UiWindow => d { return d }")
+        ls.add("    var d = SDL3.load_ui_overlay(host, " + uiq + ")")
+        ls.add(@"    " + fn + @"_ev.attach(d, host)")
+        ls.add(@"    _" + fn + " = d")
+        ls.add("    return d")
+        ls.add("}")
+        ls.add(@"export func show_" + fn + @"(Window host) { " + fn + @"(host).show() }")
+    }
+    files.write(path, strings.join(ls, "\n") + "\n")
+    return path
 }
 
 func new_overlay(IdeApp app) {
@@ -199,11 +413,13 @@ func new_overlay(IdeApp app) {
             app.set_status("已存在：" + nm + ".ui")
             return
         }
-        dirs.mkdir_p(uiDir)
-        files.write(path, _overlay_json(nm))
+        // ★ 2026-12-08：同时生成事件文件 ui/<nm>.leno（绑定层 + 逻辑层骨架），
+        //   并重写接线文件 ui/overlays.leno（装载 + attach 固定在里面，调用方不会漏）
+        create_overlay_files(root, nm)
+        regenerate_overlays_for(app, root)
         _sync_lenoide(root)
         refresh_ui_list(app)
-        app.set_status("已新建浮层 " + nm + ".ui")
+        app.set_status($"已新建浮层 {nm}（事件 ui/{nm}.leno；调用 ovl.show_{_ident_of(nm)}(w.win)）")
         act.open_path(app, path)
     })
 }
@@ -225,6 +441,9 @@ func ui_list_context(IdeApp app, int id) {
         bar.clearContextItems(h)
         if id < 0 {
             bar.addContextItem(h, {"label": "新建浮层...", "id": "ui_ctx_new", "image": th.icon_path("insert_window")})
+            // ★ 2026-12-08：老工程（已有浮层、还没有 ui/overlays.leno）用这一条补生成
+            bar.addContextItem(h, {"label": "重建浮层接线 (overlays.leno)", "id": "ui_ctx_sync_overlays",
+                                  "image": th.icon_path("refresh")})
             bar.addContextItem(h, {"label": "刷新列表", "id": "ui_ctx_refresh", "image": th.icon_path("refresh")})
             return
         }
@@ -269,7 +488,10 @@ func _ui_rename(IdeApp app, string oldPath, string raw) {
     }
     act.ui_tabs_rename(app, oldPath, np)   // 开着的源码/设计标签跟着改路径
     string root = act.project_root()
-    if root != "" { _sync_lenoide(root) }
+    if root != "" {
+        _sync_lenoide(root)
+        regenerate_overlays_for(app, root)          // 入口函数名跟着新文件名变（show_新名字）
+    }
     refresh_ui_list(app)
     app.set_status("已重命名为 " + nm + ".ui")
 }
@@ -288,6 +510,18 @@ func ui_list_edit_commit(IdeApp app, int nid, string raw) {
 
 func ui_list_context_action(IdeApp app, string id) {
     if id == "ui_ctx_new" { new_overlay(app); return }
+    if id == "ui_ctx_sync_overlays" {
+        string root = act.project_root()
+        if root == "" { app.set_status("先打开一个工程"); return }
+        string op = regenerate_overlays_for(app, root)
+        if op == "" {
+            app.set_status("没有可生成入口的浮层（.ui 旁边缺同名 .leno）")
+            return
+        }
+        string rel = dirs.relpath(op, root).replace("\\", "/")
+        app.set_status($"已重建 {rel} —— 入口里用 ovl.show_名字(w.win)")
+        return
+    }
     if id == "ui_ctx_refresh" {
         refresh_ui_list(app)
         app.set_status("已刷新 .ui 列表")
@@ -335,7 +569,10 @@ func ui_list_context_action(IdeApp app, string id) {
             }
             act.ui_tabs_remove(app, p)     // 开着的标签一并关掉（文件已经没了）
             string root = act.project_root()
-            if root != "" { _sync_lenoide(root) }
+            if root != "" {
+                _sync_lenoide(root)
+                regenerate_overlays_for(app, root)   // 接线文件跟着重写（删掉的浮层不再有入口）
+            }
             refresh_ui_list(app)
             app.set_status("已删除：" + p)
         })
@@ -359,7 +596,6 @@ export func build_ui_list(IdeApp app): VBox {
     var rf = toolBtn("refresh", "刷新 .ui 列表", func() { refresh_ui_list(app) })
     head.add(rf, {basis: 30, shrink: 0, align: 3})
     vb.add(head, {basis: 38, shrink: 0, align: 3})
-    app.newOverlayCb = func() { new_overlay(app) }
 
     var tv = SDL3.createTreeView({
         item_h: 26, indent: 12, image_size: 16, image_gap: 6, show_lines: false,

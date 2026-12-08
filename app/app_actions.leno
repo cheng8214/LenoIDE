@@ -43,13 +43,43 @@ export func project_root(): string { return g_projectRoot }
 // ★ 2026-12-06：只有 .leno 才跑 LSP / 悬停 / 补全 / 诊断。
 //   实测：打开 leno.toml 时把 TOML 当 Leno 代码分析 ⇒ 报 9 个"未定义的变量: package/name/…"。
 export func is_leno_file(string path): bool { return path.to_lower().ends_with(".leno") }
-string g_lastDir = "D:\\CLeno"                    // 新建 / 打开工程对话框的默认目录（不参与工程判定）
+
+// ==================== 新建 / 打开工程对话框的默认目录（★ 2026-12-08）====================
+// 原来这里写死 "D:\\CLeno"（= IDE 的安装位置）⇒ 换台机器根本不存在，而且"新建工程默认
+// 落在 IDE 自己的盘目录"没道理（用户反馈）。
+// 现在的取值顺序：
+//   ① 本次运行里开过 / 建过工程 ⇒ 用它的**父目录**（新工程一般都建在同类工程旁边，
+//      而不是塞进旧工程里面）；
+//   ② 否则读**上次会话打开的工程**（settings.session_root）的父目录；
+//   ③ 都没有（第一次用）⇒ 用户主目录（有 Documents 就优先 Documents）；
+//   ④ 最后的兜底才是 IDE 自己所在目录（至少一定存在）。
+// 「打开工程」也用同一份默认目录 —— 打开时看到的正好是同级的其它工程。
+string g_lastDir = ""
+
+export func default_dir(): string {
+    if g_lastDir != "" { return g_lastDir }
+    string sr = settings.session_root()
+    if sr != "" and dirs.is_dir(sr) {
+        string p = dirs.dirname(sr)
+        if p != "" and dirs.is_dir(p) { return p }
+    }
+    string up = _env_or("USERPROFILE", "")
+    string hm = _env_or("HOME", "")
+    string home = if up != "" then up else hm
+    if home != "" {
+        string docs = dirs.join(home, "Documents")
+        if dirs.is_dir(docs) { return docs }
+        if dirs.is_dir(home) { return home }
+    }
+    // 兜底：IDE 所在目录（ide.leno 的目录）
+    return dirs.dirname(_script())
+}
 ProjectInfo? g_project = null                     // 当前工程的 leno.toml 元数据（没有工程 ⇒ null）
 bool g_restoringSession = false                   // 恢复会话期间不逐文件拉起 LSP 检查
 
 export func new_project(IdeApp app) {
     if g_newDialog == null {
-        var d = newproj.create_dialog(app.win, g_lastDir,
+        var d = newproj.create_dialog(app.win, default_dir(),
             // 创建成功后进入**真实工程**：标题/资源树/打开生成的文件（不再只是开个标签）
             func(string projDir, string filePath, int tmpl) {
                 open_project_dir(app, projDir)
@@ -60,14 +90,19 @@ export func new_project(IdeApp app) {
         g_newDialog = d
         app.win.addOverlayDialog(d.dlg)
     }
-    if g_newDialog is NewProjectDialog => dlg { newproj.show(dlg) }
+    // ★ 2026-12-08：对话框是**单例**，目录框只在 create_dialog 时填过一次 ⇒ 每次打开
+    //   都按当前默认目录（上次工程的父目录）重填，否则永远停在第一次的那个路径。
+    if g_newDialog is NewProjectDialog => dlg {
+        newproj.set_default_dir(dlg, default_dir())
+        newproj.show(dlg)
+    }
 }
 
 // 「打开工作区文件」——直接选 *.lenoide（LenoIDE 专属工程文件）
 export func open_workspace_file(IdeApp app) {
     SDL3.showOpenFileDialog(app.win, func(Array[string] paths, int filter) {
         if paths.len() > 0 { open_workspace(app, paths[0]) }
-    }, {default_location: g_lastDir,
+    }, {default_location: default_dir(),
         filters: [{"name": "LenoIDE 工程", "pattern": "*.lenoide"},
                   {"name": "所有文件", "pattern": "*.*"}]})
 }
@@ -88,7 +123,43 @@ export func open_workspace(IdeApp app, string path) {
 export func open_project(IdeApp app) {
     SDL3.showOpenFolderDialog(app.win, func(Array[string] paths, int filter) {
         if paths.len() > 0 { open_project_dir(app, paths[0]) }
-    }, {default_location: g_lastDir})
+    }, {default_location: default_dir()})
+}
+
+// 「关闭当前工程」（★ 2026-12-08）：回到空工作台。
+//   语义：关标签 + 收 LSP 会话 + 清工程名/标题/资源树/终端目录；
+//   不删任何磁盘文件（和"删除工程"是两件事）。有未保存标签先确认（同「关闭全部标签」）。
+export func close_project(IdeApp app) {
+    if g_projectRoot == "" {
+        app.set_status("当前没有打开工程")
+        return
+    }
+    bool dirty = false
+    for app.tabDirty.len() to i {
+        if app.tabDirty[i] { dirty = true; break }
+    }
+    if dirty {
+        confirm.ask(app, "有未保存的标签，确定关闭当前工程？", func() { close_project_now(app) })
+        return
+    }
+    close_project_now(app)
+}
+
+func close_project_now(IdeApp app) {
+    string root = g_projectRoot
+    lsp.cancel()                     // 会话收掉（下次检查会重新拉起，rootUri 也跟着变）
+    editor.close_all(app)
+    g_projectRoot = ""
+    g_project = null
+    g_editMode = 0
+    app.projectName = ""
+    app.title.set_title(ctx.window_title(app))
+    app.explorer.set_items([])       // 资源树空态（TreeView 的 placeholder = "没有打开的工程"）
+    g_termCwd = ""                   // 终端回到"当前进程目录"（term_prompt 里回退 dirs.cwd()）
+    term_refresh(app)
+    side.refresh_widget_tree(app)    // 右侧控件树跟着清空
+    sync_menu_checks(app)            // 「关闭当前工程」自己变成禁用
+    app.set_status("已关闭工程: " + root)
 }
 
 // 载入工程：关掉旧标签，刷资源树 + 工程名/标题，有入口文件就顺手打开
@@ -100,7 +171,7 @@ export func open_project_dir(IdeApp app, string dir) {
     g_editMode = 0                   // 切工程：行内编辑状态作废（set_items 会静默结束编辑）
     string root = dirs.abspath(dir)
     g_projectRoot = root
-    g_lastDir = root                 // 下次「新建/打开工程」对话框仍从当前工程开始（与拆分前一致）
+    g_lastDir = dirs.dirname(root)   // ★ 2026-12-08：记**父目录** —— 下次新建/打开工程从同级开始
     var info = proj.load(root)       // ★ 2026-12-06：读 leno.toml（名字/版本/入口/依赖）
     g_project = info
     settings.push_recent(root)       // 记录最近工程（去重、最多 12 条）
@@ -120,7 +191,7 @@ export func open_project_dir(IdeApp app, string dir) {
     term_cwd_set(app, root)           // 终端提示符跟着工程目录
     // 右侧「属性 → 控件树」：当前没有标签 ⇒ 空态（打开入口后由切标签钩子刷新）
     side.refresh_widget_tree(app)
-    refresh_recent_menu(app)
+    sync_menu_checks(app)             // 最近工程 + 「关闭当前工程」的可用状态
     string entryAbs = proj.entry_path(info)
     if entryAbs != "" {
         app.set_status("已打开工程: " + root + "（入口 " + info.entry + "）")
@@ -306,6 +377,9 @@ export func apply_left_visibility(IdeApp app) {
 
 export func sync_menu_checks(IdeApp app) {
     refresh_recent_menu(app)
+    // 没有工程时「关闭当前工程」置灰（建菜单时的 enabled 只是初值，之后都靠这里同步）
+    int fi = app.menu.menuIndex("文件")
+    if fi >= 0 { app.menu.setItemEnabled(fi, "close_project", g_projectRoot != "") }
     int vi = app.menu.menuIndex("视图")
     if vi < 0 { return }
     app.menu.setItemChecked(vi, "panel_explorer", app.showExplorer)
@@ -411,13 +485,9 @@ export func menu(IdeApp app, string menuName, string id) {
     }
     if id == "build" { build(app); return }
     if id == "new_project" { new_project(app); return }
-    if id == "new_overlay" {
-        if app.newOverlayCb != null { app.newOverlayCb() }
-        else { app.set_status("先打开一个工程") }
-        return
-    }
     if id == "open_workspace" { open_workspace_file(app); return }
     if id == "open_project" { open_project(app); return }
+    if id == "close_project" { close_project(app); return }
     if strings.starts_with(id, "recent:") {
         int idx = _int(id.slice(7, id.len() - 1))
         var rec = settings.recent()

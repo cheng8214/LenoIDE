@@ -286,3 +286,11 @@ export func submit(NewProjectDialog np): string {
 
 export func show(NewProjectDialog np) { np.dlg.show() }
 export func hide(NewProjectDialog np)  { np.dlg.hide() }
+
+// 打开对话框前重填「保存位置」（★ 2026-12-08）：
+//   对话框是**单例**（create_dialog 只跑一次），目录输入框只在那时填过一次 ⇒ 之后换了工程
+//   也不会变。由 app_actions 在每次 show 之前按当前默认目录（上次工程的父目录）重填。
+export func set_default_dir(NewProjectDialog np, string dir) {
+    if dir == "" { return }
+    np.locEdit.set_text(dir)
+}

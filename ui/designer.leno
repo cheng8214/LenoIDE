@@ -331,7 +331,7 @@ func _collect(Array[Dict] items, string parentType, float px, float py,
     for items to it {
         Dict d = it
         var da = d.get("data", null)
-        if not (da is Dict) { k = k + 1; continue }
+        if da not is Dict { k = k + 1; continue }
         Dict data = da as Dict
         string typ = _str(data.get("type", ""))
         string name = _str(data.get("name", ""))
@@ -518,7 +518,7 @@ func _make_widget(string typ, Dict o): Widget? {
 // 一个节点 → (真控件, 节点)。item = {data:{...}, children:[...]}；parent 为 null = 绝对定位
 func _make_node(Dict item, RBox? parent, string parentType, int depth) {
     var da = item.get("data", null)
-    if not (da is Dict) { return }
+    if da not is Dict { return }
     Dict data = da as Dict
     string typ = _str(data.get("type", ""))
     string name = _str(data.get("name", ""))
@@ -630,7 +630,7 @@ func _relayout_all() {
 func _build_real(Array[Dict] roots) {
     for roots to it {
         var da = it.get("data", null)
-        if not (da is Dict) { continue }
+        if da not is Dict { continue }
         _make_node(it, null, "", 0)
     }
     _relayout_all()
@@ -1421,27 +1421,33 @@ func _valid_ident(string s): bool {
     return true
 }
 
-// 扫 .leno 源码里已有的**零参** handler：带参函数不适合当绑定骨架，列出来反而误导
-func _scan_handlers(string code): Array[string] {
+// 扫 .leno 源码里已有的 handler
+//   · 默认只认**零参**（主窗口的 w.bind 内联闭包模型，带参的列出来反而误导）；
+//   · `allow_one_param` = 浮层模型：handler 统一是 `func on_x(UiWindow d)` ⇒ 允许恰好一个参数。
+//   · `export func` 也要认（浮层文件由设计器生成，handler 都带 export）。
+func _scan_handlers(string code, bool allow_one_param): Array[string] {
     Array[string] out = []
     for code.lines() to raw {
         string ln = raw.trim()
+        if strings.starts_with(ln, "export ") { ln = ln.slice(7, ln.len() - 1) }
         if not ln.starts_with("func ") { continue }
         int p = strings.find(ln, "(", 5)
         if p < 0 { continue }
         int close = strings.find(ln, ")", p + 1)
         if close <= p { continue }
-        if ln.slice(p + 1, close - 1).trim() != "" { continue }
+        string params = ln.slice(p + 1, close - 1).trim()
+        // 允许 0 个参数；allow_one_param 时再允许 1 个（有逗号 = 多个 ⇒ 不是 handler）
+        if params != "" and (not allow_one_param or strings.has(params, ",")) { continue }
         string name = ln.slice(5, p - 1).trim()
         if name == "" or not _valid_ident(name) { continue }
         bool dup = false
         for out to o { if o == name { dup = true; break } }
         if not dup { out.add(name) }
     }
-    // 也认 w.bind({"名字": func(){...}}) 里的现有绑定名（本设计器自己生成的就是这种）
+    // 也认 w.bind({"名字": func(){...}}) / d.bind({"名字": ...}) 里的现有绑定名
     for code.lines() to raw2 {
         string ln2 = raw2.trim()
-        if not strings.has(ln2, "w.bind({\"") { continue }
+        if not strings.has(ln2, ".bind({\"") { continue }
         int a = strings.find(ln2, "\"", 0)
         if a < 0 { continue }
         int b = strings.find(ln2, "\"", a + 1)
@@ -1455,13 +1461,32 @@ func _scan_handlers(string code): Array[string] {
     return out
 }
 
-export func scan_handlers(string code): Array[string] { return _scan_handlers(code) }
+export func scan_handlers(string code): Array[string] { return _scan_handlers(code, false) }
 export func default_handler_name(string id, string ev): string { return _default_handler(id, ev) }
 
-// .ui 对应的入口代码：优先沿父目录找 leno.toml 的 package.entry（和"运行工程"同一口径）
+// 当前编辑的是不是浮层（.ui 里 kind=overlay）。浮层的事件写到**自己那份 .leno** 里（见 _ui_code_path）
+func _ui_is_overlay(): bool { return _str(g_uiDoc.get("kind", "")) == "overlay" }
+
+// .ui 对应的代码文件（★ 2026-12-08 分层定稿）：
+//   浮层（kind=overlay）→ **自己那份 .leno**：
+//     ① .ui 里的 "code" 字段（相对 .ui 所在目录；想拆成 <name>.bind.leno 就改它）
+//     ② 否则同名 .leno（ui/msg.ui ⇒ ui/msg.leno）
+//   主窗口 / 没有同名文件 → 沿父目录找 leno.toml 的 package.entry（旧行为，一个字没改）
+// 为什么要分层：浮层的事件写在 main.leno 里，浮层一多入口就成了大杂烩，而且 main 里的
+//   w.bind 是**主窗口**对象，浮层得另起 msg.bind ⇒ 混在一个文件里最容易张冠李戴。
 func _ui_code_path(): string {
     if g_uiPath == "" { return "" }
-    string dir = dirs.dirname(g_uiPath)
+    string here = dirs.dirname(g_uiPath)
+    if _ui_is_overlay() {
+        string codev = _str(g_uiDoc.get("code", ""))
+        if codev != "" {
+            string cp = dirs.join(here, codev)
+            if files.exists(cp) { return cp }
+        }
+        string sib = dirs.join(here, dirs.stem(g_uiPath) + ".leno")
+        if files.exists(sib) { return sib }
+    }
+    string dir = here
     for 6 to i {
         string toml = dirs.join(dir, "leno.toml")
         if files.exists(toml) {
@@ -1473,7 +1498,6 @@ func _ui_code_path(): string {
         if parent == "" or parent == dir { break }
         dir = parent
     }
-    string here = dirs.dirname(g_uiPath)
     var guess = [dirs.join(here, "main.leno"), dirs.join(dirs.dirname(here), "main.leno")]
     for guess to p { if files.exists(p) { return p } }
     return ""
@@ -1626,6 +1650,122 @@ func _append_handler(IdeApp app, string path, string name, string ev, string id)
     }
 }
 
+// ==================== 浮层：补骨架进它自己那份 .leno（★ 2026-12-08）====================
+// 浮层的绑定层长这样（新建浮层时由 ui/explorer.leno 生成）：
+//     export func attach(UiWindow d, Window host) {
+//         d.bind({
+//         })
+//     }
+// 补骨架 = ①在 d.bind 表里加一行 `"on_x": func() { on_x(d) },`
+//          ②在文件末尾补具名函数 `export func on_x(UiWindow d) { ... }`
+// 为什么不写成内联闭包：具名函数才能让 .ui 里"跳到代码"、编辑器 F12 精确落到某一行；
+//   而 bind 只收零参 func():void（框架 sdl_ui.leno 里定的），所以要在这张表里包一层零参闭包。
+
+// 找 d.bind({ ... }) 的**表尾行**（顶层缩进的那个 `})`）；找不到返回 -1
+func _overlay_bind_line(string text): int {
+    Array[string] ls = text.lines()
+    int bl = -1
+    for ls.len() to i {
+        if strings.has(ls[i], "d.bind({") { bl = i; break }
+    }
+    if bl < 0 { return -1 }
+    for ls.len() to j {
+        if j > bl and ls[j].trim() == "})" { return j }
+    }
+    return -1
+}
+
+// handler 的具名函数块（缩进顶格）
+func _overlay_handler_block(string name, string ev): string {
+    return "export func " + name + "(UiWindow d) {\n"
+        + "    // TODO(" + _event_label(ev) + ")：写 " + name + " 的行为（d.label(...) / d.close() …）\n"
+        + "}\n"
+}
+
+// 纯文本变换（供 _append_handler_overlay 与无头验证共用）
+//   ⚠ 已存在同名绑定 / 找不到 d.bind 表 ⇒ 原样返回（调用方据此报错，不静默丢）
+func _overlay_bind_text(string text, string name, string ev): string {
+    if text == "" or name == "" { return text }
+    if strings.has(text, "\"" + name + "\"") { return text }
+    int line = _overlay_bind_line(text)
+    if line < 0 { return text }
+    Array[string] ls = text.lines()
+    string ind = _indent_of(ls[line]) + "    "
+    ls.insert(line, ind + "\"" + name + "\": func() { " + name + "(d) },")
+    string out = strings.join(ls, "\n")
+    if not strings.has(out, "func " + name + "(") {
+        out = out + "\n" + _overlay_handler_block(name, ev)
+    }
+    return out
+}
+
+// 无头验证用（纯函数，可直接对字符串断言）
+export func overlay_bind_text(string text, string name, string ev): string {
+    return _overlay_bind_text(text, name, ev)
+}
+
+// 目标文件到底是不是"浮层事件文件"？判据是**文件里有没有 attach 的 d.bind 表**。
+//   为什么不看 .ui 的 kind：老工程里 kind=overlay 的 .ui 没有同名 .leno，
+//   _ui_code_path 会回退到入口 main.leno —— 那还是老模型（w.bind 内联闭包），
+//   不能拿浮层模型去补（会找不到 d.bind 而报错）。
+func _code_is_overlay_file(IdeApp app, string path): bool {
+    if path == "" { return false }
+    for app.tabPaths.len() to i {
+        if app.tabPaths[i] == path and app.tabText[i] {
+            return strings.has(app.editors[i].get_text(), "d.bind({")
+        }
+    }
+    if files.exists(path) { return strings.has(files.read(path), "d.bind({") }
+    return false
+}
+
+func _append_handler_overlay(IdeApp app, string path, string name, string ev) {
+    if path == "" or name == "" { return }
+    // ① 已是打开的文本标签 ⇒ 改内存（保留用户的未保存修改），两处都是**插入**、不动既有行
+    for app.tabPaths.len() to i {
+        if app.tabPaths[i] != path or not app.tabText[i] { continue }
+        var ed = app.editors[i]
+        string text = ed.get_text()
+        if strings.has(text, "\"" + name + "\"") {
+            app.set_status($"已经绑过 {name}，不重复补")
+            return
+        }
+        var pos0 = _overlay_bind_line(text)
+        int line = _int(pos0)
+        if line < 0 {
+            app.set_status($"补骨架失败：在 {dirs.basename(path)} 里找不到 attach 的 d.bind 表")
+            return
+        }
+        Array[string] ls0 = text.lines()
+        string ind = _indent_of(ls0[line]) + "    "
+        ed.replace_range(line, 0, line, 0, ind + "\"" + name + "\": func() { " + name + "(d) },\n")
+        if not strings.has(text, "func " + name + "(") {
+            Array[string] ls2 = ed.get_text().lines()
+            int last = ls2.len() - 1
+            if last < 0 { last = 0 }
+            string lastLine = ed.get_line(last)
+            ed.replace_range(last, lastLine.len(), last, lastLine.len(),
+                             "\n" + _overlay_handler_block(name, ev))
+        }
+        app.set_status($"已写回 .ui，并在 {dirs.basename(path)} 补了 {name}")
+        return
+    }
+    // ② 没开标签 ⇒ 直接改磁盘
+    if not files.exists(path) { app.set_status($"找不到事件文件 {path}"); return }
+    string text = files.read(path)
+    if strings.has(text, "\"" + name + "\"") {
+        app.set_status($"已经绑过 {name}，不重复补")
+        return
+    }
+    string nt = _overlay_bind_text(text, name, ev)
+    if nt == text {
+        app.set_status($"补骨架失败：在 {dirs.basename(path)} 里找不到 attach 的 d.bind 表")
+        return
+    }
+    files.write(path, nt)
+    app.set_status($"已写回 .ui，并在 {dirs.basename(path)} 补了 {name}")
+}
+
 func _apply_binding(IdeApp app, int idx, string ev, string name) {
     if idx < 0 or idx >= g_docs.len() { return }
     var node = g_docs[idx]
@@ -1639,7 +1779,13 @@ func _apply_binding(IdeApp app, int idx, string ev, string name) {
         app.set_status("已写回 .ui on." + ev + "，但找不到入口 .leno，未补骨架")
         return
     }
-    _append_handler(app, path, name, ev, _str(node.get("id", "")))
+    // ★ 2026-12-08：浮层补到它自己那份 .leno（绑定层 d.bind + 逻辑层具名函数）；
+    //   主窗口、以及"老式"浮层（没有同名 .leno、回退到入口）仍然是旧行为。
+    if _code_is_overlay_file(app, path) {
+        _append_handler_overlay(app, path, name, ev)
+    } else {
+        _append_handler(app, path, name, ev, _str(node.get("id", "")))
+    }
 }
 
 // 在入口代码里找 handler：新方案是 w.bind({"名字": func(){...}})，兼容旧的 func 名()
@@ -1834,7 +1980,7 @@ export func show_bind_dialog(IdeApp app, int idx) {
         p.nodeType = n.typ
         p.curEvent = evs[0]
         p.codePath = path
-        p.existing = _scan_handlers(code)
+        p.existing = _scan_handlers(code, _code_is_overlay_file(app, path))
         // 已绑过就明确提示：再选一个新的会覆盖 .ui 里的 on 和代码里的注册
         string bound = ""
         var onv0 = g_docs[idx].get("on", null)
@@ -1842,10 +1988,7 @@ export func show_bind_dialog(IdeApp app, int idx) {
             var od0 = onv0 as Dict
             bound = _str(od0.get(p.curEvent, ""))
         }
-        p.info.set_text("控件 " + n.typ + " " + n.name + "　·　入口 "
-                        + (if path == "" then "未找到" else dirs.basename(path))
-                        + "（已有 " + _str(p.existing.len()) + " 个零参 handler）"
-                        + if bound == "" then "" else "　·　已绑定 " + bound + "（将覆盖）")
+        p.info.set_text($"控件 {n.typ} {n.name}　·　代码 {if path == "" then "未找到" else dirs.basename(path)}（已有 {p.existing.len()} 个 handler）{if bound == "" then "" else "　·　已绑定 " + bound + "（将覆盖）"}")
         p.nameEd.set_text(if bound == "" then _default_handler(n.name, p.curEvent) else bound)
         if bound != "" { app.set_status(n.name + " 的 " + p.curEvent + " 已绑定 " + bound + "，双击右侧 handler 可跳代码") }
         Array[Dict] evItems = []
