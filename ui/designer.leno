@@ -152,6 +152,10 @@ Dict[string, any] g_uiDoc = {}
 Array[Dict[string, any]] g_docs = []   // 与 g_nodes 平行：指向 .ui 里的节点 dict（写回用）
 // 窗口底色：从源码里 `r.clearColor(#xxxxxx)` 抠出来（深色主题的应用预览才不会一片白）
 Color g_winBg = #FFFFFFFF
+// 浮层 .ui（kind: "overlay"）：卡片比窗口多一条标题行，设计器要把这条也画出来
+bool g_uiOverlay = false
+float g_uiTitleH = 40.0
+float g_viewTop = 0.0       // 预览内容上方额外的标题行高度（浮层 = 40，普通窗口 = 0）
 
 // 绘制期算出的画布变换（鼠标换算也用这份）
 float g_scale = 1.0
@@ -640,6 +644,8 @@ export func refresh(IdeApp app) {
     g_rw = []
     g_addOpts = {}
     g_sel = -1
+    g_uiOverlay = false
+    g_viewTop = 0.0
     g_title = "窗口"
     g_winW = DESIGNER_WINDOW_W
     g_winH = DESIGNER_WINDOW_H
@@ -984,14 +990,16 @@ func _fit_view(float ox, float oy, float cw, float ch): bool {
     float availW = cw - margin * 2.0
     float availH = ch - margin * 2.0 - topPad
     if availW < 40.0 or availH < 30.0 { return false }
+    float totalH = g_winH + g_viewTop
     float sc = availW / g_winW
-    float sy2 = availH / g_winH
+    float sy2 = availH / totalH
     if sy2 < sc { sc = sy2 }
     if sc > 1.0 { sc = 1.0 }
     if sc <= 0.05 { sc = 0.05 }
     g_scale = sc
     g_ox = _float(_int(ox + margin + (availW - g_winW * sc) * 0.5 + 0.5))
-    g_oy = _float(_int(oy + margin + topPad + (availH - g_winH * sc) * 0.5 + 0.5))
+    g_oy = _float(_int(oy + margin + topPad + (availH - totalH * sc) * 0.5
+                       + g_viewTop * sc + 0.5))
     return true
 }
 
@@ -1093,8 +1101,9 @@ func _hit(float cx, float cy): int {
 func _show_window_props(IdeApp app) {
     g_sel = -1
     side.refresh_widget_tree(app)
-    app.set_status("窗口 " + g_title + "  " + _str(_int(g_winW))
-                   + " × " + _str(_int(g_winH)))
+    string kind = if g_uiOverlay then "浮层" else "窗口"
+    app.set_status(kind + " " + g_title + "  " + _str(_int(g_winW))
+                   + " × " + _str(_int(g_winH + g_viewTop)))
 }
 
 func _show_selected(IdeApp app) {
@@ -2067,10 +2076,22 @@ export func ui_load(string path) {
     try { d = jsons.decode(files.read(path)) } catch e { return }
     if not (d is Dict) { return }
     g_uiDoc = d as Dict
+    g_uiOverlay = _str(g_uiDoc.get("kind", "")) == "overlay"
+    float fullH = _vnum(g_uiDoc.get("h", null), 420.0)
+    g_uiTitleH = _vnum(g_uiDoc.get("title_h", null), 40.0)
+    if g_uiOverlay {
+        g_viewTop = g_uiTitleH
+        g_winH = fullH - g_uiTitleH
+        if g_winH < 40.0 { g_winH = 40.0 }
+    } else {
+        g_viewTop = 0.0
+        g_winH = fullH
+    }
     g_winW = _vnum(g_uiDoc.get("w", null), 640.0)
-    g_winH = _vnum(g_uiDoc.get("h", null), 420.0)
-    g_title = _str(g_uiDoc.get("title", "窗口"))
-    g_winBg = _hex(_str(g_uiDoc.get("bg", "")), #FFFFFFFF)
+    g_title = _str(g_uiDoc.get("title", "浮层"))
+    string bgStr = _str(g_uiDoc.get("bg", ""))
+    if g_uiOverlay and bgStr == "" { g_winBg = th.BG_PANEL }
+    else { g_winBg = _hex(bgStr, #FFFFFFFF) }
     _apply_palette(g_title, g_winBg)
     var kids = g_uiDoc.get("children", null)
     if kids is Array { _ui_walk(kids as Array, 0, "", 0.0, 0.0, 0.0, 0.0) }
@@ -2186,14 +2207,37 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     if not _fit_view(ox, oy, cw, ch) { return }
     float ww = g_winW * g_scale
     float wh = g_winH * g_scale
-    if g_font != null {
-        r.drawText(g_font, g_title + "   " + _str(_int(g_winW)) + " × " + _str(_int(g_winH))
-                   + "    " + dirs.basename(g_uiPath),
-                   g_ox, g_oy - 17.0, th.MUTED)
+    float titleSC = g_viewTop * g_scale
+    if g_uiOverlay {
+        // 浮层：整块画布铺一层遮罩，卡片才是"亮"的
+        r.setColor(#00000055)
+        r.fillRect(ox, oy, cw, ch)
     }
-    // 窗口投影（与底部设计器同款）
-    r.setColor(#00000012)
-    r.fillRoundedRect(g_ox + 3.0, g_oy + 5.0, ww, wh, 8.0)
+    if g_font != null {
+        float dispH = g_winH + g_viewTop
+        string cap = (if g_uiOverlay then "浮层 · " else "")
+                     + g_title + "   " + _str(_int(g_winW)) + " × " + _str(_int(dispH))
+                     + "    " + dirs.basename(g_uiPath)
+        r.drawText(g_font, cap, g_ox, g_oy - titleSC - 17.0, th.MUTED)
+    }
+    if g_uiOverlay {
+        float cardY = g_oy - titleSC
+        r.setColor(#00000024)
+        r.fillRoundedRect(g_ox + 4.0, cardY + 6.0, ww, wh + titleSC, 10.0)
+        // 标题栏（多画 8px 让下缘被内容卡片盖住，得到"上圆下方"的卡片）
+        r.setColor(th.BG_TITLE)
+        r.fillRoundedRect(g_ox, cardY, ww, titleSC + 8.0, 10.0)
+        r.setColor(th.LINE)
+        r.drawLine(g_ox, g_oy, g_ox + ww, g_oy)
+        if g_font != null {
+            r.drawText(g_font, g_title, g_ox + 14.0, cardY + titleSC * 0.5 - 8.0, th.TEXT)
+            r.drawText(g_font, "×", g_ox + ww - 26.0, cardY + titleSC * 0.5 - 9.0, th.MUTED)
+        }
+    } else {
+        // 窗口投影（与底部设计器同款）
+        r.setColor(#00000012)
+        r.fillRoundedRect(g_ox + 3.0, g_oy + 5.0, ww, wh, 8.0)
+    }
     // 拖放的"记录指针 / 松手落点"都在 pend_tick()（16ms 轮询）里做 ——
     //   绘制只在有帧时跑，拖拽期间可能根本没有帧（幽灵卡住、松手不生效，用户实测）。
     bool tex = _render_offscreen(r)
@@ -2332,7 +2376,8 @@ func _ui_has_key(int idx, string k): bool {
 func _ui_cur(int idx, string k): string {
     if idx < 0 {
         if k == "w" { return _str(_int(g_winW)) }
-        if k == "h" { return _str(_int(g_winH)) }
+        // 浮层的 .ui h 是整张卡片（含标题行），设计器内部 g_winH 只是内容高度
+        if k == "h" { return _str(_int(g_winH + g_viewTop)) }
         if k == "title" { return g_title }
         return _str(g_uiDoc.get(k, ""))
     }
@@ -2428,8 +2473,8 @@ func _ui_items(int depth): Array[Dict] {
 export func ui_nodes_tree(): Array[Dict] {
     g_walkI = 0
     var kids = _ui_items(0)
-    Dict root = {"text": "窗口  " + g_title, "image": "",
-                 "badge": _str(_int(g_winW)) + "×" + _str(_int(g_winH)),
+    Dict root = {"text": (if g_uiOverlay then "浮层  " else "窗口  ") + g_title, "image": "",
+                 "badge": _str(_int(g_winW)) + "×" + _str(_int(g_winH + g_viewTop)),
                  "tip": "窗口属性（标题 / 尺寸 / 背景色）",
                  "expanded": true,
                  "data": {"kind": "ui", "idx": -1, "type": "Window", "id": ""}}
@@ -2618,9 +2663,15 @@ func _ui_form(IdeApp app, int idx) {
     string typ = "Window"
     if idx < 0 or idx >= g_nodes.len() {
         app.sidePropsBox.add(SDL3.createLabel({
-            text: "窗口 · " + _str(_int(g_winW)) + " × " + _str(_int(g_winH)),
+            text: (if g_uiOverlay then "浮层 · " else "窗口 · ")
+                  + _str(_int(g_winW)) + " × " + _str(_int(g_winH + g_viewTop)),
             font_size: 12.0, text_color: th.MUTED}), {basis: 20, shrink: 0, align: 3})
         all = ui_allowed_keys("Window")
+        if g_uiOverlay {
+            Array[string] filt = []
+            for all to k { if k != "resizable" { filt.add(k) } }
+            all = filt
+        }
     } else {
         var nd = g_nodes[idx]
         typ = nd.typ
@@ -2658,6 +2709,16 @@ func _ui_form(IdeApp app, int idx) {
             _ui_row(app, idx, ak, _ui_cur(idx, ak), if hasA then "" else ui_default(typ, ak))
         }
     }
+    // 浮层卡片外观：圆角 / 遮罩浓度（OverlayDialog 的两个专有键）
+    if idx < 0 and g_uiOverlay {
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "浮层外观", font_size: 11.0, text_color: th.DIM
+        }), {basis: 16, shrink: 0, align: 3})
+        _ui_row(app, idx, "radius", _ui_cur(idx, "radius"),
+                if _ui_has_key(idx, "radius") then "" else "10")
+        _ui_row(app, idx, "scrim", _ui_cur(idx, "scrim"),
+                if _ui_has_key(idx, "scrim") then "" else "140")
+    }
     app.sideProps.set_scroll(0.0, 0.0)
 }
 
@@ -2669,6 +2730,8 @@ export func ui_set_field(IdeApp app, int idx, string key, string value) {
             int v = _int(value)
             if v < 40 { v = 40 }
             g_uiDoc.set(key, v)
+        } eif key == "radius" or key == "scrim" {
+            g_uiDoc.set(key, _int(value))
         } else {
             g_uiDoc.set(key, value)
         }
@@ -2778,7 +2841,8 @@ func _ui_side_refresh(IdeApp app): bool {
     // 切到另一个 .ui 标签（或刚从源码模式过来）⇒ 先把设计器状态换成这个文件
     if p != g_uiPath or not g_uiMode { ui_load(p) }
     app.sideTitle.set_text(if g_sel >= 0 then "控件属性 · " + dirs.basename(p)
-                                        else "窗口属性 · " + dirs.basename(p))
+                            eif g_uiOverlay then "浮层属性 · " + dirs.basename(p)
+                            else "窗口属性 · " + dirs.basename(p))
     app.sideTree.set_placeholder("")
     app.sideTree.set_items(ui_nodes_tree())
     // ★ 2026-12-08：运行前会自动保存，保存后也会走这里刷新。表单内容没换 ⇒ 把滚动位置
@@ -2797,9 +2861,12 @@ func _ui_side_click(IdeApp app, Dict d): bool {
     ui_select(idx)
     _ui_form(app, idx)
     app.sideTitle.set_text(if idx >= 0 then "控件属性 · " + dirs.basename(g_uiPath)
-                                       else "窗口属性 · " + dirs.basename(g_uiPath))
+                           eif g_uiOverlay then "浮层属性 · " + dirs.basename(g_uiPath)
+                           else "窗口属性 · " + dirs.basename(g_uiPath))
     if idx < 0 {
-        app.set_status("窗口 " + g_title + "  " + _str(_int(g_winW)) + "×" + _str(_int(g_winH)))
+        string kind = if g_uiOverlay then "浮层" else "窗口"
+        app.set_status(kind + " " + g_title + "  " + _str(_int(g_winW))
+                       + "×" + _str(_int(g_winH + g_viewTop)))
     } else {
         var nd = g_nodes[idx]
         app.set_status("设计：" + nd.typ + " " + nd.name

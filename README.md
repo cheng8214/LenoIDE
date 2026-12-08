@@ -250,6 +250,32 @@ w.bind({
 在 `bind` 里包一层丢弃实参的适配器，所以不用为签名分心。入口文件按 `leno.toml` 的
 `package.entry` 找（没有就用同级 `main.leno`）；已打开的标签改内存文本并标脏，否则直接写磁盘。
 
+### 浮层 .ui（`kind: "overlay"`，2026-12-08）
+
+浮层的卡片内容也**单独放一个 `.ui`**，根上加 `"kind": "overlay"`：
+
+```json
+{ "kind": "overlay", "title": "登录", "w": 420, "h": 260, "radius": 12, "scrim": 140,
+  "children": [
+    {"id": "lbl", "type": "Label", "x": 24, "y": 18, "text": "账号"},
+    {"id": "edit1", "type": "Edit", "x": 24, "y": 52, "w": 300, "h": 34, "placeholder": "请输入账号"},
+    {"id": "ok", "type": "Button", "x": 24, "y": 108, "w": 120, "h": 36, "text": "确定",
+     "on": {"click": "on_ok"}}
+  ] }
+```
+
+```leno
+var w = SDL3.load_ui("ui/main.ui")
+var ov = SDL3.load_ui_overlay(w.win, "ui/login.ui")
+ov.bind({"on_ok": func() { ov.close() }})
+ov.show()
+```
+
+- `w/h` 是**整张卡片**（含 40px 标题行）；children 的 `x/y` 从标题行下方的内容区算起
+- `radius` / `scrim`（遮罩不透明度 0-255）可选；`on` 绑定和主窗口同一套 `bind`
+- 设计器打开这种 `.ui` 会自动画遮罩 + 标题栏；点空白显示「浮层属性」
+- 一个浮层一个 `.ui`，主窗口 `.ui` 不引用浮层；浮层里的嵌套容器建议用 HBox/VBox（绝对坐标容器会被拍平到卡片内容区）
+
 ## 工程文件 `.lenoide`（2026-12-06）
 
 LenoIDE 不是通用编辑器，"打开文件夹"太松：工程该带的信息（显示名、入口、有哪些窗口）没地方放。
