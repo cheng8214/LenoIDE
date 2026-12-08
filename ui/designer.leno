@@ -461,7 +461,7 @@ func _box_opts(Dict p, float dw, float dh): Dict {
 // 把解析出来的属性翻成 createXxx 的 opts（只带能直接求值的键）
 func _opts_for(Dict p, float dw, float dh, string typ): Dict {
     Dict[string, any] o = {}
-    for ["text", "title", "placeholder", "type"] to k {
+    for ["text", "title", "placeholder", "type", "font_path"] to k {
         if p.has(k) { o.set(k, _str(p.get(k, ""))) }
     }
     for ["font_size", "radius", "spacing", "pad_x", "pad_y"] to k {
@@ -2211,7 +2211,7 @@ func ui_prop_label(string key): string {
 func ui_allowed_keys(string typ): Array[string] {
     if typ == "Window" { return ["title", "w", "h", "bg"] }
     if typ == "Button" {
-        return ["text", "style", "x", "y", "w", "h", "font_size", "text_color",
+        return ["text", "style", "x", "y", "w", "h", "font_size", "font_path", "text_color",
                 "bg_color", "hover_color", "border_color", "radius", "align",
                 "visible", "enabled", "tip", "image_path", "image_size", "shadow", "border"]
     }
@@ -2225,42 +2225,43 @@ func ui_allowed_keys(string typ): Array[string] {
                 "visible", "enabled"]
     }
     if typ == "Edit" {
-        return ["text", "placeholder", "x", "y", "w", "h", "font_size", "text_color",
-                "bg_color", "border_color", "radius", "pad_x", "multiline", "readonly",
-                "password", "placeholder_color", "tip", "visible"]
+        return ["text", "placeholder", "x", "y", "w", "h", "font_size", "font_path",
+                "text_color", "bg_color", "border_color", "radius", "pad_x", "multiline",
+                "readonly", "password", "placeholder_color", "tip", "visible"]
     }
     if typ == "CheckBox" {
-        return ["text", "x", "y", "font_size", "text_color", "checked", "checked_color",
-                "unchecked_color", "border_color", "gap", "tip", "visible", "enabled"]
+        return ["text", "x", "y", "font_size", "font_path", "text_color", "checked",
+                "checked_color", "unchecked_color", "border_color", "gap", "tip", "visible", "enabled"]
     }
     if typ == "RadioButton" {
-        return ["text", "x", "y", "font_size", "text_color", "checked", "checked_color",
-                "unchecked_color", "group", "tip"]
+        return ["text", "x", "y", "font_size", "font_path", "text_color", "checked",
+                "checked_color", "unchecked_color", "group", "tip"]
     }
     if typ == "Toggle" {
-        return ["text", "x", "y", "w", "h", "font_size", "text_color", "on",
+        return ["text", "x", "y", "w", "h", "font_size", "font_path", "text_color", "on",
                 "on_color", "off_color", "anim_speed", "tip"]
     }
     if typ == "LinkButton" {
-        return ["text", "url", "color", "hover_color", "font_size",
+        return ["text", "url", "color", "hover_color", "font_size", "font_path",
                 "underline", "underline_hover", "visited", "x", "y"]
     }
     if typ == "ComboBox" {
-        return ["x", "y", "w", "h", "font_size", "text_color", "bg_color",
+        return ["x", "y", "w", "h", "font_size", "font_path", "text_color", "bg_color",
                 "border_color", "radius", "placeholder", "item_h", "pad_x",
                 "show_arrow", "visible"]
     }
     if typ == "ListBox" {
-        return ["x", "y", "w", "h", "item_h", "font_size", "text_color", "bg_color",
-                "sel_color", "hover_color", "border_color", "radius", "visible"]
+        return ["x", "y", "w", "h", "item_h", "font_size", "font_path", "text_color",
+                "bg_color", "sel_color", "hover_color", "border_color", "radius", "visible"]
     }
     if typ == "Slider" {
         return ["x", "y", "w", "h", "min", "max", "value", "step", "vertical",
-                "show_value", "track_color", "fill_color", "thumb_color", "text_color"]
+                "font_size", "font_path", "show_value", "track_color", "fill_color",
+                "thumb_color", "text_color"]
     }
     if typ == "ProgressBar" {
         return ["x", "y", "w", "h", "min", "max", "value", "step", "show_text",
-                "track_color", "fill_color", "text_color"]
+                "font_size", "font_path", "track_color", "fill_color", "text_color"]
     }
     if typ == "SpinBox" {
         return ["x", "y", "w", "h", "min", "max", "step", "value", "int_mode",
@@ -2278,15 +2279,15 @@ func ui_allowed_keys(string typ): Array[string] {
                 "clip", "pad"]
     }
     if typ == "RingProgress" {
-        return ["x", "y", "size", "value", "thickness", "track_color", "fill_color",
-                "text_color", "bg_color", "show_text"]
+        return ["x", "y", "size", "value", "thickness", "font_size", "font_path",
+                "track_color", "fill_color", "text_color", "bg_color", "show_text"]
     }
     if typ == "Panel" {
         return ["x", "y", "w", "h", "bg_color", "border_color", "border", "radius", "clip"]
     }
     if typ == "GroupBox" {
         return ["x", "y", "w", "h", "title", "title_color", "title_pad", "bg_color",
-                "border_color", "font_size", "radius"]
+                "border_color", "font_size", "font_path", "radius"]
     }
     if typ == "Card" {
         return ["x", "y", "w", "h", "title", "subtitle", "title_size", "subtitle_size",
@@ -2303,7 +2304,7 @@ func ui_allowed_keys(string typ): Array[string] {
                 "bar_w", "fit_w", "fit_h", "bar_auto_hide"]
     }
     if typ == "TabControl" {
-        return ["x", "y", "w", "h", "active", "font_size", "tab_h", "tab_color",
+        return ["x", "y", "w", "h", "active", "font_size", "font_path", "tab_h", "tab_color",
                 "active_color", "text_color", "active_text_color", "bar_color",
                 "underline", "tab_radius", "closable"]
     }
