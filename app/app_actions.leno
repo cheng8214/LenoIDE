@@ -215,6 +215,35 @@ export func open_ui_design(IdeApp app, string path) {
     app.set_status("设计 " + path)
 }
 
+// ==================== .ui 列表右键：重命名 / 删除后的标签同步（★ 2026-12-08）====================
+// 一个 .ui 可能同时开着「源码」「设计」两个标签：路径不跟着改的话，保存会写回旧文件名。
+export func ui_tabs_rename(IdeApp app, string oldPath, string newPath) {
+    string nb = dirs.basename(newPath)
+    for app.tabPaths.len() to i {
+        if app.tabPaths[i] != oldPath { continue }
+        bool design = app.tabNames[i].ends_with("（设计）")
+        string nt = if design then nb + "（设计）" else nb
+        app.tabNames[i] = nt
+        app.tabPaths[i] = newPath
+        app.tabs.set_title(i, nt)
+        if app.tabs.get_active() == i {
+            app.activeFile = nt
+            // 设计页的 g_uiPath 是模块级状态：文件名变了要重新载入，不然保存还写旧路径
+            if design { designer.ui_load(newPath) }
+        }
+    }
+}
+
+export func ui_tabs_remove(IdeApp app, string path) {
+    int i = app.tabPaths.len() - 1
+    while i >= 0 {
+        if i < app.tabPaths.len() and app.tabPaths[i] == path {
+            editor.close_tab_now(app, i)
+        }
+        i = i - 1
+    }
+}
+
 // 恢复上次会话：连同工程一起恢复（ide.leno 启动时调）
 // ★ 2026-12-06：早期只在 session 里存了文件路径，于是"没打开工程"时也会冒出几个孤儿标签，
 //   资源管理器却仍显示"没有打开的工程"（用户实测：启动时凭空出现两个文件）。
@@ -382,6 +411,11 @@ export func menu(IdeApp app, string menuName, string id) {
     }
     if id == "build" { build(app); return }
     if id == "new_project" { new_project(app); return }
+    if id == "new_overlay" {
+        if app.newOverlayCb != null { app.newOverlayCb() }
+        else { app.set_status("先打开一个工程") }
+        return
+    }
     if id == "open_workspace" { open_workspace_file(app); return }
     if id == "open_project" { open_project(app); return }
     if strings.starts_with(id, "recent:") {

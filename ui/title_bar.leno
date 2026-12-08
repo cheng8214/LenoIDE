@@ -51,6 +51,7 @@ export func build_title(IdeApp app) {
     // ★ 2026-12-06：每一项都配图标（MenuBar 的 image 键），开关项加 checkable ⇒ 菜单整列预留勾位
     var mFile = mb.addMenu("文件")
     mb.addItem(mFile, {label: "新建工程", id: "new_project", shortcut: "Ctrl+N", image: th.icon_path("new")})
+    mb.addItem(mFile, {label: "新建浮层（弹窗）...", id: "new_overlay", image: th.icon_path("toolbox")})
     mb.addItem(mFile, {label: "打开工程...", id: "open_project", shortcut: "Ctrl+O", image: th.icon_path("open")})
     mb.addItem(mFile, {label: "打开工作区 (.lenoide)...", id: "open_workspace", image: th.icon_path("open")})
     // 最近工程：子菜单由 act.sync_menu_checks → refresh_recent_menu 动态重建

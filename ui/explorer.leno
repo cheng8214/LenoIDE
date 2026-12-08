@@ -10,6 +10,10 @@ import dirs
 import files
 import "../data/tree.leno" as tree
 import "wtoolbox.leno" as wtool
+import "../app/input_box.leno" as inputbox
+import "../app/confirm.leno" as confirm
+import "../app/workspace.leno" as ws
+import strings
 use SDL3.Splitter
 
 // 标题右侧的小图标按钮（工具栏同款做法）
@@ -118,20 +122,252 @@ export func refresh_ui_list(IdeApp app) {
     app.uiList.set_items(items)
 }
 
+// ==================== 新建浮层（弹窗 .ui，★ 2026-12-08）====================
+// 浮层与主窗口分开：一个浮层一份 .ui（kind: "overlay"），设计器可直接编辑。
+func _safe_ui_name(string s): string {
+    s = strings.trim(s)
+    if s == "" { return "" }
+    if s.len() > 3 and s.to_lower().ends_with(".ui") { s = s.slice(0, s.len() - 4) }
+    string out = ""
+    int i = 0
+    while i < s.len() {
+        string c = s[i]
+        if c == "/" or c == "\\" or c == ":" or c == "*" or c == "?"
+           or c == "\"" or c == "<" or c == ">" or c == "|" {
+            out = out + "_"
+        } else {
+            out = out + c
+        }
+        i = i + 1
+    }
+    return strings.trim(out)
+}
+
+func _next_overlay_name(string uiDir): string {
+    int i = 1
+    while i < 100 {
+        string n = "dialog" + _str(i)
+        if not files.exists(dirs.join(uiDir, n + ".ui")) { return n }
+        i = i + 1
+    }
+    return "dialog"
+}
+
+// 工程文件里的 windows 列表同步补上（没有 .lenoide 就跳过）
+func _sync_lenoide(string root) {
+    string wp = ws.find_in(root)
+    if wp == "" { return }
+    var wd = ws.read(wp)
+    ws.save(wp, ws.name_of(wd), ws.entry_of(wd), ws.scan_windows(root))
+}
+
+func _overlay_json(string title): string {
+    return "{\n"
+        + "  \"kind\": \"overlay\",\n"
+        + "  \"title\": \"" + title + "\",\n"
+        + "  \"w\": 420,\n"
+        + "  \"h\": 260,\n"
+        + "  \"radius\": 12,\n"
+        + "  \"scrim\": 140,\n"
+        + "  \"children\": [\n"
+        + "    {\"id\": \"lblTip\", \"type\": \"Label\", \"x\": 24, \"y\": 20,\n"
+        + "     \"text\": \"" + title + "\", \"font_size\": 16},\n"
+        + "    {\"id\": \"btnCancel\", \"type\": \"Button\", \"x\": 192, \"y\": 170,\n"
+        + "     \"w\": 96, \"h\": 34, \"text\": \"取消\"},\n"
+        + "    {\"id\": \"btnOk\", \"type\": \"Button\", \"x\": 300, \"y\": 170,\n"
+        + "     \"w\": 96, \"h\": 34, \"text\": \"确定\", \"style\": \"primary\"}\n"
+        + "  ]\n"
+        + "}\n"
+}
+
+func new_overlay(IdeApp app) {
+    string root = act.project_root()
+    if root == "" {
+        app.set_status("先打开一个工程")
+        return
+    }
+    string uiDir = dirs.join(root, "ui")
+    string init = _next_overlay_name(uiDir)
+    inputbox.ask(app, "新建浮层（弹窗 .ui）", init, func(string name) {
+        string nm = _safe_ui_name(name)
+        if nm == "" {
+            app.set_status("名字不能为空")
+            return
+        }
+        string path = dirs.join(uiDir, nm + ".ui")
+        if files.exists(path) {
+            app.set_status("已存在：" + nm + ".ui")
+            return
+        }
+        dirs.mkdir_p(uiDir)
+        files.write(path, _overlay_json(nm))
+        _sync_lenoide(root)
+        refresh_ui_list(app)
+        app.set_status("已新建浮层 " + nm + ".ui")
+        act.open_path(app, path)
+    })
+}
+
+// ==================== .ui 列表右键菜单（★ 2026-12-08）====================
+// 文件上右键：打开设计器 / 打开源码 / 显示 / 复制相对路径 / 重命名 / 删除
+// 空白处右键：新建浮层 / 刷新列表
+string g_uiCtxPath = ""
+int g_uiCtxNodeId = -1
+int g_uiRenameNode = -1        // 行内重命名中的节点（-1 = 没在重命名）
+
+func ui_list_context(IdeApp app, int id) {
+    g_uiCtxPath = ""
+    g_uiCtxNodeId = -1
+    if app.uiList == null { return }
+    var mv = app.uiList.get_context_menu()
+    if mv is MenuBar => bar {
+        int h = app.uiList.get_context_handle()
+        bar.clearContextItems(h)
+        if id < 0 {
+            bar.addContextItem(h, {"label": "新建浮层...", "id": "ui_ctx_new", "image": th.icon_path("insert_window")})
+            bar.addContextItem(h, {"label": "刷新列表", "id": "ui_ctx_refresh", "image": th.icon_path("refresh")})
+            return
+        }
+        var n = app.uiList.get_node(id)
+        if n.id < 0 { return }
+        string p = _str(n.data.get("path", ""))
+        if p == "" { return }
+        g_uiCtxPath = p
+        g_uiCtxNodeId = n.id
+        bar.addContextItem(h, {"label": "打开设计器", "id": "ui_ctx_design", "image": th.icon_path("insert_window")})
+        bar.addContextItem(h, {"label": "打开源码", "id": "ui_ctx_code", "image": th.icon_path("code")})
+        bar.addContextSeparator(h)
+        bar.addContextItem(h, {"label": "在文件资源管理器中显示", "id": "ui_ctx_reveal", "image": th.icon_path("open")})
+        bar.addContextItem(h, {"label": "复制相对路径", "id": "ui_ctx_copy_rel", "image": th.icon_path("copy")})
+        bar.addContextSeparator(h)
+        bar.addContextItem(h, {"label": "重命名...", "id": "ui_ctx_rename", "image": th.icon_path("rename")})
+        bar.addContextItem(h, {"label": "删除", "id": "ui_ctx_delete", "image": th.icon_path("delete")})
+    }
+}
+
+func _ui_rename(IdeApp app, string oldPath, string raw) {
+    string nm = _safe_ui_name(raw)
+    if nm == "" {
+        app.set_status("名字不能为空")
+        refresh_ui_list(app)      // 行内编辑已把显示文本改掉，重建一次恢复原样
+        return
+    }
+    string np = dirs.join(dirs.dirname(oldPath), nm + ".ui")
+    if np == oldPath {
+        refresh_ui_list(app)
+        return
+    }
+    if dirs.exists(np) {
+        app.set_status("已存在：" + nm + ".ui")
+        refresh_ui_list(app)
+        return
+    }
+    if not dirs.rename(oldPath, np) {
+        app.set_status("重命名失败：" + oldPath)
+        refresh_ui_list(app)
+        return
+    }
+    act.ui_tabs_rename(app, oldPath, np)   // 开着的源码/设计标签跟着改路径
+    string root = act.project_root()
+    if root != "" { _sync_lenoide(root) }
+    refresh_ui_list(app)
+    app.set_status("已重命名为 " + nm + ".ui")
+}
+
+// 行内重命名提交（框架回调时已退出编辑态）：列表项文本是相对路径，取 basename 再改名
+func ui_list_edit_commit(IdeApp app, int nid, string raw) {
+    int rid = g_uiRenameNode
+    g_uiRenameNode = -1
+    if rid < 0 { return }
+    if app.uiList == null { return }
+    var n = app.uiList.get_node(nid)
+    string p = _str(n.data.get("path", ""))
+    if p == "" { refresh_ui_list(app); return }
+    _ui_rename(app, p, dirs.basename(raw))
+}
+
+func ui_list_context_action(IdeApp app, string id) {
+    if id == "ui_ctx_new" { new_overlay(app); return }
+    if id == "ui_ctx_refresh" {
+        refresh_ui_list(app)
+        app.set_status("已刷新 .ui 列表")
+        return
+    }
+    string p = g_uiCtxPath
+    if p == "" { return }
+    if id == "ui_ctx_design" { act.open_path(app, p); return }
+    if id == "ui_ctx_code" { act.open_ui_code(app, p); return }
+    if id == "ui_ctx_reveal" {
+        if _os() == "windows" { _exec("explorer /select,\"" + p + "\"", 2000) }
+        else { _exec("open \"" + p + "\"", 2000) }
+        app.set_status("已在文件资源管理器中显示")
+        return
+    }
+    if id == "ui_ctx_copy_rel" {
+        string root = act.project_root()
+        string rel = if root == "" then p else dirs.relpath(p, root)
+        SDL3.setClipboardText(rel)
+        app.set_status("已复制相对路径: " + rel)
+        return
+    }
+    if id == "ui_ctx_rename" {
+        int rid = g_uiCtxNodeId
+        if rid < 0 { return }
+        var tv = app.uiList
+        if tv == null { return }
+        g_uiRenameNode = rid
+        // 与资源管理器同一套「行内重命名」：焦点先回列表，推迟 1ms 再进编辑态
+        // （这条 mouse down 还会广播给树，立刻进编辑会被判成"点外面"）
+        app.win.focus_widget(tv)
+        app.win.addTimerOnce(1, func() {
+            if app.uiList == null { return }
+            if not app.uiList.begin_rename(rid) { g_uiRenameNode = -1 }
+        })
+        app.set_status("重命名，Enter 确认 / Esc 取消")
+        return
+    }
+    if id == "ui_ctx_delete" {
+        string base = dirs.basename(p)
+        confirm.ask(app, "确定删除 " + base + " ?", func() {
+            if not files.delete(p) {
+                app.set_status("删除失败：" + p)
+                return
+            }
+            act.ui_tabs_remove(app, p)     // 开着的标签一并关掉（文件已经没了）
+            string root = act.project_root()
+            if root != "" { _sync_lenoide(root) }
+            refresh_ui_list(app)
+            app.set_status("已删除：" + p)
+        })
+        return
+    }
+}
+
 export func build_ui_list(IdeApp app): VBox {
     var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     var head = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 6})
     head.add(SDL3.createLabel({text: "UI 文件（.ui）", font_size: th.FS_SMALL,
                                text_color: th.TEXT}), {grow: 1, shrink: 1, align: 3})
+    var nb = SDL3.createButton({
+        text: "+ 浮层", w: 72, h: 30, font_size: 12,
+        bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
+        text_color: th.TEXT, border_color: th.LINE,
+        shadow: false, radius: 4, tip: "新建浮层（弹窗）.ui"
+    })
+    nb.on_click(func() { new_overlay(app) })
+    head.add(nb, {basis: 72, shrink: 0, align: 3})
     var rf = toolBtn("refresh", "刷新 .ui 列表", func() { refresh_ui_list(app) })
     head.add(rf, {basis: 30, shrink: 0, align: 3})
     vb.add(head, {basis: 38, shrink: 0, align: 3})
+    app.newOverlayCb = func() { new_overlay(app) }
 
     var tv = SDL3.createTreeView({
         item_h: 26, indent: 12, image_size: 16, image_gap: 6, show_lines: false,
         bg_color: th.BG_PANEL, text_color: th.TEXT,
         sel_color: th.ACCENT_SOFT, hover_color: th.BG_PANEL2,
         arrow_color: th.MUTED,
+        // ★ 2026-12-08：右键菜单（打开设计器/源码、重命名、删除…），与资源管理器同一套框架能力
+        context_menu: true,
         placeholder: "工程里还没有 .ui（新建窗口工程会自动生成 ui/main.ui）"
     })
     tv.on_click(func(int id) {
@@ -140,6 +376,14 @@ export func build_ui_list(IdeApp app): VBox {
         string p = _str(n.data.get("path", ""))
         if p != "" { act.open_path(app, p) }
     })
+    var uictx = tv.get_context_menu()
+    if uictx is MenuBar => mb {
+        mb.on_select(func(string menu, string id) { ui_list_context_action(app, id) })
+    }
+    tv.on_context(func(int id, float mx, float my) { ui_list_context(app, id) })
+    // 行内重命名（与资源管理器一致）：Enter 提交 / Esc 取消
+    tv.on_edit_commit(func(int id, string text) { ui_list_edit_commit(app, id, text) })
+    tv.on_edit_cancel(func(int id) { g_uiRenameNode = -1; refresh_ui_list(app) })
     vb.add(tv, {grow: 1, shrink: 1, align: 3})
     app.uiList = tv
     refresh_ui_list(app)

@@ -61,6 +61,7 @@ export struct IdeApp {
     string projectName = ""          // 没有打开工程时为空（标题只显示 LenoIDE）
     string activeFile = ""
     int activeTab = 0
+    func():void newOverlayCb = null  // 文件菜单「新建浮层」→ 左栏 UI 设计器实现（避免反向 import）
 
     func set_status(string msg) {
         statusInfo.set_text(msg)
