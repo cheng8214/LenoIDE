@@ -12,6 +12,11 @@ import "../ui/editor.leno" as editor
 import "../ui/theme.leno" as th
 import strings
 
+// ★ 2026-12-08：查找条紧凑尺寸（创建 / 定位 / 展开共用同一组数字）
+const FIND_W = 400.0
+const FIND_H = 34.0
+const FIND_H_REPL = 63.0
+
 // ==================== 查找 / 替换 ====================
 export struct FindDialog {
     OverlayDialog dlg
@@ -19,10 +24,22 @@ export struct FindDialog {
     Edit repl
     Label info
     HBox row2
+    Button btnToggle          // ★ 展开/收起替换行：图标随状态切换（unfold / fold）
     bool repOpen = false
 }
 
 export FindDialog? g_find = null
+
+// 查找条上的纯图标按钮（26×26 浅底；缺图标时跑 tools/gen_icons.py 生成）
+func icon_btn(string ico, string tip, float isize = 18.0): Button {
+    return SDL3.createButton({
+        text: "", w: 26, h: 26,
+        image_path: th.icon_path(ico), image_size: isize,
+        image_tint: th.ICON_FG,
+        bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
+        border: false, shadow: false, radius: 4, tip: tip
+    })
+}
 
 // 统计全文命中数（Find 的"共 N 处"；纯展示，不参与定位）
 func count_matches(string t, string q): int {
@@ -126,61 +143,49 @@ export func show_find(IdeApp app) {
         return
     }
     if g_find == null {
-        // ★ 2026-12-08：紧凑查找条（VSCode 同款）—— 单行 560×44，替换行按需展开；
-        //   非模态：点条外照常编辑代码；显示时贴在编辑器右上角，不挡正文
+        // ★ 2026-12-08：紧凑查找条（VSCode 同款）—— 400×34 单行，替换行按需展开；
+        //   按钮全部图标化（图标见 tools/gen_icons.py）；非模态：点条外照常编辑代码
         var d = SDL3.createOverlayDialog({
-            w: 560, h: 44, title: "", show_title: false,
+            w: FIND_W, h: FIND_H, title: "", show_title: false,
             pad: 12, radius: 8, shadow: true,
             scrim: 0, dismiss_on_scrim: false, modal: false, draggable: false,
-            bg_color: th.BG_PANEL, border_color: th.LINE, text_color: th.TEXT
+            bg_color: th.BG_PANEL2, border_color: th.LINE, text_color: th.TEXT
         })
 
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 560, h: 44,
-                                  pad_x: 8, pad_y: 6, spacing: 6})
+        var vb = SDL3.createVBox({x: 0, y: 0, w: FIND_W, h: FIND_H,
+                                  pad_x: 6, pad_y: 4, spacing: 3})
 
-        var r1 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4})
-        var q = SDL3.createEdit({h: 28, font_size: 13.0, multiline: false,
+        var r1 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 3})
+        var q = SDL3.createEdit({h: 24, font_size: 12.5, multiline: false,
                                  placeholder: "查找",
                                  bg_color: th.BG_INPUT, text_color: th.TEXT,
-                                 border: true, border_color: th.LINE, radius: 4, pad_x: 8})
+                                 border: true, border_color: th.LINE, radius: 4, pad_x: 7})
         r1.add(q, {grow: 1, shrink: 1, align: 1})
-        var info = SDL3.createLabel({text: "", font_size: 12.0, text_color: th.MUTED})
-        r1.add(info, {basis: 84, shrink: 0, align: 1})
+        var info = SDL3.createLabel({text: "", font_size: 11.5, text_color: th.MUTED})
+        r1.add(info, {basis: 64, shrink: 0, align: 1})
 
-        var btnPrev = SDL3.createButton({text: "↑", w: 28, h: 26, font_size: 13.0,
-                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
-                                        border: false, radius: 4, tip: "上一个"})
-        var btnNext = SDL3.createButton({text: "↓", w: 28, h: 26, font_size: 13.0,
-                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
-                                        border: false, radius: 4, tip: "下一个"})
-        var btnToggle = SDL3.createButton({text: "替换", w: 52, h: 26, font_size: 12.0,
-                                          bg_color: th.BG_PANEL2, text_color: th.TEXT,
-                                          border: false, radius: 4, tip: "展开 / 收起替换行"})
-        var btnClose = SDL3.createButton({text: "×", w: 28, h: 26, font_size: 15.0,
-                                         bg_color: th.BG_PANEL2, text_color: th.TEXT,
-                                         border: false, radius: 4, tip: "关闭查找"})
-        r1.add(btnPrev, {basis: 28, shrink: 0, align: 1})
-        r1.add(btnNext, {basis: 28, shrink: 0, align: 1})
-        r1.add(btnToggle, {basis: 52, shrink: 0, align: 1})
-        r1.add(btnClose, {basis: 28, shrink: 0, align: 1})
-        vb.add(r1, {basis: 28, shrink: 0, align: 3})
+        var btnPrev = icon_btn("chevron_up", "上一个")
+        var btnNext = icon_btn("chevron_down", "下一个")
+        var btnToggle = icon_btn("unfold", "展开替换")
+        var btnClose = icon_btn("close", "关闭查找")
+        r1.add(btnPrev, {basis: 26, shrink: 0, align: 1})
+        r1.add(btnNext, {basis: 26, shrink: 0, align: 1})
+        r1.add(btnToggle, {basis: 26, shrink: 0, align: 1})
+        r1.add(btnClose, {basis: 26, shrink: 0, align: 1})
+        vb.add(r1, {basis: 26, shrink: 0, align: 3})
 
-        // 替换行：默认隐藏（折叠），点「替换」按钮展开成两行
-        var r2 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4, visible: false})
-        var rp = SDL3.createEdit({h: 28, font_size: 13.0, multiline: false,
+        // 替换行：默认隐藏（折叠），点展开按钮变成两行
+        var r2 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 3, visible: false})
+        var rp = SDL3.createEdit({h: 24, font_size: 12.5, multiline: false,
                                   placeholder: "替换为（留空 = 删除）",
                                   bg_color: th.BG_INPUT, text_color: th.TEXT,
-                                  border: true, border_color: th.LINE, radius: 4, pad_x: 8})
+                                  border: true, border_color: th.LINE, radius: 4, pad_x: 7})
         r2.add(rp, {grow: 1, shrink: 1, align: 1})
-        var btnRep = SDL3.createButton({text: "替换", w: 52, h: 28, font_size: 12.5,
-                                       bg_color: th.BG_PANEL2, text_color: th.TEXT,
-                                       border: false, radius: 4})
-        var btnAll = SDL3.createButton({text: "全部替换", w: 76, h: 28, font_size: 12.5,
-                                       bg_color: th.BG_PANEL2, text_color: th.TEXT,
-                                       border: false, radius: 4})
-        r2.add(btnRep, {basis: 52, shrink: 0, align: 1})
-        r2.add(btnAll, {basis: 76, shrink: 0, align: 1})
-        vb.add(r2, {basis: 28, shrink: 0, align: 3})
+        var btnRep = icon_btn("replace", "替换")
+        var btnAll = icon_btn("replace_all", "全部替换")
+        r2.add(btnRep, {basis: 26, shrink: 0, align: 1})
+        r2.add(btnAll, {basis: 26, shrink: 0, align: 1})
+        vb.add(r2, {basis: 26, shrink: 0, align: 3})
         d.set_body(vb)
 
         var p = new FindDialog()
@@ -189,6 +194,7 @@ export func show_find(IdeApp app) {
         p.repl = rp
         p.info = info
         p.row2 = r2
+        p.btnToggle = btnToggle
         g_find = p
 
         q.on_change(func() { apply_search(app) })
@@ -215,21 +221,26 @@ export func show_find(IdeApp app) {
             p.query.set_text(sel)
         }
         // 每次显示重新贴到编辑器右上角（窗口 resize / 侧栏变化后仍然对）
-        p.dlg.set_anchor(app.editor.get_x() + app.editor.get_w() - 560.0 - 16.0,
+        p.dlg.set_anchor(app.editor.get_x() + app.editor.get_w() - FIND_W - 16.0,
                          app.editor.get_y() + 8.0)
         p.dlg.show()
-        p.query.focus()
+        // ★ 必须走窗口焦点（focus_widget）：只调 Edit.focus() 的话窗口不知道焦点在哪，
+        //   键盘/文本会广播 ⇒ 查找框和下面的编辑器同时收到字符（实测"输入跑到代码里"）
+        app.win.focus_widget(p.query)
         apply_search(app)
     }
 }
 
-// 展开 / 收起替换行（卡片 44 ↔ 84）
+// 展开 / 收起替换行（卡片 34 ↔ 63）
 export func toggle_replace(IdeApp app) {
     if g_find is FindDialog => p {
         p.repOpen = not p.repOpen
         p.row2.set_visible(p.repOpen)
-        p.dlg.set_card(560.0, if p.repOpen then 84.0 else 44.0)
-        if p.repOpen { p.repl.focus() } else { p.query.focus() }
+        p.dlg.set_card(FIND_W, if p.repOpen then FIND_H_REPL else FIND_H)
+        // 折叠指示随状态切换：收起 = 展开箭头（unfold），展开 = 收拢箭头（fold）
+        p.btnToggle.set_image(th.icon_path(if p.repOpen then "fold" else "unfold"))
+        p.btnToggle.set_tip(if p.repOpen then "收起替换" else "展开替换")
+        if p.repOpen { app.win.focus_widget(p.repl) } else { app.win.focus_widget(p.query) }
     }
 }
 
