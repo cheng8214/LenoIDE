@@ -451,6 +451,51 @@ def i_refresh():
     line(b, 36, 21, 29, 19, 2.6, c)
     return b
 
+# ==================== 设计器对齐图标（★ 2026-12-08）====================
+# 统一构图：**参考线**用 INK（深灰）、被对齐的**色块**用 ACC（蓝）—— 一眼看出"谁贴到谁上"。
+#   按钮上**不加 image_tint**，保留这两色；否则整枚会被染成单色、参考线和色块分不开 ✗
+def i_align_left():
+    b = blank()
+    line(b, 8, 8, 8, 40, 2.4)
+    fill_rect(b, 12, 16, 26, 7, ACC)
+    fill_rect(b, 12, 26, 16, 7, ACC)
+    return b
+
+def i_align_hcenter():
+    b = blank()
+    line(b, 24, 8, 24, 40, 2.4)
+    fill_rect(b, 11, 16, 26, 7, ACC)
+    fill_rect(b, 16, 26, 16, 7, ACC)
+    return b
+
+def i_align_right():
+    b = blank()
+    line(b, 40, 8, 40, 40, 2.4)
+    fill_rect(b, 10, 16, 26, 7, ACC)
+    fill_rect(b, 20, 26, 16, 7, ACC)
+    return b
+
+def i_align_top():
+    b = blank()
+    line(b, 8, 8, 40, 8, 2.4)
+    fill_rect(b, 16, 12, 7, 26, ACC)
+    fill_rect(b, 26, 12, 7, 16, ACC)
+    return b
+
+def i_align_vcenter():
+    b = blank()
+    line(b, 8, 24, 40, 24, 2.4)
+    fill_rect(b, 16, 11, 7, 26, ACC)
+    fill_rect(b, 26, 16, 7, 16, ACC)
+    return b
+
+def i_align_bottom():
+    b = blank()
+    line(b, 8, 40, 40, 40, 2.4)
+    fill_rect(b, 16, 10, 7, 26, ACC)
+    fill_rect(b, 26, 20, 7, 16, ACC)
+    return b
+
 print('生成 LenoIDE 图标到', os.path.abspath(OUT))
 icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('run', i_run), ('run_bar', i_run_bar), ('build', i_build), ('search', i_search), ('git', i_git),
@@ -469,6 +514,8 @@ icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('fold', i_fold), ('unfold', i_unfold),
          ('error', i_error), ('warning', i_warning),
          ('cut', i_cut), ('rename', i_rename), ('delete', i_delete),
-         ('new_file', i_new_file), ('new_folder', i_new_folder), ('refresh', i_refresh)]
+         ('new_file', i_new_file), ('new_folder', i_new_folder), ('refresh', i_refresh),
+         ('align_left', i_align_left), ('align_hcenter', i_align_hcenter), ('align_right', i_align_right),
+         ('align_top', i_align_top), ('align_vcenter', i_align_vcenter), ('align_bottom', i_align_bottom)]
 for name, fn in icons:
     save(fn(), name)

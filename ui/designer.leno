@@ -134,6 +134,9 @@ export func is_pending(string id): bool { return g_pendId == id }
 
 // 拖拽中的幽灵：在**窗口叠加层**画（画布内画会被裁到画布矩形，指针一进左栏就断了）
 export func draw_drag_ghost(Renderer r) {
+    // ⚠ 2026-12-08：吸附辅助线**不再**画在这里（窗口叠加层是整个窗口坐标系 ⇒ 线会越出画布、
+    //   压到右栏；松手回调丢失时还会永久残留 —— 用户实测"画布上乱画一根粉线"）。
+    //   现在改在 `_draw_ui` 里画：画布内、虚线、只跨卡片、300ms 过期自动消失（_draw_snap_guides）。
     if g_pendId == "" { return }
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }
     var[float, float](mpx, mpy) = SDL3.currentMousePos()
@@ -163,6 +166,108 @@ float g_ox = 0.0
 float g_oy = 0.0
 float g_canvasX = 0.0
 float g_canvasY = 0.0
+
+// ==================== 吸附（★ 2026-12-08）====================
+// 拖动时把控件的**边和中心线**吸到"卡片边界/中线"与"同级控件的边/中心线"上（阈值 6px），
+// 命中就画一条辅助线；没命中才退回 4px 栅格（栅格保证写回的是整数、好对齐）。
+// 按住 Shift 临时关掉吸附（要 1px 级微调时用；方向键本身已经能 1px 微调）。
+float g_snapVX = -1.0        // 命中的竖线（设计坐标，-1 = 没有）
+float g_snapHY = -1.0        // 横线
+float g_snapTick = 0.0       // 上次算出辅助线的时间（ms）—— 超过 300ms 就不画了（防残留）
+const float SNAP_TOL = 6.0
+
+// 画辅助线（虚线、1px、只跨卡片；—— 画在画布内，天然被画布裁剪）
+func _draw_snap_guides(Renderer r) {
+    if g_snapVX < 0.0 and g_snapHY < 0.0 { return }
+    if times.ms() - g_snapTick > 300.0 { return }        // 过期：拖动早就停了，别再画
+    r.setColor(#FF3FA4B0)
+    float x0 = g_ox
+    float y0 = g_oy
+    float x1 = g_ox + g_winW * g_scale
+    float y1b = g_oy + g_winH * g_scale
+    float dash = 5.0
+    float gap = 4.0
+    if g_snapVX >= 0.0 {
+        float vx = x0 + g_snapVX * g_scale
+        float y = y0
+        while y < y1b {
+            float e = if y + dash > y1b then y1b else y + dash
+            r.drawLine(vx, y, vx, e)
+            y = y + dash + gap
+        }
+    }
+    if g_snapHY >= 0.0 {
+        float hy = y0 + g_snapHY * g_scale
+        float x = x0
+        while x < x1 {
+            float e = if x + dash > x1 then x1 else x + dash
+            r.drawLine(x, hy, e, hy)
+            x = x + dash + gap
+        }
+    }
+}
+
+
+// 候选线：卡片本身（0 / 中线 / 满宽或满高）+ 同级控件（左/中/右 或 上/中/下）
+//   skip = 正在拖的那个下标（不能拿它自己当参考，否则距离恒为 0 ⇒ 一动就"吸死"）
+func _snap_cands(bool vertical, int skip): Array[float] {
+    Array[float] out = []
+    if vertical { out.add(0.0); out.add(g_winW * 0.5); out.add(g_winW) }
+    else { out.add(0.0); out.add(g_winH * 0.5); out.add(g_winH) }
+    for g_nodes.len() to i {
+        if i == skip { continue }
+        var s = g_nodes[i]
+        if s.parentType != "" { continue }        // 只跟"直接摆在卡片上"的同级比
+        if vertical {
+            out.add(s.x); out.add(s.x + s.w * 0.5); out.add(s.x + s.w)
+        } else {
+            out.add(s.y); out.add(s.y + s.h * 0.5); out.add(s.y + s.h)
+        }
+    }
+    return out
+}
+
+// 把 pos（左/中/右三条边都比一遍）吸到最近的候选线上；命中线记进 g_snapVX / g_snapHY
+func _snap_axis(float pos, float size, Array[float] cands, bool vertical): float {
+    float bestC = 0.0
+    float bestE = 0.0
+    float bestD = SNAP_TOL + 1.0
+    for cands to c {
+        for [0.0, size * 0.5, size] to e {
+            float d = _absf(pos + e - c)
+            if d < bestD { bestD = d; bestC = c; bestE = e }
+        }
+    }
+    if vertical { g_snapVX = -1.0 } else { g_snapHY = -1.0 }
+    if bestD > SNAP_TOL { return pos }
+    if vertical { g_snapVX = bestC } else { g_snapHY = bestC }
+    return bestC - bestE
+}
+
+// Shift 按住 = 这次不吸附（读全局修饰键，见 SDL3.modState）
+func _no_snap(): bool { return (SDL3.modState() & 3) != 0 }
+
+// 无头验证用：给定"拟放置"的左上角与尺寸，返回吸附后的 [x, y, 命中竖线, 命中横线]。
+//   走的是拖动时**同一条**计算路径（_snap_axis + _snap_cands），只是不经过鼠标。
+//   skip = 正在拖的节点下标（拿它自己的边当参考会"吸死"）。
+export func snap_probe(float x, float y, float w, float h, int skip): Array[float] {
+    g_snapVX = -1.0
+    g_snapHY = -1.0
+    float nx = _snap_axis(x, w, _snap_cands(true, skip), true)
+    float ny = _snap_axis(y, h, _snap_cands(false, skip), false)
+    return [nx, ny, g_snapVX, g_snapHY]
+}
+
+// 无头验证用：当前辅助线（[竖线, 横线]，-1 = 没有）。正常渲染一帧后若没在拖动，应回到 -1。
+export func snap_guides(): Array[float] { return [g_snapVX, g_snapHY] }
+
+// 无头验证用：直接指定辅助线并标记为"刚算出来"（等价于拖动命中的那一帧），用于截图核对。
+export func snap_show(float vx, float hy) {
+    g_snapVX = vx
+    g_snapHY = hy
+    g_snapTick = times.ms()
+    SDL3.requestRedraw()
+}
 
 // 拖拽
 int g_dragIdx = -1
@@ -1203,6 +1308,8 @@ func _update_cursor(Canvas cv, float cx, float cy) {
 
 func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
     if btn != 1 { return }
+    g_snapVX = -1.0                 // 新一次点击/拖动开始：先收掉上一次的辅助线
+    g_snapHY = -1.0
     if g_pendId != "" { return }   // 工具箱拖放中：这次点击留给"放置"
     // ① 先判拖柄（缩放优先级高于"重新选中"）
     int corner = _hit_handle(cx, cy)
@@ -1322,6 +1429,16 @@ func _on_drag(IdeApp app, Canvas cv, float cx, float cy, float dx, float dy) {
     // ★ 吸附到 4px 栅格：拖动更稳，也免得写回一堆 37.4286 这种小数
     nx = _float(_int(nx / 4.0 + 0.5)) * 4.0
     ny = _float(_int(ny / 4.0 + 0.5)) * 4.0
+    // ★ 2026-12-08：再吸到辅助线（卡片边界/中线、同级控件的边/中心线）。
+    //   命中后允许出现非 4 的整数坐标 —— 这才是"贴上去"的效果；按住 Shift 不吸附（细调）。
+    g_snapVX = -1.0
+    g_snapHY = -1.0
+    var ndm = g_nodes[g_dragIdx]
+    if not _no_snap() and ndm.parentType == "" {
+        nx = _snap_axis(nx, ndm.w, _snap_cands(true, g_dragIdx), true)
+        ny = _snap_axis(ny, ndm.h, _snap_cands(false, g_dragIdx), false)
+    }
+    if g_snapVX >= 0.0 or g_snapHY >= 0.0 { g_snapTick = times.ms() }
     // 完整夹进画布：控件比画布还大时上限取 0，别反过来把 x/y 推成负数 ✓
     float maxX = g_winW - g_nodes[g_dragIdx].w
     float maxY = g_winH - g_nodes[g_dragIdx].h
@@ -2003,6 +2120,8 @@ export func show_bind_dialog(IdeApp app, int idx) {
 }
 
 func _on_up(IdeApp app, Canvas cv, float cx, float cy, int btn) {
+    g_snapVX = -1.0                     // 松手就收掉吸附辅助线
+    g_snapHY = -1.0
     if g_uiMode {
         if (g_resizeIdx >= 0 and g_resizeMoved) or (g_dragIdx >= 0 and g_dragMoved) {
             _ui_save(app)
@@ -2214,6 +2333,8 @@ export func ui_load(string path) {
     g_uiMode = true
     g_uiPath = path
     g_uiDoc = {}
+    g_snapVX = -1.0            // 换文件：上一次拖动的辅助线不能带过来
+    g_snapHY = -1.0
     if not files.exists(path) { return }
     var d = null
     try { d = jsons.decode(files.read(path)) } catch e { return }
@@ -2390,6 +2511,10 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
         _scene(r, false)
     }
     if g_sel >= 0 and g_sel < g_nodes.len() { _draw_sel(r, g_nodes[g_sel]) }
+    // ★ 2026-12-08：吸附辅助线**画在画布里面**（原来画在窗口叠加层 ⇒ 会越出画布、还会因
+    //   松手回调丢失永久残留）。这里只画"刚算出来的"（300ms 内的，见 g_snapTick），
+    //   并且用虚线、只跨卡片，视觉上不会再像一根乱窜的实线。
+    _draw_snap_guides(r)
     if g_nodes.len() == 0 and g_font != null {
         r.drawTextCentered(g_font, "这个 .ui 还没有控件（从下面工具箱拖进来）",
                            ox, cw, oy + ch * 0.5 - 8.0, th.DIM)
@@ -2914,6 +3039,46 @@ export func ui_nudge(IdeApp app, int dx, int dy): bool {
     return true
 }
 
+// ★ 2026-12-08：把选中控件对齐到**卡片**（左/水平居中/右/上/垂直居中/下）。
+//   只对"直接摆在卡片上"的控件生效（x/y 真正起作用）；布局容器里的子项位置由布局算 ⇒ 直接说明。
+//   which: left / hc / right / top / vc / bottom
+export func ui_align(IdeApp app, string which): bool {
+    if g_uiPath == "" { return false }
+    if g_sel < 0 or g_sel >= g_nodes.len() {
+        app.set_status("设计器：先在画布上选中一个控件")
+        return false
+    }
+    int keep = g_sel
+    var nd = g_nodes[keep]
+    if nd.parentType != "" {
+        app.set_status("设计器：" + nd.name + " 在 " + nd.parentType + " 里，位置由布局决定")
+        return false
+    }
+    if keep >= g_docs.len() { return false }
+    var doc = g_docs[keep]
+    if doc == null { return false }
+    int nx = _int(nd.x)
+    int ny = _int(nd.y)
+    if which == "left" { nx = 0 }
+    eif which == "hc" { nx = _int((g_winW - nd.w) * 0.5) }
+    eif which == "right" { nx = _int(g_winW - nd.w) }
+    eif which == "top" { ny = 0 }
+    eif which == "vc" { ny = _int((g_winH - nd.h) * 0.5) }
+    eif which == "bottom" { ny = _int(g_winH - nd.h) }
+    else { return false }
+    doc.set("x", nx)
+    doc.set("y", ny)
+    // 同 ui_nudge：先写盘再 ui_load（ui_load 从文件重读）
+    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    ui_load(g_uiPath)
+    if keep < g_nodes.len() { g_sel = keep }
+    g_texDirty = true
+    SDL3.requestRedraw()
+    side.refresh_widget_tree(app)
+    app.set_status($"设计：{nd.name} 已对齐（x={nx}, y={ny}）")
+    return true
+}
+
 // 改一个字段 ⇒ 写回 .ui 并重建预览（文字/颜色/尺寸都立刻反映）
 export func ui_set_field(IdeApp app, int idx, string key, string value) {
     if g_uiPath == "" { return }
@@ -3087,6 +3252,41 @@ export func build_ui_page(IdeApp app, string path): VBox {
     sv.on_click(func() { ui_load(path) })
     bar.add(sv, {basis: 26, shrink: 0, align: 3})
     page.add(bar, {basis: 30, shrink: 0, align: 3})
+
+    // ★ 2026-12-08：设计器自己的**对齐工具条** —— 这些是"设计画布"的专用操作，
+    //   不该塞进顶栏的「编辑」菜单（那是给代码编辑器用的）。作用于画布里选中的控件；
+    //   容器里的子项位置由布局算，命令会说明原因而不是硬改。
+    var abar = SDL3.createHBox({pad_x: 10, pad_y: 2, spacing: 6})
+    abar.add(SDL3.createLabel({text: "对齐", font_size: 12.0, text_color: th.DIM}),
+             {basis: 30, shrink: 0, align: 3})
+    var aligns = [
+        {"icon": "align_left",    "id": "left",   "tip": "左贴边（x=0）"},
+        {"icon": "align_hcenter", "id": "hc",     "tip": "水平居中（卡片中线）"},
+        {"icon": "align_right",   "id": "right",  "tip": "右贴边"},
+        {"icon": "align_top",     "id": "top",    "tip": "上贴边（y=0）"},
+        {"icon": "align_vcenter", "id": "vc",     "tip": "垂直居中（卡片中线）"},
+        {"icon": "align_bottom",  "id": "bottom", "tip": "下贴边"}
+    ]
+    for aligns to a {
+        if a not is Dict { continue }
+        Dict ad = a as Dict
+        // ⚠ 不要给 image_tint：这几个图标是"深灰参考线 + 蓝色块"两色，染成单色就分不清谁贴谁了
+        var b = SDL3.createButton({
+            text: "", w: 30, h: 24,
+            image_path: th.icon_path(_str(ad.get("icon", ""))), image_size: 18,
+            bg_color: th.BG_PANEL, hover_color: th.BG_PANEL2,
+            border: false, shadow: false, radius: 4,
+            tip: _str(ad.get("tip", ""))
+        })
+        string aid = _str(ad.get("id", ""))
+        b.on_click(func() { ui_align(app, aid) })
+        abar.add(b, {basis: 30, shrink: 0, align: 3})
+    }
+    abar.add(SDL3.createLabel({
+        text: "拖动自动吸附（卡片边/中线、同级控件边/中线），按住 Shift 关吸附",
+        font_size: 12.0, text_color: th.MUTED
+    }), {grow: 1, shrink: 1, align: 3})
+    page.add(abar, {basis: 28, shrink: 0, align: 3})
 
     var canvas = SDL3.createCanvas({bg_color: th.BG_DESIGNER, border: false,
                                     cursor: SystemCursor.DEFAULT})
