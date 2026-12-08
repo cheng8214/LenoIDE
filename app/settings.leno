@@ -33,6 +33,7 @@ export struct Settings {
     bool curLine = true
     bool colorSwatches = true
     bool autoSave = false        // 编辑停手后自动保存
+    bool paramHint = true        // 输入参数时显示签名/当前参数提示
     int bottomTab = 0            // 底部页签：0 终端 / 1 日志 / 2 问题 / 3 设计器
     int winW = 1440
     int winH = 880
@@ -90,6 +91,7 @@ export func load() {
         g_s.curLine = _bool(q2.get("curline", g_s.curLine))
         g_s.colorSwatches = _bool(q2.get("colors", g_s.colorSwatches))
         g_s.autoSave = _bool(q2.get("autosave", g_s.autoSave))
+        g_s.paramHint = _bool(q2.get("paramhint", g_s.paramHint))
     }
     var ui = d.get("ui", null)
     if ui is Dict {
@@ -147,6 +149,7 @@ export func apply_to_app(IdeApp app) {
     app.indentGuides = s.indentGuides
     app.curLine = s.curLine
     app.colorSwatches = s.colorSwatches
+    app.paramHint = s.paramHint
 }
 
 // 从当前实际状态回填 + 写盘（退出时 / 切开关时）
@@ -164,6 +167,7 @@ export func save(IdeApp app) {
     g_s.indentGuides = app.indentGuides
     g_s.curLine = app.curLine
     g_s.colorSwatches = app.colorSwatches
+    g_s.paramHint = app.paramHint
     g_s.bottomTab = app.bottomTabs.get_active()
     var sz = app.win.getSize()
     if sz.w >= 960 { g_s.winW = sz.w }
@@ -226,7 +230,7 @@ export func write() {
                        "inspector": g_s.showInspector},
             "editor": {"wrap": g_s.wordWrap, "guides": g_s.indentGuides,
                        "curline": g_s.curLine, "colors": g_s.colorSwatches,
-                       "autosave": g_s.autoSave},
+                       "autosave": g_s.autoSave, "paramhint": g_s.paramHint},
             "ui": {"bottomTab": g_s.bottomTab},
             "window": {"w": g_s.winW, "h": g_s.winH},
             "recent": g_s.recent,

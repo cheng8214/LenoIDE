@@ -653,6 +653,8 @@ func word_prefix_len(string ln, int col): int {
 //   ⇒ 响应回来时若鼠标还在同一位置，就弹一个**有归属者的**气泡（owner 版不会被
 //   tipEndMotion 误清，只有这里显式 tipClearEx 才收）。
 const string HOVER_OWNER = "lenoide_lsp_hover"
+// ★ 2026-12-08：输入参数时的签名气泡单独一个 owner，和 hover 互斥（同一时刻只显示一个）
+const string PARAM_OWNER = "lenoide_param_hint"
 int g_hoverSeq = 0
 float g_hoverX = 0.0
 float g_hoverY = 0.0
@@ -730,6 +732,7 @@ export func hover_pos(IdeApp app, int line, int col, float mx, float my) {
     g_hoverSeq = g_hoverSeq + 1
     int seq = g_hoverSeq
     SDL3.tipClearEx(HOVER_OWNER)
+    SDL3.tipClearEx(PARAM_OWNER)   // 鼠标移开代码时把"输入参数"气泡一起收掉
     if line < 0 or not editor.is_text_tab(app) { return }
     string path = editor.active_path(app)
     if path == "" or not is_leno_file(path) { return }
@@ -763,6 +766,120 @@ export func hover_pos(IdeApp app, int line, int col, float mx, float my) {
             SDL3.tipReportSpans(HOVER_OWNER, tip, spans, g_hoverX, g_hoverY)
         })
     })
+}
+
+// ==================== 输入时参数提示（LSP signatureHelp，★ 2026-12-08）====================
+// 为什么做：hover 能显示 `func t.test(int a, int b = 10): var`，但那是"把鼠标移过去才知道"。
+//   输入实参时想要的是"打到 ( / , 就看到签名 + 当前填第几个参数"。服务端 signatureHelp 早有
+//   这个能力（triggerCharacters = "(" ","），IDE 只是没接。气泡用有归属者的 tooltip，
+//   和 hover 互斥；锚点走框架新公开的 Edit.get_caret_screen_rect()，不再自己猜行高/滚动。
+const float SIG_IDLE_MS = 180.0
+int g_sigSeq = 0
+float g_sigLast = 0.0
+bool g_sigPending = false
+
+// 光标前未闭合的 '(' 个数：>0 才说明正在实参列表里（嵌套调用也能正确退出）
+func call_depth_before(string ln, int col): int {
+    int depth = 0
+    int i = 0
+    while i < col {
+        string ch = ln.slice(i, i)
+        if ch == "(" { depth = depth + 1 }
+        eif ch == ")" and depth > 0 { depth = depth - 1 }
+        i = i + 1
+    }
+    return depth
+}
+
+func show_param_hint(IdeApp app, Dict sig, int active) {
+    string label = _str(sig.get("label", ""))
+    if label == "" { return }
+    var par = sig.get("parameters", null)
+    Array[Dict] pars = []
+    if par is Array {
+        for par to it5 { if it5 is Dict { pars.add(it5 as Dict) } }
+    }
+    string tip = label
+    if active >= 0 and active < pars.len() {
+        string pn = _str(pars[active].get("label", ""))
+        if pn != "" { tip = tip + "\n参数 " + _str(active + 1) + "/" + _str(pars.len()) + "：" + pn }
+    }
+    // 整行按 Leno 语法着色（与 hover 一致），最后叠一段高亮盖住当前参数
+    Array[Array[TipSpan]] spans = []
+    int st = 0
+    for tip.lines() to hl2 {
+        var r2 = hl.state_spans(hl2, 0, st)
+        Array[TipSpan] row = []
+        for r2.spans to sp2 {
+            var ts = new TipSpan()
+            ts.start = sp2.start
+            ts.end = sp2.end
+            ts.color = sp2.color
+            row.add(ts)
+        }
+        spans.add(row)
+        st = r2.state
+    }
+    if active >= 0 and active < pars.len() and spans.len() > 0 {
+        string pn2 = _str(pars[active].get("label", ""))
+        int p0 = if pn2 != "" then strings.find(label, pn2, 0) else -1
+        if p0 >= 0 {
+            var ts2 = new TipSpan()
+            ts2.start = p0
+            ts2.end = p0 + pn2.len() + 1
+            ts2.color = #FFC857FF
+            spans[0].add(ts2)
+        }
+    }
+    var ed = app.editor
+    var cr = ed.get_caret_screen_rect()
+    SDL3.tipSetWindow(app.win.getID())
+    // 锚点放在当前行**上方**：补全弹层在光标下方，两个浮层不会叠在一起
+    SDL3.tipReportSpansNow(PARAM_OWNER, tip, spans, cr[0], cr[1] - cr[2] - 26.0)
+}
+
+func param_hint_tick(IdeApp app) {
+    app.win.addTimerOnce(60, func() {
+        if times.ms() - g_sigLast < SIG_IDLE_MS { param_hint_tick(app); return }
+        g_sigPending = false
+        int seq = g_sigSeq
+        if not app.paramHint or not editor.is_text_tab(app) {
+            SDL3.tipClearEx(PARAM_OWNER); return
+        }
+        string path = editor.active_path(app)
+        if not is_leno_file(path) { SDL3.tipClearEx(PARAM_OWNER); return }
+        var ed = app.editor
+        int line = ed.get_cursor_line()
+        int col = ed.get_cursor_col()
+        string ln = ed.get_line(line)
+        if col < 0 { col = 0 }
+        if col > ln.len() { col = ln.len() }
+        // 光标在 `test(|)` 或紧跟 `test()|` 的闭括号旁都算在调用上下文里
+        bool nearParen = call_depth_before(ln, col) >= 1
+        if not nearParen and col > 0 {
+            int k = col - 1
+            while k >= 0 and (ln.slice(k, k) == " " or ln.slice(k, k) == "\t") { k = k - 1 }
+            if k >= 0 and ln.slice(k, k) == ")" { nearParen = true }
+        }
+        if not nearParen { SDL3.tipClearEx(PARAM_OWNER); return }
+        lsp.request_signature_help(app, path, line, col, func(Array[Dict] sigs, int active) {
+            if seq != g_sigSeq or sigs.len() == 0 { return }
+            show_param_hint(app, sigs[0], active)
+        })
+    })
+}
+
+// 由 editor.on_edited 调用：每敲一个字都会进来，靠 180ms 防抖 + 在途覆盖收敛
+export func param_hint_touch(IdeApp app) {
+    g_sigSeq = g_sigSeq + 1
+    if not app.paramHint or not lsp.available() {
+        SDL3.tipClearEx(PARAM_OWNER)
+        return
+    }
+    g_sigLast = times.ms()
+    if g_sigPending { return }
+    g_sigPending = true
+    param_hint_tick(app)
 }
 
 // ==================== 输入时自动补全（★ 2026-12-06）====================
@@ -804,7 +921,7 @@ export func autocomplete(IdeApp app) {
 
 // 把应用侧的钩子装上（layout.build 里调一次）
 export func install_hooks(IdeApp app) {
-    editor.on_edited(func(IdeApp a, int tab) { autocomplete(a); autosave_touch(a, tab) })
+    editor.on_edited(func(IdeApp a, int tab) { autocomplete(a); param_hint_touch(a); autosave_touch(a, tab) })
     app.editor.on_hover_pos(func(int l, int c, float x, float y) { hover_pos(app, l, c, x, y) })
 }
 
@@ -1530,7 +1647,9 @@ export func save_all(IdeApp app) {
         try {
             if save_tab_now(app, i) {
                 n = n + 1
-                if i < app.tabPaths.len() { lsp.schedule(app, app.tabPaths[i]) }
+                if i < app.tabPaths.len() and is_leno_file(app.tabPaths[i]) {
+                    lsp.schedule(app, app.tabPaths[i])
+                }
             } else {
                 bad = bad + 1
             }

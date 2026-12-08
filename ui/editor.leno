@@ -317,7 +317,11 @@ export func mark_dirty(IdeApp app, Edit ed) {
             }
             // ★ 2026-12-06：**未保存也跑诊断**（lsp.schedule 内部 800ms 防抖，一轮击键只拉起一次；
             //   check 取的是编辑器内存文本，不是磁盘旧内容）
-            if i < app.tabPaths.len() { lsp.schedule(app, app.tabPaths[i]) }
+            // ★ 2026-12-08：只给 .leno 排诊断 —— toml / .ui 编辑时别再让 LSP 把纯文本当代码解析
+            if i < app.tabPaths.len() {
+                string p = app.tabPaths[i]
+                if p.to_lower().ends_with(".leno") { lsp.schedule(app, p) }
+            }
             // 输入时自动补全 / 自动保存排队（钩子默认空实现；应用注入后才生效）
             g_onEdited(app, i)
             return

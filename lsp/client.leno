@@ -21,6 +21,13 @@ import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../ui/theme.leno" as th
 
+// ★ 2026-12-08：LSP 只认 .leno。toml / .ui / README 都是纯文本标签，不该送诊断。
+//   实测现象：新建工程后编辑 leno.toml ⇒ didChange 把它按 languageId "leno" 发出去，
+//   服务端把 TOML 当 Leno 解析，问题页报 6 个"未定义的变量: package / name / …"。
+//   所有入口（编辑防抖 / 保存全部 / 打开文档 / 补全悬停跳转引用 / 诊断落地）统一在这里挡，
+//   不只靠调用方判断，免得再漏一条路径。
+func is_leno_doc(string path): bool { return path.to_lower().ends_with(".leno") }
+
 // 一条诊断（行列 0 起，和 LSP 一致）
 export struct LspDiag {
     int line = 0
@@ -146,6 +153,14 @@ func _editor_for(IdeApp app, string path): Edit? {
 
 // 把 path 的检查结果（诊断）挂到编辑器 + 问题面板
 func apply(IdeApp app, string path) {
+    if not is_leno_doc(path) {
+        // 非 .leno 不画波浪线、不进问题页（清掉上次残留，别把 toml 说成有语法错）
+        if g_chkEd is Edit => ed {
+            if app.editor == ed { ed.set_decorations([]) }
+        }
+        problems_show(app, dirs.basename(path), path, [], 0, 0)
+        return
+    }
     if g_chkEd is Edit => ed {
         if app.editor == ed {
             Array[EditDecoration] ds = []
@@ -359,7 +374,7 @@ func raw_completion(IdeApp app, string path, int line, int col, func(Array[Dict]
 
 export func request_completion(IdeApp app, string path, int line, int col,
                                func(Array[Dict]):void cb) {
-    if path == "" or not available() { return }
+    if path == "" or not is_leno_doc(path) or not available() { return }
     if not ensure_session(app, path) { return }
     ensure_doc(app, path, false)          // 确保服务端有这个文档（未发送过就发 didOpen）
     // didOpen / didChange 刚发出去 ⇒ 服务端已经在忙，补全等诊断回来再发（见 flush_pending）
@@ -404,8 +419,13 @@ func flush_pending(IdeApp app) {
 int g_hoverId = -1
 var g_hoverCb = func(string text) { }
 
+// ★ 2026-12-08：参数提示（signatureHelp）。服务端已有该能力但 IDE 一直没用；
+//   同样只留一条在途请求（打字时每敲一个触发字符就发一条，后到覆盖先到）。
+int g_sigId = -1
+var g_sigCb = func(Array[Dict] sigs, int active) { }
+
 export func request_hover(IdeApp app, string path, int line, int col, func(string):void cb) {
-    if path == "" or not available() { return }
+    if path == "" or not is_leno_doc(path) or not available() { return }
     // ★ 2026-12-07：服务端忙就别再挤 —— 鼠标停一下会反复触发，每条都要 0.9s（见"流量控制"）
     if g_busy or g_pendDoc { return }
     if not ensure_session(app, path) { return }
@@ -448,7 +468,7 @@ var g_refsCb = func(Array[Dict] locs) { }
 
 export func request_definition(IdeApp app, string path, int line, int col,
                                func(Array[Dict]):void cb) {
-    if path == "" or not available() { return }
+    if path == "" or not is_leno_doc(path) or not available() { return }
     if not ensure_session(app, path) { return }
     sync_open_docs(app)              // 多文档同步：定义/引用都能看到其它已打开文件
     g_reqId = g_reqId + 1
@@ -468,7 +488,7 @@ export func request_definition(IdeApp app, string path, int line, int col,
 
 export func request_references(IdeApp app, string path, int line, int col,
                                func(Array[Dict]):void cb) {
-    if path == "" or not available() { return }
+    if path == "" or not is_leno_doc(path) or not available() { return }
     if not ensure_session(app, path) { return }
     sync_open_docs(app)              // 引用跨文件：把所有已打开标签都 didOpen 给服务端
     g_reqId = g_reqId + 1
@@ -484,6 +504,30 @@ export func request_references(IdeApp app, string path, int line, int col,
             "context": {"includeDeclaration": true}
         }
     }
+    send_json(m)
+}
+
+// ★ 2026-12-08：输入 `(` / `,` 时取当前函数的签名和参数分段。
+//   服务端 lsp_signature.c 已实现 textDocument/signatureHelp（triggerCharacters = "(" ","），
+//   result.signatures[].parameters[] 是逐参数 label，activeParameter 指明当前填第几个。
+export func request_signature_help(IdeApp app, string path, int line, int col,
+                                   func(Array[Dict], int):void cb) {
+    if path == "" or not is_leno_doc(path) or not available() { return }
+    if not ensure_session(app, path) { return }
+    ensure_doc(app, path, false)
+    g_reqId = g_reqId + 1
+    g_sigId = g_reqId
+    g_sigCb = cb
+    Dict m = {
+        "jsonrpc": "2.0",
+        "id": g_sigId,
+        "method": "textDocument/signatureHelp",
+        "params": {
+            "textDocument": {"uri": to_uri(path)},
+            "position": {"line": line, "character": col}
+        }
+    }
+    // 不 mark_busy：签名提示是"贴光标"的轻量查询，不该把补全/诊断挤进等待队列。
     send_json(m)
 }
 
@@ -576,7 +620,38 @@ func handle_frame(string f): bool {
             }
         }
     }
+    // ⑤ 参数提示响应（★ 2026-12-08）：result.signatures[] + activeParameter
+    if g_sigId > 0 and strings.has(f, "\"id\"") {
+        var sj = null
+        try { sj = jsons.decode(f) } catch e { return false }
+        if sj is Dict {
+            Dict sd = sj as Dict
+            if _int(sd.get("id", -1)) == g_sigId {
+                Array[Dict] sigs = []
+                int active = 0
+                var res = sd.get("result", null)
+                if res is Dict {
+                    Dict rd2 = res as Dict
+                    var arr2 = rd2.get("signatures", null)
+                    if arr2 is Array {
+                        for arr2 to it3 { if it3 is Dict { sigs.add(it3 as Dict) } }
+                    }
+                    int ai = _int(rd2.get("activeSignature", 0))
+                    if ai >= 0 and ai < sigs.len() {
+                        active = _int(sigs[ai].get("activeParameter", 0))
+                    }
+                }
+                g_sigId = -1
+                var cb = g_sigCb
+                g_sigCb = func(Array[Dict] s2, int a2) { }
+                cb(sigs, active)
+                return false
+            }
+        }
+    }
     if not strings.has(f, "publishDiagnostics") { return false }
+    // 非 .leno 的文档不收诊断（即便服务端主动 publish 也不落到 toml / .ui 上）
+    if not is_leno_doc(g_docPath) { return false }
     var j = null
     try { j = jsons.decode(f) } catch e { return false }
     if not (j is Dict) { return false }
@@ -669,6 +744,8 @@ func stop_session() {
     g_pendCompPath = ""
     g_compId = -1
     g_hoverId = -1
+    g_sigId = -1
+    g_sigCb = func(Array[Dict] s2, int a2) { }
 }
 
 func pump_loop(IdeApp app) {
@@ -746,6 +823,7 @@ func sync_doc(IdeApp app, string path, bool force) {
 }
 
 func raw_sync_doc(IdeApp app, string path, bool force) {
+    if not is_leno_doc(path) { return }
     string text = text_of(app, path)
     string uri = to_uri(path)
     // ★ 2026-12-06：只有"当前标签就是被检查的文件"时才能把诊断挂到编辑器上 ——
@@ -800,7 +878,7 @@ func sync_open_docs(IdeApp app) {
     for app.tabPaths.len() to i {
         if i >= app.tabText.len() or not app.tabText[i] { continue }
         string p = app.tabPaths[i]
-        if p == "" { continue }
+        if p == "" or not is_leno_doc(p) { continue }
         keep.add(_doc_key(p))
         // 多文档同步是用户显式动作（跳定义/查引用）触发的，必须**每份都真发**，
         //   不能走 sync_doc 的"忙时只留最后一次"（那样只有一个文件被打开，跨文件查不到）。
@@ -824,14 +902,15 @@ func sync_open_docs(IdeApp app) {
     }
     // 诊断过滤仍然只认"当前活动标签"
     if app.activeTab >= 0 and app.activeTab < app.tabPaths.len() {
-        g_docPath = app.tabPaths[app.activeTab]
+        string ap = app.tabPaths[app.activeTab]
+        if is_leno_doc(ap) { g_docPath = ap }
     }
 }
 
 // 检查一个文件（常驻会话：发完 didOpen/didChange 就返回，诊断由读循环异步送达）
 // `force` = 文本没变也重发一次（保存后要重查依赖模块）
 export func check(IdeApp app, string path, bool force = false) {
-    if path == "" { return }
+    if path == "" or not is_leno_doc(path) { return }
     if text_of(app, path) == "" and not files.exists(path) { return }
     if not ensure_session(app, path) { return }
     // ★ 2026-12-06：只有"当前标签就是被检查的文件"时才能把诊断挂到编辑器上 ——
@@ -858,7 +937,7 @@ func schedule_tick(IdeApp app) {
 }
 
 export func schedule(IdeApp app, string path) {
-    if path == "" or not available() { return }
+    if path == "" or not is_leno_doc(path) or not available() { return }
     g_schedPath = path
     g_lastEdit = times.ms()
     if g_sched { return }
