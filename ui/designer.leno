@@ -2428,25 +2428,145 @@ func ui_choice_label(string k, string v): string {
     return v
 }
 
-// 没写进 .ui 的键 → 灰字提示
-// ★ 2026-12-06：数字/布尔一律写「默认」—— 原来给的是猜的值（比如 `visible: false`），
-//   而实际默认是 **true**，灰字写"false"等于骗人；字符串/颜色给具体样例才有帮助。
+// ==================== 属性默认值（★ 2026-12-08）====================
+// 用户："所有默认都改成显示，而不是默认，我咋知道默认是啥" ⇒ 灰字直接写**实际默认值**。
+// 数值/布尔/枚举逐个对照框架源码（各 sdl_*.leno 的 set() 里 `opts.get(k, 默认)`）；
+// 颜色由主题驱动 ⇒ 显示对应主题色的十六进制（当前预览的明/暗）。
+func ui_default(string typ, string k): string {
+    // ---- 窗口（.ui 顶层，sdl_ui 的 doc.get 口径）----
+    if typ == "Window" {
+        if k == "title" { return "窗口" }
+        if k == "bg" { return "#FFFFFF" }
+        if k == "w" { return "800" }
+        if k == "h" { return "600" }
+    }
+    // ---- 几何 ----
+    if k == "x" or k == "y" { return "0" }
+    if k == "w" or k == "h" {
+        var s = _default_size(typ)
+        return _str(_int(if k == "w" then s[0] else s[1]))
+    }
+    // ---- 文字/字体 ----
+    if k == "font_size" {
+        if typ == "GroupBox" { return "14" }
+        if typ == "RingProgress" { return "18" }
+        return "15"
+    }
+    if k == "font_style" { return "0 正常" }
+    if k == "font_path" { return "（自动匹配）" }
+    if k == "align" { return "0 起始" }
+    if k == "text" or k == "title" or k == "subtitle" or k == "placeholder"
+       or k == "url" or k == "tip" {
+        if typ == "LinkButton" and k == "text" { return "Link" }
+        if typ == "GroupBox" and k == "title" { return "Group" }
+        return "（空）"
+    }
+    if k == "group" { return "default" }
+    // ---- 状态 ----
+    if k == "visible" or k == "enabled" { return "true" }
+    if k == "align_box" { return "true（框内，.ui 自动）" }
+    if k == "wrap" or k == "scroll_always" or k == "checked" or k == "on"
+       or k == "multiline" or k == "readonly" or k == "password"
+       or k == "underline_hover" or k == "visited" or k == "closable"
+       or k == "vertical" or k == "int_mode" or k == "fit_w" or k == "fit_h"
+       or k == "centerX" or k == "centerY" { return "false" }
+    if k == "underline" { return "true" }
+    if k == "border" {
+        if typ == "ImageView" or typ == "Card" { return "false" }
+        return "true"
+    }
+    if k == "shadow" { return "true" }
+    if k == "clip" {
+        if typ == "HBox" or typ == "VBox" { return "false" }
+        return "true"
+    }
+    if k == "bar_auto_hide" {
+        if typ == "ComboBox" { return "false" }
+        return "true"
+    }
+    if k == "show_text" or k == "show_value" or k == "show_arrow" or k == "upscale" { return "true" }
+    // ---- 数值 ----
+    if k == "wrap_w" or k == "max_w" or k == "margin" or k == "pad"
+       or k == "image_h" or k == "hover_shift" { return "0" }
+    if k == "truncate" { return "0 不截断" }
+    if k == "cursor" {
+        if typ == "Label" or typ == "ImageView" { return "-1（不改）" }
+        if typ == "Canvas" { return "3（十字）" }
+        return "11（手型）"
+    }
+    if k == "radius" {
+        if typ == "Button" or typ == "ComboBox" { return "6" }
+        if typ == "Edit" { return "5" }
+        if typ == "Panel" or typ == "GroupBox" or typ == "ScrollView" { return "8" }
+        if typ == "Card" { return "10" }
+        return "0"
+    }
+    if k == "pad_x" {
+        if typ == "Edit" { return "8" }
+        if typ == "ComboBox" { return "4" }
+        if typ == "HBox" or typ == "VBox" { return "8" }
+        return "0"
+    }
+    if k == "pad_y" {
+        if typ == "HBox" or typ == "VBox" { return "8" }
+        return "0"
+    }
+    if k == "spacing" { return "6" }
+    if k == "min" { return "0" }
+    if k == "max" { return "100" }
+    if k == "value" { return "0" }
+    if k == "step" { return if typ == "SpinBox" then "1" else "0" }
+    if k == "item_h" { return "24" }
+    if k == "bar_w" { return "12" }
+    if k == "tab_h" { return "32" }
+    if k == "thickness" { return if typ == "RingProgress" then "16" else "1" }
+    if k == "size" { return "220" }
+    if k == "alpha" { return if typ == "Separator" then "200" else "255" }
+    if k == "gap" { return "8" }
+    if k == "title_pad" { return "8" }
+    if k == "title_size" { return "14" }
+    if k == "subtitle_size" { return "12" }
+    if k == "border_alpha" { return if typ == "Panel" then "220" else "200" }
+    if k == "image_mode" { return "0 完整显示" }
+    if k == "image_size" {
+        if typ == "ComboBox" { return "16" }
+        return "0"
+    }
+    if k == "tab_radius" { return "8" }
+    if k == "anim_speed" {
+        if typ == "RingProgress" { return "6" }
+        return "12"
+    }
+    if k == "dir" { return "0 水平" }
+    if k == "active" { return "0" }
+    if k == "left" or k == "top" or k == "right" or k == "bottom" { return "-1（不约束）" }
+    // ---- 颜色（主题驱动）----
+    if ui_key_is_color(k) { return _theme_default_color(k) }
+    return ui_key_default(k)
+}
+
+// 颜色键的默认值：框架控件默认取主题色 ⇒ 显示**当前预览主题**的十六进制
+func _theme_default_color(string k): string {
+    var t = SDL3.lightTheme()
+    if pDark { t = SDL3.darkTheme() }
+    Color c = t.accent
+    if k == "text_color" or k == "title_color" or k == "active_text_color" { c = t.txt }
+    eif k == "bg_color" or k == "bg" or k == "tab_color" { c = t.bg }
+    eif k == "active_color" or k == "fill_color" or k == "thumb_color"
+         or k == "checked_color" or k == "on_color" or k == "color" { c = t.accent }
+    eif k == "border_color" or k == "unchecked_color" { c = t.border }
+    eif k == "hover_color" { c = t.bgHover }
+    eif k == "sel_color" { c = t.bgSel }
+    eif k == "track_color" or k == "off_color" { c = t.bgAlt }
+    eif k == "placeholder_color" { c = t.txtDim }
+    return ui_color_text(c)
+}
+
+// 未知键的兜底（字符串给个例子、颜色给主题强调色）
 func ui_key_default(string k): string {
-    if k == "text" { return "文本" }
-    if k == "title" { return "标题" }
-    if k == "subtitle" { return "副标题" }
     if k == "style" { return "primary" }
-    if k == "placeholder" { return "请输入" }
-    if k == "url" { return "https://" }
-    // ⚠ 颜色串一律写 **RRGGBB(AA)**（alpha 在最后）—— 写成 "#FF202020" 会被当成
-    //   r=FF g=20 b=20 a=20（近透明的粉红），那是 highlight.leno 的 AARRGGBB 口径，别混。
-    if k == "bg" { return "#FFFFFF" }
-    if k == "bg_color" { return "#FFFFFF" }
-    if k == "text_color" { return "#202020" }
-    if k == "border_color" { return "#D0D5DD" }
-    if k == "hover_color" { return "#F0F4FB" }
-    if ui_key_is_color(k) { return "#2F6FED" }   // 其余颜色先用主题强调色当起点
-    return "默认"
+    if ui_key_is_color(k) { return "#2F6FED" }
+    return "（空）"
 }
 
 // 某个节点（-1 = 窗口）是否已经写了这个键
@@ -2622,9 +2742,10 @@ func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
     if ui_key_is_color(key) {
         // 色块本身就是按钮：点一下弹框架自带的调色板（SDL3.pickColor，自带常用色板 + RGBA 滑杆）
         bool absentC = ph != ""
-        Color cur = _hex(if absentC then ui_key_default(key) else shown, #FFFFFFFF)
+        // ph = 实际默认色（主题色十六进制），色块直接显示它 ⇒ 一眼看到默认是啥 ✓
+        Color cur = _hex(if absentC then ph else shown, #FFFFFFFF)
         var sw = SDL3.createButton({
-            text: if absentC then "默认" else shown, h: 24, font_size: 11.0,
+            text: if absentC then ph else shown, h: 24, font_size: 11.0,
             bg_color: cur, text_color: _contrast_text(cur),
             hover_color: th.ACCENT_SOFT, border_color: th.LINE,
             radius: 4, shadow: false
@@ -2650,9 +2771,8 @@ func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
         // choices 里本来就有空值（style 的"无样式"）⇒ 不必再多一项「默认」，否则两个默认项
         if absent and not has_empty {
             vals.add("\x01def")
-            // align_box 在 .ui 里的缺省口径就是"框内"（sdl_ui 自动补 true）—— 默认项写清楚，
-            // 别让人误以为默认还是 x 锚点
-            labels.add(if rowKey == "align_box" then "框内（默认）" else "默认")
+            // ★ 2026-12-08：默认项直接写**实际默认值**（用户："我咋知道默认是啥"）
+            labels.add("默认：" + ph)
         }
         for choices to v {
             vals.add(v)
@@ -2695,6 +2815,7 @@ func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
 func _ui_form(IdeApp app, int idx) {
     app.sidePropsBox.reset()
     Array[string] all = []
+    string typ = "Window"
     if idx < 0 or idx >= g_nodes.len() {
         app.sidePropsBox.add(SDL3.createLabel({
             text: "窗口 · " + _str(_int(g_winW)) + " × " + _str(_int(g_winH)),
@@ -2702,13 +2823,14 @@ func _ui_form(IdeApp app, int idx) {
         all = ui_allowed_keys("Window")
     } else {
         var nd = g_nodes[idx]
+        typ = nd.typ
         app.sidePropsBox.add(SDL3.createLabel({
             text: nd.typ + " · " + nd.name, font_size: 12.0, text_color: th.MUTED
         }), {basis: 20, shrink: 0, align: 3})
         all = ui_allowed_keys(nd.typ)
     }
     app.sidePropsBox.add(SDL3.createLabel({
-        text: "灰字=默认；点色块调色；回车/失焦生效", font_size: 11.0, text_color: th.DIM
+        text: "灰字=实际默认值；点色块调色；回车/失焦生效", font_size: 11.0, text_color: th.DIM
     }), {basis: 16, shrink: 0, align: 3})
 
     // 几何四项排最前（最常改），其余按键表顺序
@@ -2721,7 +2843,7 @@ func _ui_form(IdeApp app, int idx) {
     for all to k {
         if k == "x" or k == "y" or k == "w" or k == "h" { continue }
         bool has = _ui_has_key(idx, k)
-        _ui_row(app, idx, k, _ui_cur(idx, k), if has then "" else ui_key_default(k))
+        _ui_row(app, idx, k, _ui_cur(idx, k), if has then "" else ui_default(typ, k))
     }
     // ★ 2026-12-08：锚点容器（AnchorBox）里的子项再补一组**锚点定位**键。
     //   它们是 add() 的布局参数（不在控件 @optkeys 里），但 .ui 里写在节点自己身上，
@@ -2733,7 +2855,7 @@ func _ui_form(IdeApp app, int idx) {
         for ["left", "top", "right", "bottom", "centerX", "centerY"] to ak {
             if _ui_in(all, ak) { continue }
             bool hasA = _ui_has_key(idx, ak)
-            _ui_row(app, idx, ak, _ui_cur(idx, ak), if hasA then "" else ui_key_default(ak))
+            _ui_row(app, idx, ak, _ui_cur(idx, ak), if hasA then "" else ui_default(typ, ak))
         }
     }
     app.sideProps.set_scroll(0.0, 0.0)
