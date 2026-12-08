@@ -1,0 +1,111 @@
+// app/new_ui.leno —— 「新建 UI」浮层（★ 2026-12-08）
+//
+// 为什么要有它：UI 设计器里能建两种东西 —— **浮层**（画在主窗口内、带遮罩）和
+//   **对话框**（真 OS 窗口，又分模态/非模态）。类型必须在建的时候定，因为 .ui 里
+//   "kind"/"modal" 决定运行时用哪条加载路径（load_ui_overlay / load_ui_dialog）。
+//
+// 做法跟 input_box.leno 一样：控件只建一次（单例），每次换初值 / 回调。
+import "SDL3" as SDL3
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Edit, RadioButton)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../ui/theme.leno" as th
+
+// 类型（和生成的 .ui 对应）：0 = 浮层；1 = 对话框·模态；2 = 对话框·非模态
+export const UI_KIND_OVERLAY = 0
+export const UI_KIND_DIALOG_MODAL = 1
+export const UI_KIND_DIALOG_MODELESS = 2
+
+export struct NewUiDialog {
+    OverlayDialog dlg
+    Edit nameEdit
+    Array[RadioButton] radios
+    int kind = 0                      // 0 = 浮层（见 UI_KIND_* 常量；字段默认值只能是字面量）
+    func(string, int):void onOk       // (名字, 类型)
+}
+
+export NewUiDialog? g_newUi = null
+
+export func ask(IdeApp app, string initial, func(string, int):void onOk) {
+    if g_newUi == null {
+        var d = SDL3.createOverlayDialog({
+            w: 460, h: 340, title: "新建 UI",
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 15.0,
+            close_hover_color: th.MUTED
+        })
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 460, h: 300,
+                                  pad_x: 24, pad_y: 12, spacing: 6})
+        vb.add(SDL3.createLabel({text: "名称", font_size: 13.0, text_color: th.MUTED}),
+               {basis: 22, shrink: 0, align: 0})
+        var ed = SDL3.createEdit({
+            h: 34, font_size: 14.0, font_path: th.CODE_FONT,
+            bg_color: th.BG_INPUT, text_color: th.TEXT,
+            border: true, border_color: th.LINE, radius: 4,
+            placeholder: "文件名（不含扩展名）"
+        })
+        vb.add(ed, {basis: 34, shrink: 0, align: 3})
+
+        vb.add(SDL3.createLabel({text: "类型", font_size: 13.0, text_color: th.MUTED}),
+               {basis: 22, shrink: 0, align: 0})
+        var p = new NewUiDialog()
+        p.dlg = d
+        p.nameEdit = ed
+        p.onOk = onOk
+
+        // 三个单选：同一 group ⇒ 互斥。文案直接说清"浮层 / 模态 / 非模态"的差别
+        var names = [
+            "浮层（画在主窗口内，带遮罩）",
+            "对话框 · 模态（独占输入，主窗口不响应）",
+            "对话框 · 非模态（独立窗口，主窗口照常可用）"
+        ]
+        p.radios = []
+        for names.len() to i {
+            var rb = SDL3.createRadioButton({
+                text: names[i], group: "ui_kind", checked: i == 0,
+                font_size: 13.0, text_color: th.TEXT,
+                checked_color: th.ACCENT_SOLID, box: 16, gap: 8
+            })
+            int idx = i
+            rb.on_change(func(bool v) { if v { p.kind = idx } })
+            p.radios.add(rb)
+            vb.add(rb, {basis: 26, shrink: 0, align: 0})
+        }
+
+        var row = SDL3.createHBox({pad_x: 0, pad_y: 10, spacing: 10, justify: 2})
+        var cancel = SDL3.createButton({
+            text: "取消", w: 90, h: 34, font_size: 14,
+            bg_color: th.BG_PANEL2, text_color: th.TEXT, border: false, radius: 4
+        })
+        cancel.on_click(func() { d.hide() })
+        row.add(cancel, {basis: 90, shrink: 0})
+        var ok = SDL3.createButton({
+            text: "创建", w: 90, h: 34, font_size: 14,
+            bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF, border: false, radius: 4
+        })
+        ok.on_click(func() {
+            d.hide()
+            if g_newUi is NewUiDialog => q {
+                var cb = q.onOk
+                string val = q.nameEdit.get_text()
+                int k = q.kind
+                q.onOk = null
+                if cb != null and val != "" { cb(val, k) }
+            }
+        })
+        row.add(ok, {basis: 90, shrink: 0})
+        vb.add(row, {basis: 50, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        g_newUi = p
+        app.win.addOverlayDialog(d)
+    }
+    if g_newUi is NewUiDialog => q2 {
+        q2.nameEdit.set_text(initial)
+        q2.kind = UI_KIND_OVERLAY
+        for q2.radios.len() to i { q2.radios[i].set_checked(i == 0) }
+        q2.onOk = onOk
+        q2.dlg.show()
+        q2.nameEdit.focus()
+    }
+}

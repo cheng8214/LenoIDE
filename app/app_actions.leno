@@ -352,6 +352,9 @@ export func restore_session(IdeApp app) {
         if ln >= 0 and ln < app.editor.get_line_count() {
             app.editor.set_cursor(ln, c0)
             app.editor.scroll_to_line(ln)
+            // ★ 2026-12-08：恢复位置时只竖着定位到行，**横向滚回最左** ——
+            //   否则列号较大时整行被推到左边看不见（用户实测："一打开就已经向右滚了"）
+            app.editor.scroll_to_left()
         }
         app.statusLeft.set_text(app.activeFile + "   行 " + _str(app.editor.get_cursor_line() + 1) + "，列 " + _str(app.editor.get_cursor_col() + 1))
         string ap = editor.active_path(app)

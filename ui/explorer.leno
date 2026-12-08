@@ -11,6 +11,7 @@ import files
 import "../data/tree.leno" as tree
 import "wtoolbox.leno" as wtool
 import "../app/input_box.leno" as inputbox
+import "../app/new_ui.leno" as newui
 import "../app/confirm.leno" as confirm
 import "../app/workspace.leno" as ws
 import strings
@@ -162,26 +163,36 @@ func _sync_lenoide(string root) {
     ws.save(wp, ws.name_of(wd), ws.entry_of(wd), ws.scan_windows(root))
 }
 
-// 浮层 .ui 的初始结构（★ 2026-12-08：多了 "code" 字段 —— 告诉设计器"这个 .ui 的代码写在哪"，
-//   不写也认同名 .leno，写了就能随便换/拆文件。加载器不认这个键 ⇒ 运行时无影响）
-func _overlay_json(string title): string {
-    return "{\n"
-        + "  \"kind\": \"overlay\",\n"
-        + "  \"title\": \"" + title + "\",\n"
-        + "  \"code\": \"" + title + ".leno\",\n"
-        + "  \"w\": 420,\n"
+// 新建 UI 的初始结构（★ 2026-12-08）
+//   · "code" 字段告诉设计器"这个 .ui 的代码写在哪"（不写也认同名 .leno）
+//   · 浮层：kind=overlay（画在主窗口内，radius/scrim 生效）
+//   · 对话框：kind=dialog + "modal"（true=模态 / false=非模态）—— 运行时由
+//     load_ui_dialog 按这个键选 createDialogWindow / createModelessDialog
+func _ui_json(string name, int kind): string {
+    bool isDialog = kind != newui.UI_KIND_OVERLAY
+    string s = "{\n"
+        + "  \"kind\": \"" + (if isDialog then "dialog" else "overlay") + "\",\n"
+        + "  \"title\": \"" + name + "\",\n"
+        + "  \"code\": \"" + name + ".leno\",\n"
+    if isDialog {
+        s = s + "  \"modal\": " + (if kind == newui.UI_KIND_DIALOG_MODAL then "true" else "false") + ",\n"
+    }
+    s = s + "  \"w\": 420,\n"
         + "  \"h\": 260,\n"
-        + "  \"radius\": 12,\n"
-        + "  \"scrim\": 140,\n"
-        + "  \"children\": [\n"
+    if not isDialog {
+        s = s + "  \"radius\": 12,\n"
+            + "  \"scrim\": 140,\n"
+    }
+    s = s + "  \"children\": [\n"
         + "    {\"id\": \"lblTip\", \"type\": \"Label\", \"x\": 24, \"y\": 20,\n"
-        + "     \"text\": \"" + title + "\", \"font_size\": 16},\n"
+        + "     \"text\": \"" + name + "\", \"font_size\": 16},\n"
         + "    {\"id\": \"btnCancel\", \"type\": \"Button\", \"x\": 192, \"y\": 170,\n"
         + "     \"w\": 96, \"h\": 34, \"text\": \"取消\"},\n"
         + "    {\"id\": \"btnOk\", \"type\": \"Button\", \"x\": 300, \"y\": 170,\n"
         + "     \"w\": 96, \"h\": 34, \"text\": \"确定\", \"style\": \"primary\"}\n"
         + "  ]\n"
         + "}\n"
+    return s
 }
 
 // 导入别名建议：浮层名可能带空格/短横线（文件名合法、标识符不合法）⇒ 统一换成下划线
@@ -212,19 +223,22 @@ func _alias_of(string name): string { return _ident_of(name) + "_ui" }
 
 // 浮层的事件文件骨架（★ 2026-12-08 定稿的三层结构，见文件里的分区注释）：
 //   文件层 = <name>.ui（数据）｜绑定层 = attach() 里的 d.bind 表（设计器维护）｜逻辑层 = 具名函数
-func _overlay_code(string name): string {
+func _overlay_code(string name, int kind): string {
     string al = _alias_of(name)
-    return "// " + name + ".leno —— " + name + ".ui 的事件（LenoIDE 新建浮层时生成）\n"
+    return "// " + name + ".leno —— " + name + ".ui 的事件（LenoIDE 新建 UI 时生成）\n"
         + "//\n"
         + "// 三层分工（改的时候只动自己那一层）：\n"
         + "//   · 文件层 —— " + name + ".ui：结构/样式/事件名，用设计器改\n"
         + "//   · 绑定层 —— 下面的 attach()：由设计器维护（双击控件→绑定回调→确定，会往表里加一行）\n"
         + "//   · 逻辑层 —— 文件末尾的具名函数：一个事件一个函数，名字与 .ui 里的 on 值一致\n"
         + "//\n"
-        + "// 在工程入口里接线（**attach 必须在 show 之前**）：\n"
+        + "// 在工程入口里接线：走生成的 ui/overlays.leno（装载 + attach + 弹出都固定在里面）：\n"
+        + "//   import \"ui/overlays.leno\" as ovl\n"
+        + "//   ovl.show_" + _ident_of(name) + "(w.win)\n"
+        + "// ⚠ 手写也行（attach 必须在 show 之前，少了这句点按钮不会有**任何**反应）：\n"
         + "//   import \"ui/" + name + ".leno\" as " + al + "\n"
-        + "//   var ov = SDL3.load_ui_overlay(w.win, \"ui/" + name + ".ui\")\n"
-        + "//   " + al + ".attach(ov, w.win)   // ← 少了这句，点按钮不会有**任何**反应\n"
+        + "//   var ov = SDL3." + (if kind == newui.UI_KIND_OVERLAY then "load_ui_overlay" else "load_ui_dialog") + "(w.win, \"ui/" + name + ".ui\")\n"
+        + "//   " + al + ".attach(ov, w.win)\n"
         + "//   ov.show()\n"
         + "import \"SDL3\" as SDL3\n"
         + "use SDL3.(UiWindow, Window)\n"
@@ -238,15 +252,16 @@ func _overlay_code(string name): string {
         + "// ═══ 逻辑层（自己写）═══════════════════════════════════════════\n"
 }
 
-// 生成浮层的两个文件（.ui + 同名 .leno），返回 [uiPath, lenoPath]；已存在的 .leno 不覆盖
-//   导出成函数是为了能无头验证"新建浮层"这条路径（不必弹输入框）。
-export func create_overlay_files(string root, string name): Array[string] {
+// 生成 UI 的两个文件（.ui + 同名 .leno），返回 [uiPath, lenoPath]；已存在的 .leno 不覆盖
+//   kind：0 = 浮层；1 = 对话框·模态；2 = 对话框·非模态（见 app/new_ui.leno）
+//   导出成函数是为了能无头验证"新建"这条路径（不必弹对话框）。
+export func create_ui_files(string root, string name, int kind = newui.UI_KIND_OVERLAY): Array[string] {
     string uiDir = dirs.join(root, "ui")
     dirs.mkdir_p(uiDir)
     string uiPath = dirs.join(uiDir, name + ".ui")
     string codePath = dirs.join(uiDir, name + ".leno")
-    files.write(uiPath, _overlay_json(name))
-    if not files.exists(codePath) { files.write(codePath, _overlay_code(name)) }
+    files.write(uiPath, _ui_json(name, kind))
+    if not files.exists(codePath) { files.write(codePath, _overlay_code(name, kind)) }
     return [uiPath, codePath]
 }
 
@@ -275,7 +290,11 @@ func _collect_overlays(string root): Array[Dict] {
         try { j = jsons.decode(files.read(path)) } catch e { j = null }
         if j not is Dict { continue }
         Dict d = j as Dict
-        if _str(d.get("kind", "")) != "overlay" { continue }
+        string kindStr = _str(d.get("kind", ""))
+        // ★ 2026-12-08：浮层和对话框都进接线文件（对话框要用 load_ui_dialog 装载）；
+        //   普通窗口 .ui（没有 kind）不进 —— 那是工程主窗口，由入口 main.leno 自己 load_ui。
+        if kindStr != "overlay" and kindStr != "dialog" { continue }
+        string loader = if kindStr == "dialog" then "SDL3.load_ui_dialog" else "SDL3.load_ui_overlay"
         string rel = dirs.relpath(path, root).replace("\\", "/")
         string stem = dirs.stem(path)
         string codePath = ""
@@ -303,7 +322,7 @@ func _collect_overlays(string root): Array[Dict] {
             n = n + 1
         }
         used.add(fn)
-        out.add({"fn": fn, "name": stem, "ui": rel,
+        out.add({"fn": fn, "name": stem, "ui": rel, "loader": loader,
                  "code": dirs.relpath(codePath, uiDir).replace("\\", "/")})
     }
     return out
@@ -353,7 +372,7 @@ export func regenerate_overlays(string root): string {
     //   · `@"..."`：**不插值**，`{ }` 就是普通字符，`""` 表示一个引号 ⇒ 生成代码里
     //     那些函数体大括号用原始字符串写最干净，参数化的地方逐段 `+`（文档也说了两种拼接都合法）
     Array[string] ls = []
-    ls.add(@"// ui/overlays.leno —— 浮层接线（★ LenoIDE 生成，新建/重命名/删除浮层时整体重写，别手改）")
+    ls.add(@"// ui/overlays.leno —— UI 接线（浮层 / 对话框）（★ LenoIDE 生成，新建/重命名/删除 UI 时整体重写，别手改）")
     ls.add("//")
     ls.add(@"// 用法（在工程入口里）：")
     ls.add(@"//     import ""ui/overlays.leno"" as ovl")
@@ -383,7 +402,9 @@ export func regenerate_overlays(string root): string {
         ls.add($"UiWindow? _{fn} = null")
         ls.add(@"export func " + fn + @"(Window host): UiWindow {")
         ls.add(@"    if _" + fn + @" is UiWindow => d { return d }")
-        ls.add("    var d = SDL3.load_ui_overlay(host, " + uiq + ")")
+        // 装载器按类型选：浮层 load_ui_overlay / 对话框 load_ui_dialog（模态与否写在 .ui 的 modal）
+        string loader = _str(o2.get("loader", "SDL3.load_ui_overlay"))
+        ls.add("    var d = " + loader + "(host, " + uiq + ")")
         ls.add(@"    " + fn + @"_ev.attach(d, host)")
         ls.add(@"    _" + fn + " = d")
         ls.add("    return d")
@@ -402,7 +423,8 @@ func new_overlay(IdeApp app) {
     }
     string uiDir = dirs.join(root, "ui")
     string init = _next_overlay_name(uiDir)
-    inputbox.ask(app, "新建浮层（弹窗 .ui）", init, func(string name) {
+    // ★ 2026-12-08：先选类型（浮层 / 对话框·模态 / 对话框·非模态），再按类型生成 .ui
+    newui.ask(app, init, func(string name, int kind) {
         string nm = _safe_ui_name(name)
         if nm == "" {
             app.set_status("名字不能为空")
@@ -413,13 +435,16 @@ func new_overlay(IdeApp app) {
             app.set_status("已存在：" + nm + ".ui")
             return
         }
-        // ★ 2026-12-08：同时生成事件文件 ui/<nm>.leno（绑定层 + 逻辑层骨架），
-        //   并重写接线文件 ui/overlays.leno（装载 + attach 固定在里面，调用方不会漏）
-        create_overlay_files(root, nm)
+        // 同时生成事件文件 ui/<nm>.leno（绑定层 + 逻辑层骨架），
+        // 并重写接线文件 ui/overlays.leno（装载 + attach 固定在里面，调用方不会漏）
+        create_ui_files(root, nm, kind)
         regenerate_overlays_for(app, root)
         _sync_lenoide(root)
         refresh_ui_list(app)
-        app.set_status($"已新建浮层 {nm}（事件 ui/{nm}.leno；调用 ovl.show_{_ident_of(nm)}(w.win)）")
+        string what = if kind == newui.UI_KIND_OVERLAY then "浮层"
+                     eif kind == newui.UI_KIND_DIALOG_MODAL then "对话框（模态）"
+                     else "对话框（非模态）"
+        app.set_status($"已新建{what} {nm}（事件 ui/{nm}.leno；调用 ovl.show_{_ident_of(nm)}(w.win)）")
         act.open_path(app, path)
     })
 }
@@ -440,9 +465,9 @@ func ui_list_context(IdeApp app, int id) {
         int h = app.uiList.get_context_handle()
         bar.clearContextItems(h)
         if id < 0 {
-            bar.addContextItem(h, {"label": "新建浮层...", "id": "ui_ctx_new", "image": th.icon_path("insert_window")})
+            bar.addContextItem(h, {"label": "新建 UI（浮层 / 对话框）...", "id": "ui_ctx_new", "image": th.icon_path("insert_window")})
             // ★ 2026-12-08：老工程（已有浮层、还没有 ui/overlays.leno）用这一条补生成
-            bar.addContextItem(h, {"label": "重建浮层接线 (overlays.leno)", "id": "ui_ctx_sync_overlays",
+            bar.addContextItem(h, {"label": "重建 UI 接线 (overlays.leno)", "id": "ui_ctx_sync_overlays",
                                   "image": th.icon_path("refresh")})
             bar.addContextItem(h, {"label": "刷新列表", "id": "ui_ctx_refresh", "image": th.icon_path("refresh")})
             return
@@ -586,10 +611,10 @@ export func build_ui_list(IdeApp app): VBox {
     head.add(SDL3.createLabel({text: "UI 文件（.ui）", font_size: th.FS_SMALL,
                                text_color: th.TEXT}), {grow: 1, shrink: 1, align: 3})
     var nb = SDL3.createButton({
-        text: "+ 浮层", w: 72, h: 30, font_size: 12,
+        text: "+ 新建", w: 72, h: 30, font_size: 12,
         bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
         text_color: th.TEXT, border_color: th.LINE,
-        shadow: false, radius: 4, tip: "新建浮层（弹窗）.ui"
+        shadow: false, radius: 4, tip: "新建 UI（浮层 / 对话框·模态 / 对话框·非模态）"
     })
     nb.on_click(func() { new_overlay(app) })
     head.add(nb, {basis: 72, shrink: 0, align: 3})
