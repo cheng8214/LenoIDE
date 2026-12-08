@@ -42,6 +42,15 @@ def circle(buf, cx, cy, rad, lw=2.6, c=INK):
         line(buf, cx + rad * math.cos(a0), cy + rad * math.sin(a0),
              cx + rad * math.cos(a1), cy + rad * math.sin(a1), lw, c)
 
+def arc(buf, cx, cy, rad, deg0, deg1, lw=2.6, c=INK):
+    """圆弧（角度按屏幕坐标：0=右、90=下）。刷新图标要留缺口，整圆加小箭头缩到 16px 看不清。"""
+    n = max(8, int(abs(deg1 - deg0) / 4))
+    for i in range(n):
+        a0 = math.radians(deg0 + (deg1 - deg0) * i / n)
+        a1 = math.radians(deg0 + (deg1 - deg0) * (i + 1) / n)
+        line(buf, cx + rad * math.cos(a0), cy + rad * math.sin(a0),
+             cx + rad * math.cos(a1), cy + rad * math.sin(a1), lw, c)
+
 def tri(buf, ax, ay, bx, by, cx, cy, c=INK):
     """实心三角形（重心坐标判定）。
     旧实现按 y 扫描线分段，顶点排序后两段斜率接不上 ⇒「播放」变成上下两个三角（实测很怪 ✗）。"""
@@ -403,40 +412,86 @@ def i_delete():
     return b
 
 def i_new_file():
-    """资源管理器工具栏：新建文件（带折角的纸张 + 加号）。"""
+    """资源管理器右键：新建文件。加号放大并居中，缩到 16px 也能一眼认出（旧版加号贴边、糊成一团）。"""
     b = blank()
-    c = (75, 85, 99, 255)
-    line(b, 11, 7, 27, 7, 2.6, c)
-    line(b, 11, 7, 11, 39, 2.6, c)
-    line(b, 11, 39, 27, 39, 2.6, c)
-    line(b, 27, 39, 27, 15, 2.6, c)
-    line(b, 27, 15, 19, 15, 2.6, c)
-    line(b, 19, 15, 19, 7, 2.6, c)
-    line(b, 17, 25, 29, 25, 2.0, (37, 99, 235, 255))
-    line(b, 23, 19, 23, 31, 2.0, (37, 99, 235, 255))
+    c = (55, 65, 80, 255)
+    line(b, 12, 7, 28, 7, 3.0, c)
+    line(b, 28, 7, 36, 15, 3.0, c)
+    line(b, 36, 15, 36, 41, 3.0, c)
+    line(b, 36, 41, 12, 41, 3.0, c)
+    line(b, 12, 41, 12, 7, 3.0, c)
+    line(b, 28, 7, 28, 15, 3.0, c)
+    line(b, 28, 15, 36, 15, 3.0, c)
+    line(b, 18, 28, 30, 28, 3.0, ACC)
+    line(b, 24, 22, 24, 34, 3.0, ACC)
     return b
 
 def i_new_folder():
-    """资源管理器工具栏：新建文件夹（文件夹 + 加号）。"""
+    """资源管理器右键：新建文件夹。轮廓加粗、加号居中，避免小尺寸下与文件夹折角挤在一起。"""
     b = blank()
-    c = (75, 85, 99, 255)
-    line(b, 7, 13, 19, 13, 2.6, c)
-    line(b, 19, 13, 22, 18, 2.6, c)
-    line(b, 39, 18, 39, 37, 2.6, c)
-    line(b, 22, 18, 39, 18, 2.6, c)
-    line(b, 7, 13, 7, 37, 2.6, c)
-    line(b, 7, 37, 39, 37, 2.6, c)
-    line(b, 17, 27, 29, 27, 2.0, (37, 99, 235, 255))
-    line(b, 23, 21, 23, 33, 2.0, (37, 99, 235, 255))
+    c = (55, 65, 80, 255)
+    line(b, 7, 15, 19, 15, 3.0, c)
+    line(b, 19, 15, 23, 20, 3.0, c)
+    line(b, 23, 20, 41, 20, 3.0, c)
+    line(b, 41, 20, 41, 38, 3.0, c)
+    line(b, 41, 38, 7, 38, 3.0, c)
+    line(b, 7, 38, 7, 15, 3.0, c)
+    line(b, 17, 29, 31, 29, 3.0, ACC)
+    line(b, 24, 22, 24, 36, 3.0, ACC)
     return b
 
 def i_refresh():
-    """资源管理器工具栏：刷新（环形箭头）。"""
+    """资源管理器右键：刷新。开口圆环 + 大箭头，替代"整圆 + 小箭头"（16px 下旧版像个饼图）。"""
     b = blank()
-    c = (75, 85, 99, 255)
-    circle(b, 24, 24, 13, 2.6, c)
-    line(b, 34, 14, 36, 21, 2.6, c)
-    line(b, 36, 21, 29, 19, 2.6, c)
+    c = (55, 65, 80, 255)
+    arc(b, 24, 24, 13, 45, 315, 3.0, c)
+    # 实心箭头（描边版在 16px 下只剩一条小横线，看不出"刷新"）
+    tri(b, 36, 18, 27, 14, 34, 23, c)
+    return b
+
+def i_open_project():
+    """文件菜单：打开工程。文件夹里放一对代码尖括号，和"打开工作区"的文档图标区分开。"""
+    b = blank()
+    c = (55, 65, 80, 255)
+    line(b, 7, 14, 7, 39, 3.0, c)
+    line(b, 7, 14, 19, 14, 3.0, c)
+    line(b, 19, 14, 23, 19, 3.0, c)
+    line(b, 23, 19, 41, 19, 3.0, c)
+    line(b, 41, 19, 41, 39, 3.0, c)
+    line(b, 41, 39, 7, 39, 3.0, c)
+    line(b, 20, 26, 16, 30, 2.6, ACC)
+    line(b, 16, 30, 20, 34, 2.6, ACC)
+    line(b, 28, 26, 32, 30, 2.6, ACC)
+    line(b, 32, 30, 28, 34, 2.6, ACC)
+    return b
+
+def i_open_workspace():
+    """文件菜单：打开工作区（.lenoide）。文档 + L<>，对应 LenoIDE 工程文件的图形标识。"""
+    b = blank()
+    c = (55, 65, 80, 255)
+    line(b, 12, 7, 28, 7, 3.0, c)
+    line(b, 28, 7, 36, 15, 3.0, c)
+    line(b, 36, 15, 36, 41, 3.0, c)
+    line(b, 36, 41, 12, 41, 3.0, c)
+    line(b, 12, 41, 12, 7, 3.0, c)
+    line(b, 28, 7, 28, 15, 3.0, c)
+    line(b, 28, 15, 36, 15, 3.0, c)
+    line(b, 17, 23, 17, 33, 2.6, ACC)
+    line(b, 17, 33, 23, 33, 2.6, ACC)
+    line(b, 26, 23, 23, 28, 2.6, ACC)
+    line(b, 23, 28, 26, 33, 2.6, ACC)
+    line(b, 30, 23, 33, 28, 2.6, ACC)
+    line(b, 33, 28, 30, 33, 2.6, ACC)
+    return b
+
+def i_recent():
+    """文件菜单：最近工程。时钟（蓝色指针）替代重复使用的文件夹图标。"""
+    b = blank()
+    c = (55, 65, 80, 255)
+    circle(b, 24, 24, 14, 3.0, c)
+    line(b, 24, 13, 24, 24, 3.0, c)
+    line(b, 24, 24, 32, 28, 3.0, ACC)
+    circle(b, 24, 24, 1.8, 3.0, c)
     return b
 
 # ==================== 设计器对齐图标（★ 2026-12-08）====================
@@ -502,6 +557,7 @@ icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
          ('error', i_error), ('warning', i_warning),
          ('cut', i_cut), ('rename', i_rename), ('delete', i_delete),
          ('new_file', i_new_file), ('new_folder', i_new_folder), ('refresh', i_refresh),
+         ('open_project', i_open_project), ('open_workspace', i_open_workspace), ('recent', i_recent),
          ('align_left', i_align_left), ('align_hcenter', i_align_hcenter), ('align_right', i_align_right),
          ('align_top', i_align_top), ('align_vcenter', i_align_vcenter), ('align_bottom', i_align_bottom)]
 for name, fn in icons:

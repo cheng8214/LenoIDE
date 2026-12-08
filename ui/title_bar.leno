@@ -54,12 +54,14 @@ export func build_title(IdeApp app) {
     // ★ 2026-12-08：文件菜单里**不放**「新建浮层」—— 它是 UI 设计器页的动作（左栏页签里的
     //   「+」按钮和资源管理器右键菜单都能建），挂在文件菜单里既不合语义也挤掉了真正需要的
     //   「关闭当前工程」（用户反馈）。
-    mb.addItem(mFile, {label: "打开工程...", id: "open_project", shortcut: "Ctrl+O", image: th.icon_path("open")})
-    mb.addItem(mFile, {label: "打开工作区 (.lenoide)...", id: "open_workspace", image: th.icon_path("open")})
+    // ★ 2026-12-09：这三条原来都挂 open.png（三个一样的文件夹图标，根本分不清）；
+    //   现在各自独立：工程=带 <> 的文件夹、工作区=带 L<> 的文档、最近=时钟。
+    mb.addItem(mFile, {label: "打开工程...", id: "open_project", shortcut: "Ctrl+O", image: th.icon_path("open_project")})
+    mb.addItem(mFile, {label: "打开工作区 (.lenoide)...", id: "open_workspace", image: th.icon_path("open_workspace")})
     // 最近工程：子菜单由 act.sync_menu_checks → refresh_recent_menu 动态重建
     app.recentMenuIdx = mFile
     app.recentItemIdx = mb.addItem(mFile, {label: "最近工程", id: "recent_root",
-                                           image: th.icon_path("open"), submenu: []})
+                                           image: th.icon_path("recent"), submenu: []})
     mb.addItem(mFile, {label: "保存", id: "save", shortcut: "Ctrl+S", image: th.icon_path("save")})
     mb.addItem(mFile, {label: "保存全部", id: "save_all", shortcut: "Ctrl+Shift+S", image: th.icon_path("save")})
     mb.addItem(mFile, {label: "关闭全部标签", id: "close_all_tabs", image: th.icon_path("exit")})
