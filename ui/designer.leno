@@ -6,7 +6,7 @@
 //   · 点预览里的控件 ⇒ 右侧属性表单同步选中；拖非容器控件 ⇒ 松手后把 x/y 写回源码
 //   · 编辑器文本一变（打字 / 属性编辑）⇒ 下一帧自动重解析，预览跟着更新
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, Label, Button, Canvas, Font, Renderer, Widget, Panel, Color, SDL_Rect, OverlayDialog, TreeView, Edit, CheckBox)
+use SDL3.(VBox, HBox, Label, Button, Canvas, Font, Renderer, Widget, Panel, Color, SDL_Rect, OverlayDialog, TreeView, Edit, CheckBox, Scancode, Event)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../data/widget_tree.leno" as wt
@@ -886,6 +886,8 @@ func _draw_sel(Renderer r, DNode n) {
     r.fillRect(sx + sw - 2.0, sy - 3.0, 5.0, 5.0)
     r.fillRect(sx - 3.0, sy + sh - 2.0, 5.0, 5.0)
     r.fillRect(sx + sw - 2.0, sy + sh - 2.0, 5.0, 5.0)
+    // ★ 2026-12-08：底边中点再加一个柄 —— 只上下拖改高度，方便快速试不同 h
+    r.fillRect(sx + sw * 0.5 - 2.5, sy + sh - 2.0, 5.0, 5.0)
 }
 
 // ==================== 离屏渲染（★ 2026-12-06）====================
@@ -1115,7 +1117,7 @@ func _write_prop(IdeApp app, int line, string key, string val) {
     app.editor.replace_range(np[0], np[1], np[0], np[1], pre + key + ": " + val)
 }
 
-// 点是否落在选中控件的 4 个角柄上（屏幕坐标 → 角序号；-1 = 没点到）
+// 点是否落在选中控件的拖柄上（0~3 = 四角，4 = 底边中点；-1 = 没点到）
 func _hit_handle(float cx, float cy): int {
     if g_sel < 0 or g_sel >= g_nodes.len() { return -1 }
     var n = g_nodes[g_sel]
@@ -1130,6 +1132,9 @@ func _hit_handle(float cx, float cy): int {
     if _absf(ax - x1) <= r and _absf(ay - y0) <= r { return 1 }
     if _absf(ax - x0) <= r and _absf(ay - y1) <= r { return 2 }
     if _absf(ax - x1) <= r and _absf(ay - y1) <= r { return 3 }
+    // 底边中点：只改高度（角柄优先，避免和右下角抢命中）
+    float xm = g_ox + (n.x + n.w * 0.5) * g_scale
+    if _absf(ax - xm) <= r and _absf(ay - y1) <= r { return 4 }
     return -1
 }
 
@@ -1142,7 +1147,7 @@ func _layout_owned(string parentType): bool {
 func _on_down(IdeApp app, float cx, float cy, int btn) {
     if btn != 1 { return }
     if g_pendId != "" { return }   // 工具箱拖放中：这次点击留给"放置"
-    // ① 先判角柄（缩放优先级高于"重新选中"）
+    // ① 先判拖柄（缩放优先级高于"重新选中"）
     int corner = _hit_handle(cx, cy)
     if corner >= 0 {
         var sel = g_nodes[g_sel]
@@ -1205,7 +1210,7 @@ func _on_down(IdeApp app, float cx, float cy, int btn) {
 
 func _on_drag(IdeApp app, float cx, float cy, float dx, float dy) {
     var p = _to_design(cx, cy)
-    // ---- 缩放：拖角柄改 w/h（左上角同时改 x/y）----
+    // ---- 缩放：拖四角改 w/h（左上角同时改 x/y），底边中点只改 h ----
     if g_resizeIdx >= 0 and g_resizeIdx < g_nodes.len() {
         float mx = _float(_int(p[0] / 4.0 + 0.5)) * 4.0
         float my = _float(_int(p[1] / 4.0 + 0.5)) * 4.0
@@ -1217,11 +1222,17 @@ func _on_drag(IdeApp app, float cx, float cy, float dx, float dy) {
         if c == 0 { nx = mx; ny = my; nw = g_origX + g_origW - mx; nh = g_origY + g_origH - my }
         eif c == 1 { ny = my; nw = mx - g_origX; nh = g_origY + g_origH - my }
         eif c == 2 { nx = mx; nw = g_origX + g_origW - mx; nh = my - g_origY }
-        else { nw = mx - g_origX; nh = my - g_origY }
+        eif c == 3 { nw = mx - g_origX; nh = my - g_origY }
+        else { nh = my - g_origY }   // 底边中点：x/y/w 都不动，只改高度
         if nw < 8.0 { nw = 8.0 }
         if nh < 8.0 { nh = 8.0 }
+        // 缩的不许越过画布边界（用户："控件不能拖动来超过画布"）
+        if nw > g_winW { nw = g_winW }
+        if nh > g_winH { nh = g_winH }
         if nx < 0.0 { nx = 0.0 }
         if ny < 0.0 { ny = 0.0 }
+        if nx + nw > g_winW { nx = g_winW - nw }
+        if ny + nh > g_winH { ny = g_winH - nh }
         var nd = g_nodes[g_resizeIdx]
         if _absf(nw - g_origW) > 0.5 or _absf(nh - g_origH) > 0.5
            or _absf(nx - g_origX) > 0.5 or _absf(ny - g_origY) > 0.5 {
@@ -1239,11 +1250,16 @@ func _on_drag(IdeApp app, float cx, float cy, float dx, float dy) {
     // ★ 吸附到 4px 栅格：拖动更稳，也免得写回一堆 37.4286 这种小数
     nx = _float(_int(nx / 4.0 + 0.5)) * 4.0
     ny = _float(_int(ny / 4.0 + 0.5)) * 4.0
+    // 完整夹进画布：控件比画布还大时上限取 0，别反过来把 x/y 推成负数 ✓
+    float maxX = g_winW - g_nodes[g_dragIdx].w
+    float maxY = g_winH - g_nodes[g_dragIdx].h
+    if maxX < 0.0 { maxX = 0.0 }
+    if maxY < 0.0 { maxY = 0.0 }
     if nx < 0.0 { nx = 0.0 }
     if ny < 0.0 { ny = 0.0 }
+    if nx > maxX { nx = maxX }
+    if ny > maxY { ny = maxY }
     g_texDirty = true
-    if nx > g_winW - g_nodes[g_dragIdx].w { nx = g_winW - g_nodes[g_dragIdx].w }
-    if ny > g_winH - g_nodes[g_dragIdx].h { ny = g_winH - g_nodes[g_dragIdx].h }
     if _absf(nx - g_origX) > 0.5 or _absf(ny - g_origY) > 0.5 {
         g_dragMoved = true
         g_lastDrag = true
@@ -2491,6 +2507,30 @@ func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
             if e.get_text() != rowShown { ui_set_field(app, rowIdx, rowKey, e.get_text()) }
         })
         row.add(e, {grow: 1, shrink: 1, align: 3})
+        // ★ 2026-12-08：图片路径不用手打 —— 编辑框后面放一个「打开」按钮，
+        //   点它弹系统文件对话框选图片（png/jpg/jpeg/bmp/gif/webp），选中即写回 .ui。
+        //   image_path_disabled / hover / pressed 这些同源字段也一起覆盖 ✓
+        if strings.starts_with(rowKey, "image_path") {
+            var pb = SDL3.createButton({
+                text: "", w: 26, h: 24, font_size: 12.0,
+                image_path: th.icon_path("open"), image_size: 14,
+                image_tint: th.ICON_FG,
+                bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
+                border: false, shadow: false, radius: 4, tip: "选择图片..."
+            })
+            pb.on_click(func() {
+                string cur = e.get_text()
+                string defDir = ""
+                if cur != "" and cur != "(空)" { defDir = dirs.dirname(cur) }
+                if defDir == "" and g_uiPath != "" { defDir = dirs.dirname(g_uiPath) }
+                SDL3.showOpenFileDialog(app.win, func(Array[string] paths, int filter) {
+                    if paths.len() > 0 { ui_set_field(app, rowIdx, rowKey, paths[0]) }
+                }, {default_location: defDir,
+                    filters: [{"name": "图片文件", "pattern": "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp"},
+                              {"name": "所有文件", "pattern": "*.*"}]})
+            })
+            row.add(pb, {basis: 26, shrink: 0, align: 3})
+        }
     }
     app.sidePropsBox.add(row, {basis: 26, shrink: 0, align: 3})
 }
@@ -2585,6 +2625,56 @@ export func ui_set_field(IdeApp app, int idx, string key, string value) {
     app.set_status("已修改 " + ui_prop_label(key) + " = " + value)
 }
 
+// 递归从 .ui 的 children 树里摘掉一个节点（按 id + 类型 + 深度定位，避免 Dict 按内容比较误删同名控件）
+func _ui_remove_node(Array kids, string id, string typ, int wantDepth, int curDepth): bool {
+    for kids.len() to i {
+        var it = kids[i]
+        if not (it is Dict) { continue }
+        Dict d = it as Dict
+        if curDepth == wantDepth and _str(d.get("id", "")) == id
+           and _str(d.get("type", "")) == typ {
+            kids.remove(i)
+            return true
+        }
+        var ck = d.get("children", null)
+        if ck is Array {
+            Array sub = []
+            for ck as Array to e { sub.add(e) }
+            if _ui_remove_node(sub, id, typ, wantDepth, curDepth + 1) {
+                d.set("children", sub)   // ⚠ get 出来是拷贝，改完必须 set 回去
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Delete / Backspace：删除当前选中的 .ui 控件（连它的子树一起），整份写回文件并重载
+export func ui_delete_selected(IdeApp app): bool {
+    if not g_uiMode or g_uiPath == "" or g_sel < 0 or g_sel >= g_nodes.len() { return false }
+    var nd = g_nodes[g_sel]
+    string id = nd.name
+    string typ = nd.typ
+    int dep = nd.depth
+    Array top = []
+    var kids = g_uiDoc.get("children", null)
+    if kids is Array { for kids as Array to e { top.add(e) } }
+    if not _ui_remove_node(top, id, typ, dep, 0) {
+        app.set_status("删除失败：找不到 " + typ + " " + id)
+        return false
+    }
+    g_uiDoc.set("children", top)
+    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    ui_load(g_uiPath)
+    g_sel = -1
+    g_texDirty = true
+    app.sideProps.set_scroll(0.0, 0.0)
+    side.refresh_widget_tree(app)
+    app.set_status("已删除控件 " + typ + " " + id)
+    SDL3.requestRedraw()
+    return true
+}
+
 // 恢复默认：把这个键从 .ui 里删掉（下拉里选「默认」时走这里）
 export func ui_remove_field(IdeApp app, int idx, string key) {
     if g_uiPath == "" { return }
@@ -2654,7 +2744,7 @@ export func build_ui_page(IdeApp app, string path): VBox {
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     var bar = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 6})
     bar.add(SDL3.createLabel({
-        text: "双击控件选事件/回调（写进 on）；拖动改位置、拖角柄改尺寸；左栏「UI 设计器 → 控件工具箱」拖进来新增",
+        text: "双击控件选事件/回调（写进 on）；拖动改位置、拖角柄改尺寸（底边中点只改高度）、Delete 删除；左栏「UI 设计器 → 控件工具箱」拖进来新增",
         font_size: 12.0, text_color: th.MUTED
     }), {grow: 1, shrink: 1, align: 3})
     var sv = SDL3.createButton({
@@ -2674,6 +2764,13 @@ export func build_ui_page(IdeApp app, string path): VBox {
     canvas.on_mouse_move(func(float cx, float cy) { pend_track(cx, cy) })
     canvas.on_drag(func(float cx, float cy, float dx, float dy) { _on_drag(app, cx, cy, dx, dy) })
     canvas.on_mouse_up(func(float cx, float cy, int btn) { _on_up(app, cx, cy, btn) })
+    // ★ 2026-12-08：画布聚焦时 Delete / Backspace 删除选中控件（含子树）
+    canvas.on_key(func(Event e): bool {
+        if not e.isKeyDown() { return false }
+        int sc = e.scancode()
+        if sc == Scancode.DELETE or sc == Scancode.BACKSPACE { return ui_delete_selected(app) }
+        return false
+    })
     page.add(canvas, {grow: 1, shrink: 1, align: 3})
     app.designer = canvas
 
