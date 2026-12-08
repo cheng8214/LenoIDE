@@ -2827,6 +2827,18 @@ func _ui_form(IdeApp app, int idx) {
         text: "灰字=实际默认值；点色块调色；回车/失焦生效", font_size: 11.0, text_color: th.DIM
     }), {basis: 16, shrink: 0, align: 3})
 
+    // ★ 2026-12-08：**文字类属性排最前** —— "文本" 是按钮/标签最常改的一项，
+    //   原来按键表顺序（≈字母序）排到 30 多个键之后，落在滚动区外面，
+    //   用户实测反馈"按钮属性里居然没有按钮文本修改"（其实在，只是要滚很久才看得到）。
+    //   这里统一把 text / text_color / title 提到几何四项前面，任何类型都适用。
+    Array[string] firstText = ["text", "text_color", "title"]
+    for firstText to tk {
+        if _ui_in(all, tk) {
+            _ui_row(app, idx, tk, _ui_cur(idx, tk),
+                    if _ui_has_key(idx, tk) then "" else ui_default(typ, tk))
+        }
+    }
+
     // 几何四项排最前（最常改），其余按键表顺序
     //   ★ 2026-12-08：锚点容器里的子项**不显示 X/Y**（位置由锚点算，改了也不生效 ⇒ 别骗人）
     bool anchorKid = idx >= 0 and idx < g_nodes.len() and g_nodes[idx].parentType == "AnchorBox"
@@ -2836,6 +2848,7 @@ func _ui_form(IdeApp app, int idx) {
     }
     for all to k {
         if k == "x" or k == "y" or k == "w" or k == "h" { continue }
+        if _ui_in(firstText, k) { continue }      // 上面已经画过（别重复）
         bool has = _ui_has_key(idx, k)
         _ui_row(app, idx, k, _ui_cur(idx, k), if has then "" else ui_default(typ, k))
     }
@@ -2863,6 +2876,42 @@ func _ui_form(IdeApp app, int idx) {
                 if _ui_has_key(idx, "scrim") then "" else "140")
     }
     app.sideProps.set_scroll(0.0, 0.0)
+}
+
+// ★ 2026-12-08：方向键微调选中控件（1px；按住 Shift 一次 10px）。
+//   和拖动同一个出口：改 .ui 文档 → 写盘 → ui_load 重建预览，所以属性面板的 X/Y 同步变。
+//   布局容器（HBox/VBox/Grid/AnchorBox）里的子项**位置由布局算**，x/y 改了也不生效 ⇒ 直接拦下并说明。
+export func ui_nudge(IdeApp app, int dx, int dy): bool {
+    if g_uiPath == "" { return false }
+    if g_sel < 0 or g_sel >= g_nodes.len() { return false }
+    int keep = g_sel
+    var nd = g_nodes[keep]
+    if _layout_owned(nd.parentType) {
+        if nd.parentType == "AnchorBox" {
+            app.set_status("设计器：" + nd.name + " 在锚点容器里，位置由锚点决定（右侧改 左/上/右/下）")
+        } else {
+            app.set_status("设计器：" + nd.name + " 在 " + nd.parentType + " 里，位置由布局决定")
+        }
+        return true
+    }
+    if keep >= g_docs.len() { return false }
+    var doc = g_docs[keep]
+    if doc == null { return false }
+    int nx = _int(nd.x) + dx
+    int ny = _int(nd.y) + dy
+    if nx < 0 { nx = 0 }
+    if ny < 0 { ny = 0 }
+    doc.set("x", nx)
+    doc.set("y", ny)
+    // ⚠ 先写盘再 ui_load（ui_load 从文件重读，顺序反了改动会被旧内容覆盖 —— 同 ui_set_field）
+    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    ui_load(g_uiPath)
+    if keep < g_nodes.len() { g_sel = keep }               // ui_load 会清选中 ⇒ 恢复
+    g_texDirty = true
+    SDL3.requestRedraw()
+    side.refresh_widget_tree(app)                          // 属性页的 X/Y 跟着变
+    app.set_status("设计：" + nd.typ + " " + nd.name + "  x=" + _str(nx) + ", y=" + _str(ny))
+    return true
 }
 
 // 改一个字段 ⇒ 写回 .ui 并重建预览（文字/颜色/尺寸都立刻反映）
@@ -3058,11 +3107,19 @@ export func build_ui_page(IdeApp app, string path): VBox {
     canvas.on_mouse_up(func(float cx, float cy, int btn) {
         _on_up(app, canvas, cx, cy, btn)
     })
-    // ★ 2026-12-08：画布聚焦时 Delete / Backspace 删除选中控件（含子树）
+    // ★ 2026-12-08：画布聚焦时的键盘操作（画布内按下即聚焦，见 sdl_canvas）：
+    //   Delete / Backspace = 删除选中控件（含子树）
+    //   方向键            = 微调位置 1px（按住 Shift 一次 10px），按住不放可连续走
     canvas.on_key(func(Event e): bool {
         if not e.isKeyDown() { return false }
         int sc = e.scancode()
         if sc == Scancode.DELETE or sc == Scancode.BACKSPACE { return ui_delete_selected(app) }
+        // SDL_KMOD_LSHIFT=1 / RSHIFT=2 ⇒ (mod & 3) != 0 即按住 Shift
+        int step = if (e.keyMod() & 3) != 0 then 10 else 1
+        if sc == Scancode.LEFT  { return ui_nudge(app, -step, 0) }
+        if sc == Scancode.RIGHT { return ui_nudge(app,  step, 0) }
+        if sc == Scancode.UP    { return ui_nudge(app, 0, -step) }
+        if sc == Scancode.DOWN  { return ui_nudge(app, 0,  step) }
         return false
     })
     page.add(canvas, {grow: 1, shrink: 1, align: 3})

@@ -225,6 +225,8 @@ func _alias_of(string name): string { return _ident_of(name) + "_ui" }
 //   文件层 = <name>.ui（数据）｜绑定层 = attach() 里的 d.bind 表（设计器维护）｜逻辑层 = 具名函数
 func _overlay_code(string name, int kind): string {
     string al = _alias_of(name)
+    // 按类型分目录：浮层在 ui/overlays/、对话框在 ui/dialogs/（见 _ui_kind_dir）
+    string sub = if kind == newui.UI_KIND_OVERLAY then "overlays/" else "dialogs/"
     return "// " + name + ".leno —— " + name + ".ui 的事件（LenoIDE 新建 UI 时生成）\n"
         + "//\n"
         + "// 三层分工（改的时候只动自己那一层）：\n"
@@ -236,8 +238,8 @@ func _overlay_code(string name, int kind): string {
         + "//   import \"ui/overlays.leno\" as ovl\n"
         + "//   ovl.show_" + _ident_of(name) + "(w.win)\n"
         + "// ⚠ 手写也行（attach 必须在 show 之前，少了这句点按钮不会有**任何**反应）：\n"
-        + "//   import \"ui/" + name + ".leno\" as " + al + "\n"
-        + "//   var ov = SDL3." + (if kind == newui.UI_KIND_OVERLAY then "load_ui_overlay" else "load_ui_dialog") + "(w.win, \"ui/" + name + ".ui\")\n"
+        + "//   import \"ui/" + sub + name + ".leno\" as " + al + "\n"
+        + "//   var ov = SDL3." + (if kind == newui.UI_KIND_OVERLAY then "load_ui_overlay" else "load_ui_dialog") + "(w.win, \"ui/" + sub + name + ".ui\")\n"
         + "//   " + al + ".attach(ov, w.win)\n"
         + "//   ov.show()\n"
         + "import \"SDL3\" as SDL3\n"
@@ -252,14 +254,27 @@ func _overlay_code(string name, int kind): string {
         + "// ═══ 逻辑层（自己写）═══════════════════════════════════════════\n"
 }
 
+// ==================== 新建 UI 放哪个目录（★ 2026-12-08）====================
+// 按类型分子目录，避免"浮层一多，ui/ 里全是 .ui/.leno 分不清"（用户反馈）：
+//   ui/overlays/  浮层（画在主窗口内、带遮罩）
+//   ui/dialogs/   对话框（真 OS 窗口，模态 / 非模态都在这里）
+//   ui/           工程主窗口（main.ui）与生成的总接线表 overlays.leno
+// 老工程不受影响：设计器递归扫子目录，.ui 的 "code" 与同名 .leno 都按 .ui 自己目录解析，
+//   已经在 ui/ 根下的文件照旧能用（想整理手动拖进子目录即可）。
+func _ui_kind_dir(string root, int kind): string {
+    string uiDir = dirs.join(root, "ui")
+    if kind == newui.UI_KIND_OVERLAY { return dirs.join(uiDir, "overlays") }
+    return dirs.join(uiDir, "dialogs")
+}
+
 // 生成 UI 的两个文件（.ui + 同名 .leno），返回 [uiPath, lenoPath]；已存在的 .leno 不覆盖
 //   kind：0 = 浮层；1 = 对话框·模态；2 = 对话框·非模态（见 app/new_ui.leno）
 //   导出成函数是为了能无头验证"新建"这条路径（不必弹对话框）。
 export func create_ui_files(string root, string name, int kind = newui.UI_KIND_OVERLAY): Array[string] {
-    string uiDir = dirs.join(root, "ui")
-    dirs.mkdir_p(uiDir)
-    string uiPath = dirs.join(uiDir, name + ".ui")
-    string codePath = dirs.join(uiDir, name + ".leno")
+    string dir = _ui_kind_dir(root, kind)
+    dirs.mkdir_p(dir)
+    string uiPath = dirs.join(dir, name + ".ui")
+    string codePath = dirs.join(dir, name + ".leno")
     files.write(uiPath, _ui_json(name, kind))
     if not files.exists(codePath) { files.write(codePath, _overlay_code(name, kind)) }
     return [uiPath, codePath]
@@ -422,7 +437,8 @@ func new_overlay(IdeApp app) {
         return
     }
     string uiDir = dirs.join(root, "ui")
-    string init = _next_overlay_name(uiDir)
+    // 名字建议按**浮层**目录算（选择框默认就是浮层）；选成对话框后重名会在下面再查一次
+    string init = _next_overlay_name(dirs.join(uiDir, "overlays"))
     // ★ 2026-12-08：先选类型（浮层 / 对话框·模态 / 对话框·非模态），再按类型生成 .ui
     newui.ask(app, init, func(string name, int kind) {
         string nm = _safe_ui_name(name)
@@ -430,12 +446,13 @@ func new_overlay(IdeApp app) {
             app.set_status("名字不能为空")
             return
         }
-        string path = dirs.join(uiDir, nm + ".ui")
+        string dir = _ui_kind_dir(root, kind)
+        string path = dirs.join(dir, nm + ".ui")
         if files.exists(path) {
-            app.set_status("已存在：" + nm + ".ui")
+            app.set_status($"已存在：{(if kind == newui.UI_KIND_OVERLAY then "overlays/" else "dialogs/")}{nm}.ui")
             return
         }
-        // 同时生成事件文件 ui/<nm>.leno（绑定层 + 逻辑层骨架），
+        // 同时生成事件文件 ui/<类型目录>/<nm>.leno（绑定层 + 逻辑层骨架），
         // 并重写接线文件 ui/overlays.leno（装载 + attach 固定在里面，调用方不会漏）
         create_ui_files(root, nm, kind)
         regenerate_overlays_for(app, root)
@@ -444,7 +461,8 @@ func new_overlay(IdeApp app) {
         string what = if kind == newui.UI_KIND_OVERLAY then "浮层"
                      eif kind == newui.UI_KIND_DIALOG_MODAL then "对话框（模态）"
                      else "对话框（非模态）"
-        app.set_status($"已新建{what} {nm}（事件 ui/{nm}.leno；调用 ovl.show_{_ident_of(nm)}(w.win)）")
+        string sub = if kind == newui.UI_KIND_OVERLAY then "overlays/" else "dialogs/"
+        app.set_status($"已新建{what} {nm}（事件 ui/{sub}{nm}.leno；调用 ovl.show_{_ident_of(nm)}(w.win)）")
         act.open_path(app, path)
     })
 }

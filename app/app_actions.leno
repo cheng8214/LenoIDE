@@ -279,11 +279,20 @@ export func open_ui_design(IdeApp app, string path) {
             app.editor = app.editors[i]
             designer.ui_load(path)
             app.set_status("设计 " + path)
+            _focus_designer(app)
             return
         }
     }
     editor.add_view_page(app, title, path, designer.build_ui_page(app, path))
     app.set_status("设计 " + path)
+    _focus_designer(app)
+}
+
+// ★ 2026-12-08：设计页的操作靠键盘（方向键微调、Delete 删除），打开就把焦点交给画布。
+//   ⚠ 必须推迟 1ms：这次 mouse down 还会继续广播给树/按钮，立刻设焦点会被判"点外面"清掉
+//   （与 focus_term 同一个坑，见那里的说明）。
+func _focus_designer(IdeApp app) {
+    app.win.addTimerOnce(1, func() { app.win.focus_widget(app.designer) })
 }
 
 // ==================== .ui 列表右键：重命名 / 删除后的标签同步（★ 2026-12-08）====================
