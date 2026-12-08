@@ -18,6 +18,8 @@ export struct FindDialog {
     Edit query
     Edit repl
     Label info
+    HBox row2
+    bool repOpen = false
 }
 
 export FindDialog? g_find = null
@@ -44,9 +46,9 @@ export func apply_search(IdeApp app) {
         if not editor.is_text_tab(app) { return }
         string q = p.query.get_text()
         app.editor.set_search(q)
-        if q == "" { p.info.set_text("输入要找的文本") ; return }
+        if q == "" { p.info.set_text("") ; return }
         int n = count_matches(app.editor.get_text(), q)
-        p.info.set_text(if n == 0 then "没有匹配" else "共 " + _str(n) + " 处")
+        p.info.set_text(if n == 0 then "无匹配" else "共 " + _str(n) + " 处")
     }
 }
 
@@ -111,7 +113,10 @@ export func do_replace_all(IdeApp app) {
 export func close_find(IdeApp app) {
     if g_find is FindDialog => p {
         p.dlg.hide()
-        if editor.is_text_tab(app) { app.editor.set_search("") }
+        if editor.is_text_tab(app) {
+            app.editor.set_search("")
+            app.win.focus_widget(app.editor)     // ★ 关掉查找条后焦点还给编辑器（ESC 关闭同理）
+        }
     }
 }
 
@@ -121,64 +126,61 @@ export func show_find(IdeApp app) {
         return
     }
     if g_find == null {
+        // ★ 2026-12-08：紧凑查找条（VSCode 同款）—— 单行 560×44，替换行按需展开；
+        //   非模态：点条外照常编辑代码；显示时贴在编辑器右上角，不挡正文
         var d = SDL3.createOverlayDialog({
-            w: 560, h: 250, title: "查找 / 替换",
-            // scrim:0 ⇒ 后面代码不被压暗（不然实时高亮看不见）；点外部仍然关掉
-            scrim: 0, dismiss_on_scrim: true,
-            bg_color: th.BG_PANEL, border_color: th.LINE,
-            text_color: th.TEXT, title_size: 15.0,
-            close_hover_color: th.RED
+            w: 560, h: 44, title: "", show_title: false,
+            pad: 12, radius: 8, shadow: true,
+            scrim: 0, dismiss_on_scrim: false, modal: false, draggable: false,
+            bg_color: th.BG_PANEL, border_color: th.LINE, text_color: th.TEXT
         })
 
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 560, h: 210,
-                                  pad_x: 18, pad_y: 8, spacing: 8})
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 560, h: 44,
+                                  pad_x: 8, pad_y: 6, spacing: 6})
 
-        var r1 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
-        r1.add(SDL3.createLabel({text: "查找", font_size: 13.5,
-                                 text_color: th.MUTED}), {basis: 44, shrink: 0, align: 1})
-        var q = SDL3.createEdit({w: 300, h: 30, font_size: 14.0, multiline: false,
-                                 placeholder: "输入要找的文本",
+        var r1 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4})
+        var q = SDL3.createEdit({h: 28, font_size: 13.0, multiline: false,
+                                 placeholder: "查找",
                                  bg_color: th.BG_INPUT, text_color: th.TEXT,
-                                 border: true, border_color: th.LINE, pad_x: 8})
+                                 border: true, border_color: th.LINE, radius: 4, pad_x: 8})
         r1.add(q, {grow: 1, shrink: 1, align: 1})
-        vb.add(r1, {basis: 32, shrink: 0, align: 3})
+        var info = SDL3.createLabel({text: "", font_size: 12.0, text_color: th.MUTED})
+        r1.add(info, {basis: 84, shrink: 0, align: 1})
 
-        var r2 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
-        r2.add(SDL3.createLabel({text: "替换", font_size: 13.5,
-                                 text_color: th.MUTED}), {basis: 44, shrink: 0, align: 1})
-        var rp = SDL3.createEdit({w: 300, h: 30, font_size: 14.0, multiline: false,
+        var btnPrev = SDL3.createButton({text: "↑", w: 28, h: 26, font_size: 13.0,
+                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                        border: false, radius: 4, tip: "上一个"})
+        var btnNext = SDL3.createButton({text: "↓", w: 28, h: 26, font_size: 13.0,
+                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                        border: false, radius: 4, tip: "下一个"})
+        var btnToggle = SDL3.createButton({text: "替换", w: 52, h: 26, font_size: 12.0,
+                                          bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                          border: false, radius: 4, tip: "展开 / 收起替换行"})
+        var btnClose = SDL3.createButton({text: "×", w: 28, h: 26, font_size: 15.0,
+                                         bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                         border: false, radius: 4, tip: "关闭查找"})
+        r1.add(btnPrev, {basis: 28, shrink: 0, align: 1})
+        r1.add(btnNext, {basis: 28, shrink: 0, align: 1})
+        r1.add(btnToggle, {basis: 52, shrink: 0, align: 1})
+        r1.add(btnClose, {basis: 28, shrink: 0, align: 1})
+        vb.add(r1, {basis: 28, shrink: 0, align: 3})
+
+        // 替换行：默认隐藏（折叠），点「替换」按钮展开成两行
+        var r2 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4, visible: false})
+        var rp = SDL3.createEdit({h: 28, font_size: 13.0, multiline: false,
                                   placeholder: "替换为（留空 = 删除）",
                                   bg_color: th.BG_INPUT, text_color: th.TEXT,
-                                  border: true, border_color: th.LINE, pad_x: 8})
+                                  border: true, border_color: th.LINE, radius: 4, pad_x: 8})
         r2.add(rp, {grow: 1, shrink: 1, align: 1})
-        vb.add(r2, {basis: 32, shrink: 0, align: 3})
-
-        var r3 = SDL3.createHBox({pad_x: 0, pad_y: 4, spacing: 8})
-        var info = SDL3.createLabel({text: "输入要找的文本", font_size: 12.5,
-                                     text_color: th.MUTED})
-        r3.add(info, {grow: 1, shrink: 1, align: 1})
-
-        var btnPrev = SDL3.createButton({text: "上一个", w: 88, h: 32, font_size: 13.5,
-                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
-                                        border: false, radius: 4})
-        var btnNext = SDL3.createButton({text: "下一个", w: 88, h: 32, font_size: 13.5,
-                                        bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
-                                        border: false, radius: 4})
-        var btnRep = SDL3.createButton({text: "替换", w: 88, h: 32, font_size: 13.5,
+        var btnRep = SDL3.createButton({text: "替换", w: 52, h: 28, font_size: 12.5,
                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
                                        border: false, radius: 4})
-        var btnAll = SDL3.createButton({text: "全部替换", w: 88, h: 32, font_size: 13.5,
+        var btnAll = SDL3.createButton({text: "全部替换", w: 76, h: 28, font_size: 12.5,
                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
                                        border: false, radius: 4})
-        var btnClose = SDL3.createButton({text: "关闭", w: 88, h: 32, font_size: 13.5,
-                                         bg_color: th.BG_PANEL2, text_color: th.TEXT,
-                                         border: false, radius: 4})
-        r3.add(btnPrev, {basis: 88, shrink: 0})
-        r3.add(btnNext, {basis: 88, shrink: 0})
-        r3.add(btnRep, {basis: 88, shrink: 0})
-        r3.add(btnAll, {basis: 88, shrink: 0})
-        r3.add(btnClose, {basis: 88, shrink: 0})
-        vb.add(r3, {basis: 44, shrink: 0, align: 3})
+        r2.add(btnRep, {basis: 52, shrink: 0, align: 1})
+        r2.add(btnAll, {basis: 76, shrink: 0, align: 1})
+        vb.add(r2, {basis: 28, shrink: 0, align: 3})
         d.set_body(vb)
 
         var p = new FindDialog()
@@ -186,6 +188,7 @@ export func show_find(IdeApp app) {
         p.query = q
         p.repl = rp
         p.info = info
+        p.row2 = r2
         g_find = p
 
         q.on_change(func() { apply_search(app) })
@@ -193,11 +196,15 @@ export func show_find(IdeApp app) {
         rp.on_enter(func() { do_replace(app) })
         btnPrev.on_click(func() { do_find_prev(app) })
         btnNext.on_click(func() { do_find_next(app) })
+        btnToggle.on_click(func() { toggle_replace(app) })
         btnRep.on_click(func() { do_replace(app) })
         btnAll.on_click(func() { do_replace_all(app) })
         btnClose.on_click(func() { close_find(app) })
         d.on_close(func() {
-            if editor.is_text_tab(app) { app.editor.set_search("") }
+            if editor.is_text_tab(app) {
+                app.editor.set_search("")
+                app.win.focus_widget(app.editor)   // ESC / ✕ 关闭：焦点还给编辑器
+            }
         })
         app.win.addOverlayDialog(d)
     }
@@ -207,9 +214,22 @@ export func show_find(IdeApp app) {
         if sel != "" and not strings.has(sel, "\n") and sel.len() <= 120 {
             p.query.set_text(sel)
         }
+        // 每次显示重新贴到编辑器右上角（窗口 resize / 侧栏变化后仍然对）
+        p.dlg.set_anchor(app.editor.get_x() + app.editor.get_w() - 560.0 - 16.0,
+                         app.editor.get_y() + 8.0)
         p.dlg.show()
         p.query.focus()
         apply_search(app)
+    }
+}
+
+// 展开 / 收起替换行（卡片 44 ↔ 84）
+export func toggle_replace(IdeApp app) {
+    if g_find is FindDialog => p {
+        p.repOpen = not p.repOpen
+        p.row2.set_visible(p.repOpen)
+        p.dlg.set_card(560.0, if p.repOpen then 84.0 else 44.0)
+        if p.repOpen { p.repl.focus() } else { p.query.focus() }
     }
 }
 
