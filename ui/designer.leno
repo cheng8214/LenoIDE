@@ -2761,6 +2761,31 @@ func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
                 })
         })
         row.add(sw, {grow: 1, shrink: 1, align: 3})
+    } eif rowKey == "font_path" {
+        // ★ 2026-12-08：字体文件行 = **字体框**（用选中字体渲染样例，点开字体浮层选字体），
+        //   不再让人手打路径（和颜色行点色块调色板同一套用法）
+        float fsz = 15.0
+        if rowIdx >= 0 and rowIdx < g_docs.len() {
+            var doc = g_docs[rowIdx]
+            if doc != null { fsz = _vnum(doc.get("font_size", null), 15.0) }
+        }
+        bool absentF = ph != ""
+        string fpath = if absentF then "" else shown
+        var fb = SDL3.createFontBox({font_path: fpath, font_size: fsz, h: 24, w: 200,
+                                     sample: "字体预览 AaBbCc"})
+        fb.on_click(func() {
+            SDL3.pickFontOverlay(app.win,
+                {font_path: fb.get_font_path(), font_size: fb.get_font_size(),
+                 title: "选择「字体文件」",
+                 at_x: fb.get_x() - 600.0, at_y: fb.get_y() - 240.0},
+                func(string pth, float sz) {
+                    if pth == "" { ui_remove_field(app, rowIdx, "font_path") }
+                    else { ui_set_field(app, rowIdx, "font_path", pth) }
+                    // 字号只在**真的改了**的时候写，避免凭空多出 font_size 键
+                    if _int(sz) != _int(fsz) { ui_set_field(app, rowIdx, "font_size", _str(_int(sz))) }
+                })
+        })
+        row.add(fb, {grow: 1, shrink: 1, align: 3})
     } eif choices.len() > 0 {
         // 下拉：vals 是真正写进 .ui 的值，labels 是给人看的中文
         bool absent = ph != ""
