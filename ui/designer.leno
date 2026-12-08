@@ -2397,8 +2397,9 @@ func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
     string rowKey = key
     string rowShown = shown
     var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
+    // ★ 2026-12-08：中文名普遍 4~6 字（如「内容穿透点击」），64px 会挤到控件列 ⇒ 76
     row.add(SDL3.createLabel({text: ui_prop_label(key), font_size: 12.0,
-                              text_color: th.MUTED}), {basis: 64, shrink: 0, align: 3})
+                              text_color: th.MUTED}), {basis: 76, shrink: 0, align: 3})
     var choices = ui_key_choices(key)
     if ui_key_is_color(key) {
         // 色块本身就是按钮：点一下弹框架自带的调色板（SDL3.pickColor，自带常用色板 + RGBA 滑杆）
@@ -2617,7 +2618,11 @@ func _ui_side_refresh(IdeApp app): bool {
                                         else "窗口属性 · " + dirs.basename(p))
     app.sideTree.set_placeholder("")
     app.sideTree.set_items(ui_nodes_tree())
+    // ★ 2026-12-08：运行前会自动保存，保存后也会走这里刷新。表单内容没换 ⇒ 把滚动位置
+    //   原样还回去，别把用户正在看的属性顶回顶部（切标签/手动刷新会先 clear_props，仍是 0）
+    float keepY = app.sideProps.get_scroll_y()
     _ui_form(app, g_sel)
+    app.sideProps.set_scroll(0.0, keepY)
     return true
 }
 
