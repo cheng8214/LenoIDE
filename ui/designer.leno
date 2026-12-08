@@ -113,10 +113,13 @@ func pend_tick(IdeApp app) {
             if dy < 0.0 { dy = 0.0 }
             if dx > g_winW - 8.0 { dx = g_winW - 8.0 }
             if dy > g_winH - 8.0 { dy = g_winH - 8.0 }
-            ui_add(pid, dx, dy)
-            // 新控件直接选中，右栏显示它的属性（省得再去画布上点一下）
+            string nid = ui_add(pid, dx, dy)
+            // 新控件直接选中，右栏显示它的属性（省得再去画布上点一下）。
+            //   按 id 找 —— 挂进锚点容器后，它不一定是 DFS 里的最后一个节点
+            for g_nodes.len() to i {
+                if g_nodes[i].name == nid { g_sel = i; break }
+            }
             if g_nodes.len() > 0 {
-                g_sel = g_nodes.len() - 1
                 g_texDirty = true
                 side.refresh_widget_tree(app)
             }
@@ -216,6 +219,7 @@ func _default_size(string typ): Array[float] {
     if typ == "Slider" { return [200.0, 24.0] }
     if typ == "ProgressBar" { return [200.0, 16.0] }
     if typ == "ImageView" { return [160.0, 120.0] }
+    if typ == "AnchorBox" or typ == "Panel" or typ == "HBox" or typ == "VBox" { return [240.0, 140.0] }
     return [120.0, 32.0]
 }
 
@@ -1132,6 +1136,7 @@ func _hit_handle(float cx, float cy): int {
 // 位置由父级布局决定的控件（x/y/w/h 写回去运行时也不看）
 func _layout_owned(string parentType): bool {
     return parentType == "HBox" or parentType == "VBox" or parentType == "GridLayout"
+        or parentType == "AnchorBox"
 }
 
 func _on_down(IdeApp app, float cx, float cy, int btn) {
@@ -1178,8 +1183,13 @@ func _on_down(IdeApp app, float cx, float cy, int btn) {
         if _layout_owned(nd.parentType) {
             // ★ 2026-12-06：线性/网格布局里子控件的 x/y **运行时根本不看**（位置由 arrange 算）。
             //   以前允许拖 ⇒ 代码里多出 x/y、界面一点不变，等于"设计器骗人"。这里直接拦掉。
-            app.set_status("设计器：" + nd.typ + " 在 " + nd.parentType
-                           + " 里，位置由布局决定 —— 改 spacing/basis，或换到 Panel 里用绝对坐标")
+            // ★ 2026-12-08：锚点容器的子项也一样 —— 位置由 left/top/right/bottom 算。
+            if nd.parentType == "AnchorBox" {
+                app.set_status("设计器：" + nd.typ + " 在锚点容器里，位置由锚点决定 —— 右侧属性页改 左/上/右/下锚点")
+            } else {
+                app.set_status("设计器：" + nd.typ + " 在 " + nd.parentType
+                               + " 里，位置由布局决定 —— 改 spacing/basis，或换到 Panel 里用绝对坐标")
+            }
         } else {
             var p = _to_design(cx, cy)
             g_dragIdx = i
@@ -1250,6 +1260,9 @@ func _ui_save(IdeApp app) {
         var d = g_docs[i]
         if d == null { continue }
         var nd = g_nodes[i]
+        // ★ 2026-12-08：锚点容器里的子项，几何是**算出来的**（left/top/right/bottom）——
+        //   把预览算出来的 x/y/w/h 写回文件会"冻结"锚点布局，锚点就白设了 ✗
+        if nd.parentType == "AnchorBox" { continue }
         d.set("x", _int(nd.x))
         d.set("y", _int(nd.y))
         if d.has("w") or nd.w > 0.0 { d.set("w", _int(nd.w)) }
@@ -1876,7 +1889,40 @@ func _opts_from_json(Dict d): Dict[string, any] {
     return SDL3.ui_opts(d)
 }
 
-func _ui_walk(Array kids, int depth) {
+// 布尔值（.ui 里可能是 bool，也可能被写成 "true" 字符串）
+func _vbool(any v, bool def): bool {
+    if v is bool => b { return b }
+    if v is string => s { return s.to_lower() == "true" }
+    return def
+}
+
+// AnchorBox 子项的几何：**与 sdl_layout.leno 的 AnchorBox.relayout 逐条对齐**
+//   （left/top/right/bottom 是相对父框的偏移，-1 = 不约束；left+right 同时给 ⇒ 宽度拉伸）
+func _anchor_geom(Dict d, float bx, float by, float bw, float bh, float dw, float dh): Array[float] {
+    float cw = dw
+    float ch = dh
+    float l = _vnum(d.get("left", null), -1.0)
+    float t = _vnum(d.get("top", null), -1.0)
+    float r = _vnum(d.get("right", null), -1.0)
+    float b = _vnum(d.get("bottom", null), -1.0)
+    bool cX = _vbool(d.get("centerX", null), false)
+    bool cY = _vbool(d.get("centerY", null), false)
+    float px = bx
+    float py = by
+    if l >= 0.0 and r >= 0.0 { cw = bw - l - r; px = bx + l }
+    eif l >= 0.0 and cX { px = bx + (bw - cw) / 2.0 }
+    eif l >= 0.0 { px = bx + l }
+    eif r >= 0.0 { px = bx + bw - r - cw }
+    eif cX { px = bx + (bw - cw) / 2.0 }
+    if t >= 0.0 and b >= 0.0 { ch = bh - t - b; py = by + t }
+    eif t >= 0.0 and cY { py = by + (bh - ch) / 2.0 }
+    eif t >= 0.0 { py = by + t }
+    eif b >= 0.0 { py = by + bh - b - ch }
+    eif cY { py = by + (bh - ch) / 2.0 }
+    return [px, py, cw, ch]
+}
+
+func _ui_walk(Array kids, int depth, string ptyp, float bx, float by, float bw, float bh) {
     for kids to it {
         if not (it is Dict) { continue }
         Dict d = it as Dict
@@ -1890,6 +1936,11 @@ func _ui_walk(Array kids, int depth) {
             if not d.has("w") { w = 240.0 }
             if not d.has("h") { h = 120.0 }
         }
+        // ★ 2026-12-08：锚点容器的子项按锚点算几何（预览 = 运行时；x/y 会被算出的位置覆盖）
+        if ptyp == "AnchorBox" {
+            var ag = _anchor_geom(d, bx, by, bw, bh, w, h)
+            x = ag[0]; y = ag[1]; w = ag[2]; h = ag[3]
+        }
         var rb = new RBox()
         rb.w = _make_widget(typ, _opts_from_json(d))
         g_rw.add(rb)
@@ -1897,12 +1948,21 @@ func _ui_walk(Array kids, int depth) {
         g_nodes.add(new DNode(line = 0, depth = depth, typ = typ,
                               name = _str(d.get("id", "")),
                               text = _str(d.get("text", "")),
-                              props = _json_props(d), parentType = "",
+                              props = _json_props(d), parentType = ptyp,
                               widx = g_rw.len() - 1,
                               x = x, y = y, w = w, h = h,
                               container = _is_container(typ)))
         var ck = d.get("children", null)
-        if ck is Array { _ui_walk(ck as Array, depth + 1) }
+        if ck is Array {
+            if typ == "AnchorBox" {
+                float padx = _vnum(d.get("pad_x", null), 0.0)
+                float pady = _vnum(d.get("pad_y", null), 0.0)
+                _ui_walk(ck as Array, depth + 1, "AnchorBox",
+                         x + padx, y + pady, w - 2.0 * padx, h - 2.0 * pady)
+            } else {
+                _ui_walk(ck as Array, depth + 1, "", 0.0, 0.0, 0.0, 0.0)
+            }
+        }
     }
 }
 
@@ -1927,7 +1987,7 @@ export func ui_load(string path) {
     g_winBg = _hex(_str(g_uiDoc.get("bg", "")), #FFFFFFFF)
     _apply_palette(g_title, g_winBg)
     var kids = g_uiDoc.get("children", null)
-    if kids is Array { _ui_walk(kids as Array, 0) }
+    if kids is Array { _ui_walk(kids as Array, 0, "", 0.0, 0.0, 0.0, 0.0) }
     g_texDirty = true
 }
 
@@ -1960,21 +2020,22 @@ export func catalog(): Array[Dict] {
     out.add({"id": "card", "label": "卡片", "type": "Card", "group": "容器与布局", "w": 240, "h": 120})
     out.add({"id": "hbox", "label": "水平布局", "type": "HBox", "group": "容器与布局", "w": 240, "h": 80})
     out.add({"id": "vbox", "label": "垂直布局", "type": "VBox", "group": "容器与布局", "w": 240, "h": 120})
+    out.add({"id": "anchor", "label": "锚点容器", "type": "AnchorBox", "group": "容器与布局", "w": 300, "h": 200})
     out.add({"id": "scroll", "label": "滚动区", "type": "ScrollView", "group": "容器与布局", "w": 240, "h": 160})
     out.add({"id": "tabs", "label": "选项卡", "type": "TabControl", "group": "容器与布局", "w": 280, "h": 180})
     return out
 }
 
-// 对外入口：按目录 id 在 (x,y) 新增控件（拖放/菜单/自测都走它）
-export func ui_add(string pid, float x, float y) { _ui_add_widget(pid, x, y) }
+// 对外入口：按目录 id 在 (x,y) 新增控件（拖放/菜单/自测都走它）——返回新节点 id
+export func ui_add(string pid, float x, float y): string { return _ui_add_widget(pid, x, y) }
 
-func _ui_add_widget(string pid, float x, float y) {
-    if g_uiPath == "" { return }
+func _ui_add_widget(string pid, float x, float y): string {
+    if g_uiPath == "" { return "" }
     Dict df = {}
     for catalog() to d2 {
         if _str(d2.get("id", "")) == pid { df = d2 }
     }
-    if df.len() == 0 { return }
+    if df.len() == 0 { return "" }
     Dict[string, any] n = {}
     n.set("id", "ctrl" + _str(g_nodes.len() + 1))
     for ["type", "text", "placeholder", "title"] to k {
@@ -1984,6 +2045,35 @@ func _ui_add_widget(string pid, float x, float y) {
     n.set("y", _int(y))
     n.set("w", _int(_vnum(df.get("w", null), 120.0)))
     n.set("h", _int(_vnum(df.get("h", null), 32.0)))
+    // ★ 2026-12-08：落点在**锚点容器**里 ⇒ 挂进去，并换算成 left/top 锚点。
+    //   否则拖进锚点容器的控件会被挂到窗口顶层（画布上看着在容器里，跑起来却跑出去 ✗）。
+    int host = -1
+    for g_nodes.len() to i {
+        var nd = g_nodes[i]
+        if nd.typ != "AnchorBox" { continue }
+        if x >= nd.x and x <= nd.x + nd.w and y >= nd.y and y <= nd.y + nd.h {
+            if host < 0 or nd.depth >= g_nodes[host].depth { host = i }
+        }
+    }
+    if host >= 0 and g_docs[host] != null {
+        var hd = g_docs[host]
+        var hn = g_nodes[host]
+        float hx = hn.x + _vnum(hd.get("pad_x", null), 0.0)
+        float hy = hn.y + _vnum(hd.get("pad_y", null), 0.0)
+        n.set("left", _int(x - hx))
+        n.set("top", _int(y - hy))
+        // ⚠ children 是**拷贝**（同下面的老坑）—— 取出来、加完再 set 回去
+        Array hostKids = []
+        var hk = hd.get("children", null)
+        if hk is Array {
+            for hk as Array to e { hostKids.add(e) }
+        }
+        hostKids.add(n)
+        hd.set("children", hostKids)
+        files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+        ui_load(g_uiPath)
+        return _str(n.get("id", ""))
+    }
     // ⚠ 不能直接改 `g_uiDoc.get("children") as Array` 的结果 —— 那是一次**拷贝**，
     //   改了内存里的副本、回写时序列化的还是旧 dict（实测：插入后文件里没多出来）
     Array kids = []
@@ -1997,6 +2087,7 @@ func _ui_add_widget(string pid, float x, float y) {
     //   再写盘写回的就是旧内容（实测：拖进去的控件一个都没落盘）
     files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
     ui_load(g_uiPath)
+    return _str(n.get("id", ""))
 }
 
 // 设计页绘制：和底部设计器同一套（网格/仿画容器/真控件/选框），只是数据来自 .ui
@@ -2066,6 +2157,12 @@ func ui_prop_label(string key): string {
     if key == "tip" { return "悬停提示" }
     if key == "wrap" { return "自动换行" }
     if key == "align" { return "对齐" }
+    if key == "left" { return "左锚" }
+    if key == "top" { return "上锚" }
+    if key == "right" { return "右锚" }
+    if key == "bottom" { return "下锚" }
+    if key == "centerX" { return "水平居中" }
+    if key == "centerY" { return "垂直居中" }
     if key == "min" { return "最小值" }
     if key == "max" { return "最大值" }
     if key == "value" { return "当前值" }
@@ -2195,6 +2292,9 @@ func ui_allowed_keys(string typ): Array[string] {
         return ["x", "y", "w", "h", "title", "subtitle", "title_size", "subtitle_size",
                 "bg_color", "border_color", "radius", "image_path", "image_h"]
     }
+    if typ == "AnchorBox" {
+        return ["x", "y", "w", "h", "pad_x", "pad_y", "visible", "enabled"]
+    }
     if typ == "HBox" or typ == "VBox" {
         return ["x", "y", "w", "h", "spacing", "pad_x", "pad_y", "visible", "bg_color"]
     }
@@ -2218,7 +2318,8 @@ func ui_key_is_num(string k): bool {
          "alpha", "gap", "pad", "title_pad", "image_h", "title_size",
          "subtitle_size", "border_alpha", "max_w", "image_mode", "image_size",
          "tab_radius", "anim_speed", "dir",
-         "cursor", "hover_shift", "wrap_w", "truncate"] to n {
+         "cursor", "hover_shift", "wrap_w", "truncate",
+         "left", "top", "right", "bottom"] to n {
         if k == n { return true }
     }
     return false
@@ -2231,7 +2332,8 @@ func ui_key_is_bool(string k): bool {
          "readonly", "password", "underline", "underline_hover", "visited",
          "closable", "tab_fill", "show_text", "show_value", "show_arrow",
          "vertical", "int_mode", "fit_w", "fit_h", "bar_auto_hide", "border",
-         "shadow", "clip", "on", "anim", "upscale", "scroll_always"] to b {
+         "shadow", "clip", "on", "anim", "upscale", "scroll_always",
+         "centerX", "centerY"] to b {
         if k == b { return true }
     }
     return false
@@ -2252,6 +2354,10 @@ func ui_key_choices(string k): Array[string] {
     if k == "align" { return ["0", "1", "2", "3"] }
     if k == "truncate" { return ["0", "1", "2"] }
     if k == "style" { return ["", "primary", "danger", "success", "warning", "dark"] }
+    // SystemCursor（sdl_core.leno）：-1 = 不改（Label 默认），0..11 见 SDL 枚举
+    if k == "cursor" {
+        return ["-1", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"]
+    }
     if k == "image_mode" { return ["0", "1", "2"] }
     if k == "dir" { return ["0", "1"] }
     if k == "mode" { return ["idle", "sweep", "value"] }
@@ -2279,6 +2385,21 @@ func ui_choice_label(string k, string v): string {
         if v == "0" { return "0 不截断" }
         if v == "1" { return "1 省略号" }
         return "2 滚动"
+    }
+    if k == "cursor" {
+        if v == "-1" { return "不改（-1）" }
+        if v == "0" { return "默认箭头" }
+        if v == "1" { return "文本 I" }
+        if v == "2" { return "等待" }
+        if v == "3" { return "十字" }
+        if v == "4" { return "进度" }
+        if v == "5" { return "左上右下缩放" }
+        if v == "6" { return "右上左下缩放" }
+        if v == "7" { return "水平缩放" }
+        if v == "8" { return "垂直缩放" }
+        if v == "9" { return "移动" }
+        if v == "10" { return "禁止" }
+        return "手型"
     }
     if k == "style" {
         if v == "" { return "默认（无样式）" }
@@ -2591,13 +2712,29 @@ func _ui_form(IdeApp app, int idx) {
     }), {basis: 16, shrink: 0, align: 3})
 
     // 几何四项排最前（最常改），其余按键表顺序
+    //   ★ 2026-12-08：锚点容器里的子项**不显示 X/Y**（位置由锚点算，改了也不生效 ⇒ 别骗人）
+    bool anchorKid = idx >= 0 and idx < g_nodes.len() and g_nodes[idx].parentType == "AnchorBox"
     for ["x", "y", "w", "h"] to g {
+        if anchorKid and (g == "x" or g == "y") { continue }
         if _ui_in(all, g) { _ui_row(app, idx, g, _ui_cur(idx, g), "") }
     }
     for all to k {
         if k == "x" or k == "y" or k == "w" or k == "h" { continue }
         bool has = _ui_has_key(idx, k)
         _ui_row(app, idx, k, _ui_cur(idx, k), if has then "" else ui_key_default(k))
+    }
+    // ★ 2026-12-08：锚点容器（AnchorBox）里的子项再补一组**锚点定位**键。
+    //   它们是 add() 的布局参数（不在控件 @optkeys 里），但 .ui 里写在节点自己身上，
+    //   sdl_ui 会转给 AnchorBox.add ✓；left+right 同时给 = 宽度随容器拉伸（窗口缩放跟随）。
+    if idx >= 0 and idx < g_nodes.len() and g_nodes[idx].parentType == "AnchorBox" {
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "锚点（-1/默认=不约束，左+右同时给=拉伸）", font_size: 11.0, text_color: th.DIM
+        }), {basis: 16, shrink: 0, align: 3})
+        for ["left", "top", "right", "bottom", "centerX", "centerY"] to ak {
+            if _ui_in(all, ak) { continue }
+            bool hasA = _ui_has_key(idx, ak)
+            _ui_row(app, idx, ak, _ui_cur(idx, ak), if hasA then "" else ui_key_default(ak))
+        }
     }
     app.sideProps.set_scroll(0.0, 0.0)
 }
