@@ -1027,6 +1027,10 @@ func _draw(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
                    g_ox, g_oy - 17.0, th.MUTED)
     }
 
+    // 窗口投影：画布底比窗口深一档，再压一层淡影，边界更清楚
+    r.setColor(#00000012)
+    r.fillRoundedRect(g_ox + 3.0, g_oy + 5.0, ww, wh, 8.0)
+
     // ---- 工具箱拖放：幽灵跟随指针，松手落在预览里就插入 ----
     if g_pendId != "" {
         var[float, float](mpx, mpy) = SDL3.currentMousePos()
@@ -1083,6 +1087,14 @@ func _hit(float cx, float cy): int {
         }
     }
     return -1
+}
+
+// 点画布空白处 / 窗口空白处 ⇒ 右栏显示窗口属性
+func _show_window_props(IdeApp app) {
+    g_sel = -1
+    side.refresh_widget_tree(app)
+    app.set_status("窗口 " + g_title + "  " + _str(_int(g_winW))
+                   + " × " + _str(_int(g_winH)))
 }
 
 func _show_selected(IdeApp app) {
@@ -1220,6 +1232,12 @@ func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
     g_lastDownMs = times.ms()
     g_lastDrag = false
     g_sel = i
+    if i < 0 and g_uiMode {
+        _show_window_props(app)
+        _update_cursor(cv, cx, cy)
+        SDL3.requestRedraw()
+        return
+    }
     if i >= 0 {
         _show_selected(app)
         var nd = g_nodes[i]
@@ -1904,7 +1922,7 @@ export func build_designer(IdeApp app): VBox {
     bar.add(rf, {basis: 26, shrink: 0, align: 3})
     page.add(bar, {basis: 30, shrink: 0, align: 3})
 
-    var canvas = SDL3.createCanvas({bg_color: th.BG_PANEL, border: false,
+    var canvas = SDL3.createCanvas({bg_color: th.BG_DESIGNER, border: false,
                                     cursor: SystemCursor.DEFAULT})
     canvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
         _draw(app, r, ox, oy, cw, ch)
@@ -2173,6 +2191,9 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
                    + "    " + dirs.basename(g_uiPath),
                    g_ox, g_oy - 17.0, th.MUTED)
     }
+    // 窗口投影（与底部设计器同款）
+    r.setColor(#00000012)
+    r.fillRoundedRect(g_ox + 3.0, g_oy + 5.0, ww, wh, 8.0)
     // 拖放的"记录指针 / 松手落点"都在 pend_tick()（16ms 轮询）里做 ——
     //   绘制只在有帧时跑，拖拽期间可能根本没有帧（幽灵卡住、松手不生效，用户实测）。
     bool tex = _render_offscreen(r)
@@ -2808,7 +2829,7 @@ export func build_ui_page(IdeApp app, string path): VBox {
     bar.add(sv, {basis: 26, shrink: 0, align: 3})
     page.add(bar, {basis: 30, shrink: 0, align: 3})
 
-    var canvas = SDL3.createCanvas({bg_color: th.BG_PANEL, border: false,
+    var canvas = SDL3.createCanvas({bg_color: th.BG_DESIGNER, border: false,
                                     cursor: SystemCursor.DEFAULT})
     canvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
         _draw_ui(app, r, ox, oy, cw, ch)

@@ -7,6 +7,7 @@ import dirs
 export const BG          = #FFFFFFFF      // 窗口底 / 编辑区
 export const BG_PANEL    = #F7F8FAFF      // 侧栏 / 面板
 export const BG_PANEL2   = #EFF1F5FF      // 按钮底 / hover
+export const BG_DESIGNER = #E4E8EFFF      // 设计器画布底（比窗口白底深一档，区分画布与窗口）
 export const BG_INPUT    = #FFFFFFFF      // 输入框 / 控制台
 export const BG_CODE     = #FFFFFFFF      // 代码区
 export const BG_TITLE    = #F5F6F8FF      // 标题栏
