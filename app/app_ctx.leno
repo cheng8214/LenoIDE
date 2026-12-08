@@ -64,6 +64,7 @@ export struct IdeApp {
 
     func set_status(string msg) {
         statusInfo.set_text(msg)
+        statusInfo.set_tip(msg)   // 窄窗口被压缩时，悬停仍能看到完整消息 ✓
     }
 }
 
