@@ -25,11 +25,11 @@ export func build_title(IdeApp app) {
         hover_color: #E5E5E5FF,
         close_hover_color: #E81123FF,
         sep_color: th.LINE,
-        action_gap: 36.0,
+        action_gap: 280.0,
         // ★ 2026-12-08：标题栏右侧（窗口按钮内侧）加一个「运行工程」按钮 ——
         //   用户："在这里添加运行按钮，不用去菜单里点击运行"
         actions: [
-            {id: "run_project", icon: th.icon_path("run"), tip: "运行工程（F5 运行当前文件）"}
+            {id: "run_project", icon: "run", tip: "运行工程（F5 运行当前文件）"}
         ]
     })
     app.title.on_action(func(string id) {
