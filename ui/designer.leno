@@ -2125,428 +2125,91 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
 //   "当前标签不是文本文件"。用户："这里 ui 文件窗口是没有控件树的，改成窗口属性、按钮属性配置"。
 // 现在：整棵 .ui 文档结构进控件树（窗口 + 各控件），下面表单直接改 .ui JSON 并写盘。
 func ui_prop_label(string key): string {
-    if key == "title" { return "标题" }
-    if key == "w" { return "宽" }
-    if key == "h" { return "高" }
-    if key == "bg" { return "背景色" }
-    if key == "bg_color" { return "背景色" }
-    if key == "x" { return "X" }
-    if key == "y" { return "Y" }
-    if key == "text" { return "文本" }
-    if key == "style" { return "风格" }
-    if key == "placeholder" { return "占位" }
-    if key == "font_size" { return "字号" }
-    if key == "font_path" { return "字体文件" }
-    if key == "font_style" { return "字形" }
-    if key == "cursor" { return "光标" }
-    if key == "hover_shift" { return "悬停位移" }
-    if key == "align_box" { return "对齐基准" }
-    if key == "wrap_w" { return "折行宽" }
-    if key == "scroll_always" { return "常滚动" }
-    if key == "text_color" { return "文字色" }
-    if key == "border_color" { return "边框色" }
-    if key == "radius" { return "圆角" }
-    if key == "spacing" { return "间距" }
-    if key == "pad_x" { return "内边距X" }
-    if key == "pad_y" { return "内边距Y" }
-    if key == "hover_color" { return "悬停色" }
-    if key == "image_path" { return "图片路径" }
-    if key == "image_size" { return "图标尺寸" }
-    if key == "visible" { return "可见" }
-    if key == "enabled" { return "启用" }
-    if key == "tip" { return "悬停提示" }
-    if key == "wrap" { return "自动换行" }
-    if key == "align" { return "对齐" }
+    // ★ 2026-12-08：中文名来自 sdl_schema（单一来源）；锚点等布局键不在控件 spec 里，兜底
+    string l = SDL3.schema_label(key)
+    if l != key { return l }
     if key == "left" { return "左锚" }
     if key == "top" { return "上锚" }
     if key == "right" { return "右锚" }
     if key == "bottom" { return "下锚" }
     if key == "centerX" { return "水平居中" }
     if key == "centerY" { return "垂直居中" }
-    if key == "min" { return "最小值" }
-    if key == "max" { return "最大值" }
-    if key == "value" { return "当前值" }
-    if key == "step" { return "步长" }
-    if key == "item_h" { return "行高" }
-    if key == "bar_w" { return "滚动条宽" }
-    if key == "tab_h" { return "页签高" }
-    if key == "active" { return "选中页" }
-    if key == "active_color" { return "激活色" }
-    if key == "tab_color" { return "页签底色" }
-    if key == "underline" { return "下划线" }
-    if key == "closable" { return "可关闭" }
-    if key == "shadow" { return "阴影" }
-    if key == "border" { return "边框" }
-    if key == "url" { return "链接" }
-    if key == "subtitle" { return "副标题" }
-    if key == "group" { return "分组" }
-    if key == "max_w" { return "最大宽" }
-    if key == "truncate" { return "截断" }
-    if key == "checked" { return "选中" }
-    if key == "on" { return "开启" }
-    if key == "image_mode" { return "图片模式" }
-    if key == "alpha" { return "透明度" }
-    if key == "show_text" { return "显示文字" }
-    if key == "show_value" { return "显示数值" }
-    if key == "show_arrow" { return "显示箭头" }
-    if key == "bar_auto_hide" { return "滚动条自动隐藏" }
-    if key == "fit_w" { return "宽度跟随" }
-    if key == "fit_h" { return "高度跟随" }
-    if key == "sel_color" { return "选中色" }
-    if key == "tab_radius" { return "页签圆角" }
-    if key == "border_alpha" { return "边框透明度" }
-    if key == "title_pad" { return "标题内边距" }
-    if key == "image_h" { return "图片高" }
-    if key == "title_size" { return "标题字号" }
-    if key == "subtitle_size" { return "副标题字号" }
-    if key == "thickness" { return "线宽" }
-    if key == "margin" { return "边距" }
-    if key == "color" { return "颜色" }
     return key
 }
 
-// 每种控件在 .ui 里**能写**的标量键（键名逐一对照 SDL3.leno 各 createXxx 的 @optkeys）。
-// 数组键（items / tabs / col_widths …）不在表里 —— 一个输入框塞不下，等专门的列表编辑器；
-// 也不收只能写代码的键（text_fn / on_click 之类）。
+// 该类型在属性页里能写的键：scope=widget/size/both（layout/data/meta 不进面板）
 func ui_allowed_keys(string typ): Array[string] {
-    if typ == "Window" { return ["title", "w", "h", "bg"] }
-    if typ == "Button" {
-        return ["text", "style", "x", "y", "w", "h", "font_size", "font_path", "text_color",
-                "bg_color", "hover_color", "border_color", "radius", "align",
-                "visible", "enabled", "tip", "image_path", "image_size", "shadow", "border"]
+    Array[string] out = []
+    for SDL3.schema_keys(typ) to k {
+        string sc = SDL3.schema_scope(typ, k)
+        if sc == "widget" or sc == "size" or sc == "both" { out.add(k) }
     }
-    if typ == "Label" {
-        // ★ 2026-12-08：按框架 createLabel 的 @optkeys **全量**列出（原来只列了一部分，
-        //   手写能用的 font_path/font_style/hover_color/cursor/hover_shift/wrap_w/
-        //   scroll_always/enabled/align_box 在面板里都没有 ⇒ 用户："比手写少好多"）
-        return ["text", "x", "y", "w", "h", "font_size", "font_path", "font_style",
-                "text_color", "hover_color", "cursor", "hover_shift", "align", "align_box",
-                "wrap", "wrap_w", "max_w", "tip", "truncate", "scroll_always",
-                "visible", "enabled"]
-    }
-    if typ == "Edit" {
-        return ["text", "placeholder", "x", "y", "w", "h", "font_size", "font_path",
-                "text_color", "bg_color", "border_color", "radius", "pad_x", "multiline",
-                "readonly", "password", "placeholder_color", "tip", "visible"]
-    }
-    if typ == "CheckBox" {
-        return ["text", "x", "y", "font_size", "font_path", "text_color", "checked",
-                "checked_color", "unchecked_color", "border_color", "gap", "tip", "visible", "enabled"]
-    }
-    if typ == "RadioButton" {
-        return ["text", "x", "y", "font_size", "font_path", "text_color", "checked",
-                "checked_color", "unchecked_color", "group", "tip"]
-    }
-    if typ == "Toggle" {
-        return ["text", "x", "y", "w", "h", "font_size", "font_path", "text_color", "on",
-                "on_color", "off_color", "anim_speed", "tip"]
-    }
-    if typ == "LinkButton" {
-        return ["text", "url", "color", "hover_color", "font_size", "font_path",
-                "underline", "underline_hover", "visited", "x", "y"]
-    }
-    if typ == "ComboBox" {
-        return ["x", "y", "w", "h", "font_size", "font_path", "text_color", "bg_color",
-                "border_color", "radius", "placeholder", "item_h", "pad_x",
-                "show_arrow", "visible"]
-    }
-    if typ == "ListBox" {
-        return ["x", "y", "w", "h", "item_h", "font_size", "font_path", "text_color",
-                "bg_color", "sel_color", "hover_color", "border_color", "radius", "visible"]
-    }
-    if typ == "Slider" {
-        return ["x", "y", "w", "h", "min", "max", "value", "step", "vertical",
-                "font_size", "font_path", "show_value", "track_color", "fill_color",
-                "thumb_color", "text_color"]
-    }
-    if typ == "ProgressBar" {
-        return ["x", "y", "w", "h", "min", "max", "value", "step", "show_text",
-                "font_size", "font_path", "track_color", "fill_color", "text_color"]
-    }
-    if typ == "SpinBox" {
-        return ["x", "y", "w", "h", "min", "max", "step", "value", "int_mode",
-                "decimals", "placeholder", "font_size"]
-    }
-    if typ == "Separator" {
-        return ["x", "y", "w", "h", "color", "thickness", "dir", "margin"]
-    }
-    if typ == "ImageView" {
-        return ["x", "y", "w", "h", "image_path", "image_mode", "radius", "bg_color",
-                "border_color", "border", "alpha", "upscale", "tip"]
-    }
-    if typ == "Canvas" {
-        return ["x", "y", "w", "h", "bg_color", "border_color", "border", "radius",
-                "clip", "pad"]
-    }
-    if typ == "RingProgress" {
-        return ["x", "y", "size", "value", "thickness", "font_size", "font_path",
-                "track_color", "fill_color", "text_color", "bg_color", "show_text"]
-    }
-    if typ == "Panel" {
-        return ["x", "y", "w", "h", "bg_color", "border_color", "border", "radius", "clip"]
-    }
-    if typ == "GroupBox" {
-        return ["x", "y", "w", "h", "title", "title_color", "title_pad", "bg_color",
-                "border_color", "font_size", "font_path", "radius"]
-    }
-    if typ == "Card" {
-        return ["x", "y", "w", "h", "title", "subtitle", "title_size", "subtitle_size",
-                "bg_color", "border_color", "radius", "image_path", "image_h"]
-    }
-    if typ == "AnchorBox" {
-        return ["x", "y", "w", "h", "pad_x", "pad_y", "visible", "enabled"]
-    }
-    if typ == "HBox" or typ == "VBox" {
-        return ["x", "y", "w", "h", "spacing", "pad_x", "pad_y", "visible", "bg_color"]
-    }
-    if typ == "ScrollView" {
-        return ["x", "y", "w", "h", "bg_color", "border", "border_color", "radius",
-                "bar_w", "fit_w", "fit_h", "bar_auto_hide"]
-    }
-    if typ == "TabControl" {
-        return ["x", "y", "w", "h", "active", "font_size", "font_path", "tab_h", "tab_color",
-                "active_color", "text_color", "active_text_color", "bar_color",
-                "underline", "tab_radius", "closable"]
-    }
-    return ["x", "y", "w", "h", "visible"]
+    if out.len() == 0 { return ["x", "y", "w", "h", "visible"] }   // 未进 schema 的第三方控件保底
+    return out
 }
 
-// 键的类型分类：决定写进 .ui 的是数字 / 布尔 / 字符串
 func ui_key_is_num(string k): bool {
-    for ["x", "y", "w", "h", "font_size", "font_style", "radius", "spacing",
-         "pad_x", "pad_y", "align", "min", "max", "value", "step", "decimals",
-         "item_h", "bar_w", "tab_h", "active", "thickness", "margin", "size",
-         "alpha", "gap", "pad", "title_pad", "image_h", "title_size",
-         "subtitle_size", "border_alpha", "max_w", "image_mode", "image_size",
-         "tab_radius", "anim_speed", "dir",
-         "cursor", "hover_shift", "wrap_w", "truncate",
-         "left", "top", "right", "bottom"] to n {
-        if k == n { return true }
-    }
-    return false
+    if k == "left" or k == "top" or k == "right" or k == "bottom" { return true }
+    string kd = SDL3.schema_kind(k)
+    return kd == "int" or kd == "float"
 }
-
 func ui_key_is_bool(string k): bool {
-    // ⚠ truncate 是 0/1/2 的枚举（TRUNCATE_NONE/ELLIPSIS/SCROLL），**不是布尔** ——
-    //   原来错收在这里 ⇒ 面板给 false/true，写进 .ui 还真的写成 bool（运行时读不到 ✗）
-    for ["visible", "enabled", "wrap", "align_box", "checked", "multiline",
-         "readonly", "password", "underline", "underline_hover", "visited",
-         "closable", "tab_fill", "show_text", "show_value", "show_arrow",
-         "vertical", "int_mode", "fit_w", "fit_h", "bar_auto_hide", "border",
-         "shadow", "clip", "on", "anim", "upscale", "scroll_always",
-         "centerX", "centerY"] to b {
-        if k == b { return true }
-    }
-    return false
+    if k == "centerX" or k == "centerY" { return true }
+    return SDL3.schema_kind(k) == "bool"
 }
-
-// 该属性的**固定取值**（空数组 = 自由输入，用输入框；否则用下拉框）
-// 取值全部对照框架源码，不靠自己编：
-//   · 布尔键           → false / true
-//   · align            → sdl_layout.leno 注释：0=start 1=center 2=end 3=stretch
-//   · style（按钮样式）→ sdl_button.leno 的 apply_type：primary/danger/success/warning/dark
-//   · image_mode       → sdl_imageview.leno 的 MODE_*：0 完整 / 1 拉伸 / 2 覆盖
-//   · dir（分隔线）    → sdl_separator.leno：HORIZONTAL=0 / VERTICAL=1
-//   · mode（环形进度） → sdl_ring.leno：idle / sweep / value
-//   · font_style       → TTF_SetFontStyle 位掩码：1 粗体、2 斜体（3 = 粗+斜）
+// 固定取值（空数组 = 自由输入）：来自 schema；布尔给 false/true
 func ui_key_choices(string k): Array[string] {
-    if k == "align_box" { return ["false", "true"] }
-    if ui_key_is_bool(k) { return ["false", "true"] }
-    if k == "align" { return ["0", "1", "2", "3"] }
-    if k == "truncate" { return ["0", "1", "2"] }
-    if k == "style" { return ["", "primary", "danger", "success", "warning", "dark"] }
-    // SystemCursor（sdl_core.leno）：-1 = 不改（Label 默认），0..11 见 SDL 枚举
-    if k == "cursor" {
-        return ["-1", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"]
-    }
-    if k == "image_mode" { return ["0", "1", "2"] }
-    if k == "dir" { return ["0", "1"] }
-    if k == "mode" { return ["idle", "sweep", "value"] }
-    if k == "font_style" { return ["0", "1", "2", "3"] }
-    return []
+    if k == "centerX" or k == "centerY" { return ["false", "true"] }
+    if SDL3.schema_kind(k) == "bool" { return ["false", "true"] }
+    return SDL3.schema_choices(k)
 }
-
-// 下拉里显示的中文（值本身也要可见 —— 写进 JSON 的就是它）
+// 下拉项的中文：枚举值直接取 schema 的 labels；align_box / 锚点开关单独说明
 func ui_choice_label(string k, string v): string {
-    if ui_key_is_bool(k) {
-        if v == "true" { return "true（是）" }
-        return "false（否）"
-    }
-    if k == "align" {
-        if v == "0" { return "0 起始" }
-        if v == "1" { return "1 居中" }
-        if v == "2" { return "2 末尾" }
-        return "3 撑满"
-    }
     if k == "align_box" {
         if v == "false" { return "x 锚点（手写同款）" }
         return "框内（.ui 默认）"
     }
-    if k == "truncate" {
-        if v == "0" { return "0 不截断" }
-        if v == "1" { return "1 省略号" }
-        return "2 滚动"
+    if k == "centerX" or k == "centerY" {
+        return if v == "true" then "是" else "否"
     }
-    if k == "cursor" {
-        if v == "-1" { return "不改（-1）" }
-        if v == "0" { return "默认箭头" }
-        if v == "1" { return "文本 I" }
-        if v == "2" { return "等待" }
-        if v == "3" { return "十字" }
-        if v == "4" { return "进度" }
-        if v == "5" { return "左上右下缩放" }
-        if v == "6" { return "右上左下缩放" }
-        if v == "7" { return "水平缩放" }
-        if v == "8" { return "垂直缩放" }
-        if v == "9" { return "移动" }
-        if v == "10" { return "禁止" }
-        return "手型"
-    }
-    if k == "style" {
-        if v == "" { return "默认（无样式）" }
-        return v
-    }
-    if k == "image_mode" {
-        if v == "0" { return "0 完整显示" }
-        if v == "1" { return "1 拉伸填满" }
-        return "2 覆盖填满"
-    }
-    if k == "dir" {
-        if v == "0" { return "0 水平" }
-        return "1 垂直"
-    }
-    if k == "mode" {
-        if v == "idle" { return "idle 静止" }
-        if v == "sweep" { return "sweep 扫动" }
-        return "value 进度"
-    }
-    if k == "font_style" {
-        if v == "0" { return "0 正常" }
-        if v == "1" { return "1 粗体" }
-        if v == "2" { return "2 斜体" }
-        return "3 粗 + 斜"
+    var ch = SDL3.schema_choices(k)
+    var lb = SDL3.schema_choice_labels(k)
+    for ch.len() to i { if ch[i] == v { return lb[i] } }
+    if SDL3.schema_kind(k) == "bool" {
+        return if v == "true" then "true（是）" else "false（否）"
     }
     return v
 }
 
-// ==================== 属性默认值（★ 2026-12-08）====================
-// 用户："所有默认都改成显示，而不是默认，我咋知道默认是啥" ⇒ 灰字直接写**实际默认值**。
-// 数值/布尔/枚举逐个对照框架源码（各 sdl_*.leno 的 set() 里 `opts.get(k, 默认)`）；
-// 颜色由主题驱动 ⇒ 显示对应主题色的十六进制（当前预览的明/暗）。
+// ==================== 属性默认值（★ 2026-12-08：来自 sdl_schema）====================
+// 数值/布尔/枚举/中文名不再手写；框架源码改默认值后重跑生成脚本即可。
+// 颜色由主题驱动 ⇒ 显示当前预览主题的十六进制。
 func ui_default(string typ, string k): string {
-    // ---- 窗口（.ui 顶层，sdl_ui 的 doc.get 口径）----
-    if typ == "Window" {
-        if k == "title" { return "窗口" }
-        if k == "bg" { return "#FFFFFF" }
-        if k == "w" { return "800" }
-        if k == "h" { return "600" }
-    }
-    // ---- 几何 ----
-    if k == "x" or k == "y" { return "0" }
-    if k == "w" or k == "h" {
-        var s = _default_size(typ)
-        return _str(_int(if k == "w" then s[0] else s[1]))
-    }
-    // ---- 文字/字体 ----
-    if k == "font_size" {
-        if typ == "GroupBox" { return "14" }
-        if typ == "RingProgress" { return "18" }
-        return "15"
-    }
-    if k == "font_style" { return "0 正常" }
-    if k == "font_path" { return "（自动匹配）" }
-    if k == "align" { return "0 起始" }
-    if k == "text" or k == "title" or k == "subtitle" or k == "placeholder"
-       or k == "url" or k == "tip" {
-        if typ == "LinkButton" and k == "text" { return "Link" }
-        if typ == "GroupBox" and k == "title" { return "Group" }
-        return "（空）"
-    }
-    if k == "group" { return "default" }
-    // ---- 状态 ----
-    if k == "visible" or k == "enabled" { return "true" }
-    if k == "align_box" { return "true（框内，.ui 自动）" }
-    if k == "wrap" or k == "scroll_always" or k == "checked" or k == "on"
-       or k == "multiline" or k == "readonly" or k == "password"
-       or k == "underline_hover" or k == "visited" or k == "closable"
-       or k == "vertical" or k == "int_mode" or k == "fit_w" or k == "fit_h"
-       or k == "centerX" or k == "centerY" { return "false" }
-    if k == "underline" { return "true" }
-    if k == "border" {
-        if typ == "ImageView" or typ == "Card" { return "false" }
-        return "true"
-    }
-    if k == "shadow" { return "true" }
-    if k == "clip" {
-        if typ == "HBox" or typ == "VBox" { return "false" }
-        return "true"
-    }
-    if k == "bar_auto_hide" {
-        if typ == "ComboBox" { return "false" }
-        return "true"
-    }
-    if k == "show_text" or k == "show_value" or k == "show_arrow" or k == "upscale" { return "true" }
-    // ---- 数值 ----
-    if k == "wrap_w" or k == "max_w" or k == "margin" or k == "pad"
-       or k == "image_h" or k == "hover_shift" { return "0" }
-    if k == "truncate" { return "0 不截断" }
-    if k == "cursor" {
-        if typ == "Label" or typ == "ImageView" { return "-1（不改）" }
-        if typ == "Canvas" { return "3（十字）" }
-        return "11（手型）"
-    }
-    if k == "radius" {
-        if typ == "Button" or typ == "ComboBox" { return "6" }
-        if typ == "Edit" { return "5" }
-        if typ == "Panel" or typ == "GroupBox" or typ == "ScrollView" { return "8" }
-        if typ == "Card" { return "10" }
-        return "0"
-    }
-    if k == "pad_x" {
-        if typ == "Edit" { return "8" }
-        if typ == "ComboBox" { return "4" }
-        if typ == "HBox" or typ == "VBox" { return "8" }
-        return "0"
-    }
-    if k == "pad_y" {
-        if typ == "HBox" or typ == "VBox" { return "8" }
-        return "0"
-    }
-    if k == "spacing" { return "6" }
-    if k == "min" { return "0" }
-    if k == "max" { return "100" }
-    if k == "value" { return "0" }
-    if k == "step" { return if typ == "SpinBox" then "1" else "0" }
-    if k == "item_h" { return "24" }
-    if k == "bar_w" { return "12" }
-    if k == "tab_h" { return "32" }
-    if k == "thickness" { return if typ == "RingProgress" then "16" else "1" }
-    if k == "size" { return "220" }
-    if k == "alpha" { return if typ == "Separator" then "200" else "255" }
-    if k == "gap" { return "8" }
-    if k == "title_pad" { return "8" }
-    if k == "title_size" { return "14" }
-    if k == "subtitle_size" { return "12" }
-    if k == "border_alpha" { return if typ == "Panel" then "220" else "200" }
-    if k == "image_mode" { return "0 完整显示" }
-    if k == "image_size" {
-        if typ == "ComboBox" { return "16" }
-        return "0"
-    }
-    if k == "tab_radius" { return "8" }
-    if k == "anim_speed" {
-        if typ == "RingProgress" { return "6" }
-        return "12"
-    }
-    if k == "dir" { return "0 水平" }
-    if k == "active" { return "0" }
     if k == "left" or k == "top" or k == "right" or k == "bottom" { return "-1（不约束）" }
-    // ---- 颜色（主题驱动）----
-    if ui_key_is_color(k) { return _theme_default_color(k) }
-    return ui_key_default(k)
+    if k == "centerX" or k == "centerY" { return "false" }
+    string kind = SDL3.schema_typed_kind(typ, k)
+    if kind == "" { return "（空）" }
+    if kind == "color" { return _theme_default_color(k) }
+    string d = SDL3.schema_def(typ, k)
+    if kind == "bool" {
+        // .ui 里 Label 不写 align_box 时 sdl_ui 会自动按"框内"处理
+        if k == "align_box" { return "true（框内，.ui 自动）" }
+        return if d == "" then "false" else d
+    }
+    if kind == "int" or kind == "float" {
+        if d == "" { return "0" }
+        var ch = SDL3.schema_choices(k)
+        var lb = SDL3.schema_choice_labels(k)
+        for ch.len() to i { if ch[i] == d { return lb[i] } }
+        return d
+    }
+    if kind == "string" {
+        if k == "font_path" { return "（自动匹配）" }
+        return if d == "" then "（空）" else d
+    }
+    return "（空）"
 }
 
-// 颜色键的默认值：框架控件默认取主题色 ⇒ 显示**当前预览主题**的十六进制
 func _theme_default_color(string k): string {
     var t = SDL3.lightTheme()
     if pDark { t = SDL3.darkTheme() }
@@ -2565,12 +2228,9 @@ func _theme_default_color(string k): string {
 
 // 未知键的兜底（字符串给个例子、颜色给主题强调色）
 func ui_key_default(string k): string {
-    if k == "style" { return "primary" }
-    if ui_key_is_color(k) { return "#2F6FED" }
     return "（空）"
 }
 
-// 某个节点（-1 = 窗口）是否已经写了这个键
 func _ui_has_key(int idx, string k): bool {
     if idx < 0 { return g_uiDoc.has(k) }
     if idx >= g_docs.len() { return false }
