@@ -105,6 +105,19 @@ def i_run():
     line(b, 18, 12, 37, 24); line(b, 37, 24, 18, 36); line(b, 18, 36, 18, 12)
     return b
 
+def i_run_bar():
+    # ★ 2026-12-08：标题栏用**实心**播放三角（48 画布，同 INK 色）——
+    #   描边版缩到 18px 在浅色标题栏上太淡（用户实测"不明显"）；实心块小尺寸下更清楚 ✓
+    b = blank()
+    x0 = 15
+    for y in range(9, 40):
+        if y <= 24:
+            xr = x0 + (39 - x0) * (y - 9) / 15.0
+        else:
+            xr = x0 + (39 - x0) * (39 - y) / 15.0
+        line(b, x0, y, xr, y, 1.4)
+    return b
+
 def i_build():
     b = blank()
     line(b, 24, 7, 41, 15); line(b, 41, 15, 41, 33); line(b, 41, 33, 24, 41)
@@ -440,7 +453,7 @@ def i_refresh():
 
 print('生成 LenoIDE 图标到', os.path.abspath(OUT))
 icons = [('new', i_new), ('open', i_open), ('save', i_save), ('undo', i_undo),
-         ('run', i_run), ('build', i_build), ('search', i_search), ('git', i_git),
+         ('run', i_run), ('run_bar', i_run_bar), ('build', i_build), ('search', i_search), ('git', i_git),
          ('ext', i_ext), ('ai', i_ai), ('file', i_file), ('home', i_home),
          ('code', i_code), ('terminal', i_terminal), ('debug', i_debug),
          ('redo', i_redo), ('copy', i_copy), ('paste', i_paste),
