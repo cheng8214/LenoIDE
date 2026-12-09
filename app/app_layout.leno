@@ -61,6 +61,8 @@ export func build(IdeApp app) {
     editor.on_tab_changed(func(IdeApp a, int idx) {
         side.clear_props(a)
         side.refresh_widget_tree(a)
+        // 大纲按当前标签展开对应文件（全工程索引里其它文件仍可点）
+        side.refresh_outline(a, act.project_root(), editor.active_path(a))
         // ★ 2026-12-06：键盘现在只投窗口 focusRef（不再广播）。切回文本标签时只改
         //   app.editor 不够 —— 焦点还停在页签/上一个控件上 ⇒ Enter/字母/数字全没反应。
         //   显式把窗口焦点交给新标签的 Edit；设计页（非文本）不抢焦点。
@@ -70,6 +72,8 @@ export func build(IdeApp app) {
     })
     // 引用页点条目 ⇒ 打开文件并跳到那一行
     app.refsTree.on_click(func(int id) { act.open_ref(app, id) })
+    // 大纲页点符号 ⇒ 打开文件并定位到行（side_panel 只负责显示）
+    side.on_outline_click(func(IdeApp a, Dict d) { act.open_outline(a, d) })
     // 编辑器右键菜单里的 LSP 动作
     editor.on_editor_ctx(func(IdeApp a, string id) {
         if id == "lsp_def" { act.goto_definition(a) }

@@ -1,0 +1,344 @@
+// app/refactor.leno —— 重命名符号 / 格式化文档（★ 2026-12-09）
+//
+// 重命名走“全工程文本索引”而不是只改当前文件：扫描工程内 .leno，
+//   按完整标识符替换，并跳过字符串与注释（避免把提示文案一起改名）。
+// 格式化只改当前标签，按花括号层级统一缩进为 4 空格；写回前不落盘，标脏等用户 Ctrl+S。
+import "SDL3" as SDL3
+use SDL3.Edit
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "input_box.leno" as inputbox
+import "../ui/editor.leno" as editor
+import "../ui/side_panel.leno" as side
+import "../data/index.leno" as idxmod
+import dirs
+import files
+import strings
+
+const int REF_MAX_FILES = 800
+const int REF_MAX_BYTES = 524288
+const int REF_MAX_DEPTH = 8
+
+func _is_word(string c): bool {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+        or (c >= "0" and c <= "9") or c == "_"
+}
+
+func _norm(string p): string {
+    return dirs.abspath(p).replace("\\", "/").to_lower()
+}
+
+func _open_tab(IdeApp app, string path): int {
+    string want = _norm(path)
+    for app.tabPaths.len() to i {
+        if i < app.tabText.len() and not app.tabText[i] { continue }
+        if _norm(app.tabPaths[i]) == want { return i }
+    }
+    return -1
+}
+
+func _skip_dir(string n): bool {
+    for [".git", "node_modules", "dist", "cache", ".lenocache", ".lenocache_lsp", "build"] to s {
+        if n == s { return true }
+    }
+    return false
+}
+
+func _collect(string dir, int depth, Array[string] out, Array[int] budget) {
+    if depth > REF_MAX_DEPTH or budget[0] <= 0 { return }
+    var names = dirs.listdir(dir)
+    if names == null { return }
+    names.sort(func(string a, string b) {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    })
+    for names to n {
+        if budget[0] <= 0 { return }
+        if n.starts_with(".") { continue }
+        if _skip_dir(n) { continue }
+        string full = dirs.join(dir, n)
+        if dirs.is_dir(full) {
+            _collect(full, depth + 1, out, budget)
+            continue
+        }
+        if not n.to_lower().ends_with(".leno") { continue }
+        budget[0] = budget[0] - 1
+        out.add(full)
+    }
+}
+
+// 光标处的完整标识符
+func _word_at(string line, int col): string {
+    int n = line.len()
+    int c = col
+    if c > n { c = n }
+    // 光标在词尾/空白处时，往左一格取词；光标正落在词首时保持不动
+    if c >= n or not _is_word(line.slice(c, c)) {
+        if c > 0 and _is_word(line.slice(c - 1, c - 1)) { c = c - 1 }
+    }
+    int a = c
+    while a > 0 and _is_word(line.slice(a - 1, a - 1)) { a = a - 1 }
+    int b = c
+    while b < n and _is_word(line.slice(b, b)) { b = b + 1 }
+    if b <= a { return "" }
+    return line.slice(a, b - 1)
+}
+
+func _valid_name(string s): bool {
+    if s == "" { return false }
+    if not _is_word(s.slice(0, 0)) { return false }
+    if s.slice(0, 0) >= "0" and s.slice(0, 0) <= "9" { return false }
+    for s.len() to i {
+        if not _is_word(s.slice(i, i)) { return false }
+    }
+    return true
+}
+
+// 在全文里替换完整标识符；跳过 //、/* */、字符串。stat[0] 累加替换次数。
+func _rename_text(string raw, string old, string repl, Array[int] stat): string {
+    bool crlf = strings.has(raw, "\r\n")
+    string text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    var lines = text.lines()
+    bool block = false
+    for lines.len() to li {
+        string line = lines[li]
+        string out = ""
+        int i = 0
+        bool inStr = false
+        string q = ""
+        while i < line.len() {
+            string c = line.slice(i, i)
+            if block {
+                out = out + c
+                if c == "*" and i + 1 < line.len() and line.slice(i + 1, i + 1) == "/" {
+                    out = out + "/"
+                    i = i + 2
+                    block = false
+                } else { i = i + 1 }
+                continue
+            }
+            if inStr {
+                out = out + c
+                if c == "\\" and i + 1 < line.len() {
+                    out = out + line.slice(i + 1, i + 1)
+                    i = i + 2
+                    continue
+                }
+                if c == q { inStr = false }
+                i = i + 1
+                continue
+            }
+            if c == "/" and i + 1 < line.len() and line.slice(i + 1, i + 1) == "/" {
+                out = out + line.slice(i, line.len() - 1)
+                break
+            }
+            if c == "/" and i + 1 < line.len() and line.slice(i + 1, i + 1) == "*" {
+                out = out + "/*"
+                i = i + 2
+                block = true
+                continue
+            }
+            if c == "\"" or c == "'" or c == "`" {
+                inStr = true
+                q = c
+                out = out + c
+                i = i + 1
+                continue
+            }
+            if _is_word(c) {
+                int a = i
+                while i < line.len() and _is_word(line.slice(i, i)) { i = i + 1 }
+                string tok = line.slice(a, i - 1)
+                if tok == old {
+                    out = out + repl
+                    stat[0] = stat[0] + 1
+                } else { out = out + tok }
+                continue
+            }
+            out = out + c
+            i = i + 1
+        }
+        lines[li] = out
+    }
+    string res = strings.join(lines, "\n")
+    if strings.ends_with(text, "\n") and not strings.ends_with(res, "\n") { res = res + "\n" }
+    if crlf { res = res.replace("\n", "\r\n") }
+    return res
+}
+
+// 纯文本改名入口（供自测/未来复用）：只替换完整标识符，跳过字符串与注释
+export func rename_text(string raw, string old, string repl): string {
+    Array[int] stat = [0]
+    return _rename_text(raw, old, repl, stat)
+}
+
+func _rename_file(IdeApp app, string path, string old, string repl, Array[int] stat): int {
+    int ti = _open_tab(app, path)
+    string raw = ""
+    if ti >= 0 { raw = app.editors[ti].get_text() }
+    else {
+        try { raw = files.read(path) } catch e { return 0 }
+    }
+    Array[int] local = [0]
+    string out = _rename_text(raw, old, repl, local)
+    if local[0] <= 0 { return 0 }
+    try { files.write(path, out) } catch e { return 0 }
+    if ti >= 0 {
+        int cl = app.editors[ti].get_cursor_line()
+        int cc = app.editors[ti].get_cursor_col()
+        app.editors[ti].set_text(out)
+        app.editors[ti].set_cursor(cl, cc)
+        editor.mark_saved(app, ti)
+    }
+    stat[0] = stat[0] + local[0]
+    return local[0]
+}
+
+func _do_rename(IdeApp app, string root, string old, string repl) {
+    if not _valid_name(repl) {
+        app.set_status("重命名失败：新名字不是合法标识符")
+        return
+    }
+    if root == "" { app.set_status("没有打开的工程"); return }
+    Array[string] paths = []
+    Array[int] budget = [REF_MAX_FILES]
+    _collect(root, 0, paths, budget)
+    // 只对工程级顶层符号做全工程改名；局部变量（如 i / tmp）没有语义信息，
+    // 全工程文本替换会误伤别处的同名局部变量 ⇒ 退化为“只改当前文件”。
+    bool top = false
+    for paths to p0 {
+        var syms = idxmod.scan_file(p0)
+        for syms to s0 {
+            if s0.name == old { top = true; break }
+        }
+        if top { break }
+    }
+    bool localOnly = not top
+    if localOnly {
+        string cur = editor.active_path(app)
+        paths = []
+        if cur != "" { paths.add(cur) }
+    }
+    Array[int] stat = [0]
+    int filesChanged = 0
+    for paths to p {
+        if _rename_file(app, p, old, repl, stat) > 0 { filesChanged = filesChanged + 1 }
+    }
+    if stat[0] == 0 {
+        app.set_status("没有找到符号：" + old)
+        return
+    }
+    side.refresh_outline(app, root, editor.active_path(app))
+    string tail = if localOnly then "（局部符号，仅当前文件）" else ""
+    app.set_status("已重命名 " + old + " → " + repl + "（" + _str(stat[0]) + " 处 / " + _str(filesChanged) + " 个文件）" + tail)
+}
+
+export func rename_symbol(IdeApp app, string root) {
+    if not editor.is_text_tab(app) { app.set_status("当前不是文本标签"); return }
+    string path = editor.active_path(app)
+    if path == "" { app.set_status("没有打开的文件"); return }
+    var ed = app.editor
+    string line = ed.get_line(ed.get_cursor_line())
+    string old = _word_at(line, ed.get_cursor_col())
+    if old == "" { app.set_status("光标处没有可重命名的符号"); return }
+    inputbox.ask(app, "重命名符号：" + old, old, func(string repl) {
+        string r = strings.trim(repl)
+        if r == old { return }
+        _do_rename(app, root, old, r)
+    })
+}
+
+// ==================== 格式化当前文档 ====================
+// 只处理结构缩进：统一 4 空格，按花括号深度增减；去掉行尾空白。
+// 不重排空格、不改字符串、不动注释文字，避免“格式化像换了个文件”。
+func _brace_delta(string t): int {
+    int d = 0
+    int i = 0
+    bool inStr = false
+    string q = ""
+    bool block = false
+    while i < t.len() {
+        string c = t.slice(i, i)
+        if block {
+            if c == "*" and i + 1 < t.len() and t.slice(i + 1, i + 1) == "/" { i = i + 2; block = false }
+            else { i = i + 1 }
+            continue
+        }
+        if inStr {
+            if c == "\\" and i + 1 < t.len() { i = i + 2; continue }
+            if c == q { inStr = false }
+            i = i + 1
+            continue
+        }
+        if c == "/" and i + 1 < t.len() and t.slice(i + 1, i + 1) == "/" { break }
+        if c == "/" and i + 1 < t.len() and t.slice(i + 1, i + 1) == "*" { i = i + 2; block = true; continue }
+        if c == "\"" or c == "'" or c == "`" { inStr = true; q = c; i = i + 1; continue }
+        if c == "{" { d = d + 1 }
+        eif c == "}" { d = d - 1 }
+        i = i + 1
+    }
+    return d
+}
+
+func _trim_right(string s): string {
+    int n = s.len()
+    while n > 0 {
+        string c = s.slice(n - 1, n - 1)
+        if c == " " or c == "\t" or c == "\r" { n = n - 1 } else { break }
+    }
+    if n <= 0 { return "" }
+    return s.slice(0, n - 1)
+}
+
+export func format_text(string raw): string {
+    bool crlf = strings.has(raw, "\r\n")
+    string text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    var lines = text.lines()
+    Array[string] out = []
+    int depth = 0
+    bool inBlockComment = false
+    for lines.len() to i {
+        string rawLine = _trim_right(lines[i])
+        string t = rawLine.trim()
+        // 块注释内部原样保留：重排缩进会破坏注释对不齐的排版
+        if inBlockComment {
+            out.add(rawLine)
+            if strings.has(t, "*/") { inBlockComment = false }
+            continue
+        }
+        if strings.starts_with(t, "/*") and not strings.has(t, "*/") {
+            inBlockComment = true
+            out.add(rawLine)
+            continue
+        }
+        if t == "" { out.add(""); continue }
+
+        bool startsClose = t.slice(0, 0) == "}"
+        int d = _brace_delta(t)
+        int lv = depth
+        if startsClose and lv > 0 { lv = lv - 1 }
+        string ind = "    ".rep(lv)
+        out.add(ind + t)
+
+        depth = depth + d
+        if depth < 0 { depth = 0 }
+    }
+    string res = strings.join(out, "\n")
+    if strings.ends_with(text, "\n") and not strings.ends_with(res, "\n") { res = res + "\n" }
+    if crlf { res = res.replace("\n", "\r\n") }
+    return res
+}
+
+export func format_doc(IdeApp app) {
+    if not editor.is_text_tab(app) { app.set_status("当前不是文本标签"); return }
+    string path = editor.active_path(app)
+    if path == "" { app.set_status("没有打开的文件"); return }
+    var ed = app.editor
+    int cl = ed.get_cursor_line()
+    int cc = ed.get_cursor_col()
+    string res = format_text(ed.get_text())
+    ed.set_text(res)
+    ed.set_cursor(cl, cc)
+    app.set_status("已格式化 " + dirs.basename(path) + "（Ctrl+S 保存）")
+}

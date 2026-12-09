@@ -8,6 +8,7 @@ import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/settings.leno" as settings
 import "../data/widget_tree.leno" as wt
+import "../data/index.leno" as idxmod
 import "theme.leno" as th
 
 // ---- .ui 设计标签：属性页交给 designer 接管（窗口属性 / 控件属性）----
@@ -20,6 +21,12 @@ var g_uiClick = func(IdeApp app, Dict d): bool { return false }
 
 export func on_ui_refresh(func(IdeApp): bool cb) { g_uiRefresh = cb }
 export func on_ui_click(func(IdeApp, Dict): bool cb) { g_uiClick = cb }
+
+// 大纲页：本模块只负责显示，点击跳转由 app_layout 注入（不反向 import app_actions，避免成环）
+var g_outlineClick = func(IdeApp app, Dict d) { }
+export func on_outline_click(func(IdeApp, Dict):void cb) { g_outlineClick = cb }
+string g_outlineRoot = ""
+string g_outlineActive = ""
 
 // 属性名 → 中文（没列到的直接显示原文，比如以后新增的键）
 func prop_label(string key): string {
@@ -312,9 +319,17 @@ export func refresh_widget_tree(IdeApp app) {
     app.sideTree.set_items(items)
 }
 
+// 重建全工程符号大纲；activePath 决定哪个文件默认展开
+export func refresh_outline(IdeApp app, string root, string activePath) {
+    g_outlineRoot = root
+    g_outlineActive = activePath
+    if app.outlineTree == null { return }
+    app.outlineTree.set_items(idxmod.build_items(root, activePath))
+}
+
 export func build_side(IdeApp app): TabControl {
     var tabs = SDL3.createTabControl({
-        tabs: ["属性", "引用", "AI 助手"],
+        tabs: ["属性", "引用", "大纲", "AI 助手"],
         active: 0,
         font_size: 13.0,
         tab_h: 34,
@@ -406,14 +421,50 @@ export func build_side(IdeApp app): TabControl {
     refPage.add(app.refsTree, {grow: 1, shrink: 1, align: 3})
     tabs.setPageLayout(1, refPage)
 
-    // ==================== 页 2：AI 助手（占位）====================
+    // ==================== 页 2：大纲（全工程符号索引）====================
+    var outlinePage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var oh = SDL3.createHBox({pad_x: 12, pad_y: 4, spacing: 6})
+    oh.add(SDL3.createLabel({text: "工程符号", font_size: th.FS_SMALL,
+                             text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
+    var orf = SDL3.createButton({
+        text: "", w: 26, h: 26, image_path: th.icon_path("refresh"), image_size: 16,
+        image_tint: th.ICON_FG, bg_color: th.BG_PANEL, hover_color: th.BG_PANEL2,
+        border: false, shadow: false, radius: 4, tip: "刷新工程符号索引"
+    })
+    orf.on_click(func() { refresh_outline(app, g_outlineRoot, g_outlineActive) })
+    oh.add(orf, {basis: 26, shrink: 0, align: 3})
+    outlinePage.add(oh, {basis: 36, shrink: 0, align: 3})
+
+    app.outlineTree = SDL3.createTreeView({
+        font_size: 13.0,
+        item_h: 24,
+        indent: 12,
+        image_size: 16,
+        image_gap: 6,
+        show_lines: false,
+        bg_color: th.BG_PANEL,
+        text_color: th.TEXT,
+        sel_color: th.ACCENT_SOFT,
+        hover_color: th.BG_PANEL2,
+        arrow_color: th.MUTED,
+        placeholder: "还没有符号（打开一个 .leno 工程）"
+    })
+    app.outlineTree.on_click(func(int id) {
+        var d = app.outlineTree.get_data(id)
+        if d.len() > 0 { g_outlineClick(app, d) }
+    })
+    outlinePage.add(app.outlineTree, {grow: 1, shrink: 1, align: 3})
+    tabs.setPageLayout(2, outlinePage)
+
+    // ==================== 页 3：AI 助手（占位）====================
     var aiPage = SDL3.createVBox({pad_x: 12, pad_y: 10, spacing: 6})
     aiPage.add(SDL3.createLabel({text: "（AI 助手后续接入）", font_size: 13.0,
                                  text_color: th.DIM}), {basis: 22, shrink: 0, align: 0})
-    tabs.setPageLayout(2, aiPage)
+    tabs.setPageLayout(3, aiPage)
 
     app.sideTabs = tabs
     refresh_widget_tree(app)      // 初始空态（没有工程 / 没有标签）
+    refresh_outline(app, "", "")
     clear_props(app)
     return tabs
 }

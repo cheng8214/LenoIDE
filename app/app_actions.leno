@@ -12,6 +12,7 @@ import "about.leno" as about
 import "confirm.leno" as confirm
 import "project_props.leno" as props
 import "../ui/editor.leno" as editor
+import "refactor.leno" as refactor
 import "../data/tree.leno" as tree
 import "find.leno" as find
 import "../lsp/client.leno" as lsp
@@ -166,6 +167,7 @@ func close_project_now(IdeApp app) {
     app.projectName = ""
     app.title.set_title(ctx.window_title(app))
     app.explorer.set_items([])       // 资源树空态（TreeView 的 placeholder = "没有打开的工程"）
+    side.refresh_outline(app, "", "")   // 大纲/工程索引跟着清空
     g_termCwd = ""                   // 终端回到"当前进程目录"（term_prompt 里回退 dirs.cwd()）
     term_refresh(app)
     side.refresh_widget_tree(app)    // 右侧控件树跟着清空
@@ -193,6 +195,7 @@ export func open_project_dir(IdeApp app, string dir) {
     app.projectName = info.name
     app.title.set_title(ctx.window_title(app))
     app.explorer.set_items(tree.dir_nodes(root))
+    side.refresh_outline(app, root, "")   // 全工程符号索引（打开工程时建一次；保存/切标签再增量刷新）
     // 工程文件：没有就按当前信息补一个（以后双击它就能开整套）
     string wf = ws.find_in(root)
     if wf == "" {
@@ -450,6 +453,8 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "stop" { stop(app); return }
     if id == "debug" { app.set_status("调试：DAP 下一阶段接入"); return }
     if id == "save" { save(app); return }
+    if id == "rename_symbol" { refactor.rename_symbol(app, g_projectRoot); return }
+    if id == "format_doc" { refactor.format_doc(app); return }
     if id == "find" { find.show_find(app); return }
     if id == "find_next" { find.do_find_next(app); return }
     if id == "search_project" { search_project(app); return }
@@ -1641,6 +1646,7 @@ export func save(IdeApp app) {
             return
         }
         side.refresh_widget_tree(app)      // 结构可能刚改过 ⇒ 保存后刷新控件树
+        side.refresh_outline(app, g_projectRoot, path)   // 新增/改名符号后大纲跟着更新
         app.set_status("已保存 " + path)
         // 保存后跑一次 LSP 诊断（异步，不阻塞界面）。force：文本可能没变，
         // 但磁盘上被 import 的模块可能变了 ⇒ 强发一次 didChange 让服务端重编
@@ -1670,6 +1676,7 @@ export func save_all(IdeApp app) {
         }
     }
     side.refresh_widget_tree(app)
+    side.refresh_outline(app, g_projectRoot, editor.active_path(app))
     if bad > 0 {
         app.set_status("保存全部：" + _str(n) + " 个成功，" + _str(bad) + " 个失败")
     } else {
@@ -1895,6 +1902,19 @@ export func open_ref(IdeApp app, int id) {
     app.set_status("引用：" + dirs.basename(path) + ":" + _str(line + 1) + ":" + _str(col + 1))
 }
 
+// 点「大纲」页里的符号 ⇒ 打开文件并定位到行
+export func open_outline(IdeApp app, Dict d) {
+    if _str(d.get("kind", "")) != "sym" { return }
+    string path = _str(d.get("path", ""))
+    if path == "" { return }
+    int line = _int(d.get("line", 0))
+    open_path(app, path)
+    app.editor.set_cursor(line, 0)
+    app.editor.scroll_to_line(line)
+    focus_editor(app)
+    app.set_status("大纲：" + dirs.basename(path) + ":" + _str(line + 1))
+}
+
 // ==================== 资源管理器右键菜单（★ 2026-12-06）====================
 // 框架 TreeView 已支持 context_menu / on_context / clearContextItems（默认关闭），
 //   这里只负责"弹之前按节点类型重建菜单"：目录与文件的菜单项不同，每项都带图标。
@@ -1960,6 +1980,7 @@ func ctx_rebuild_tree(IdeApp app) {
     float scroll = app.explorer.get_scroll()
     app.explorer.set_items(tree.dir_nodes_ex(g_projectRoot, opened))
     _restore_tree_view_state(app, selPath, scroll)
+    side.refresh_outline(app, g_projectRoot, editor.active_path(app))
 }
 
 // ==================== 工程目录自动刷新（★ 2026-12-09）====================

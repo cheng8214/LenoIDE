@@ -8,6 +8,8 @@ use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Edit, TreeView)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../ui/theme.leno" as th
+import "../ui/editor.leno" as editor
+import "../ui/side_panel.leno" as side
 import dirs
 import files
 import strings
@@ -26,6 +28,7 @@ struct SearchHit {
 export struct SearchDialog {
     OverlayDialog dlg
     Edit query
+    Edit repl
     Label info
     TreeView results
     string root = ""
@@ -101,6 +104,138 @@ func _pick(IdeApp app, int id) {
     }
 }
 
+// ==================== 工程级替换（★ 2026-12-09）====================
+// 与查找同一套大小写不敏感口径：逐行找、逐行替换，不跨行；写回时保留原换行风格。
+func _norm_path(string p): string {
+    return dirs.abspath(p).replace("\\", "/").to_lower()
+}
+
+func _open_tab(IdeApp app, string path): int {
+    string want = _norm_path(path)
+    for app.tabPaths.len() to i {
+        if i < app.tabText.len() and not app.tabText[i] { continue }
+        if _norm_path(app.tabPaths[i]) == want { return i }
+    }
+    return -1
+}
+
+func _count_ci(string line, string qlow): int {
+    int n = 0
+    int pos = 0
+    while true {
+        int hit = strings.find(line.to_lower(), qlow, pos, true)
+        if hit < 0 { break }
+        n = n + 1
+        pos = hit + qlow.len()
+    }
+    return n
+}
+
+func _replace_ci(string line, string qlow, string repl): string {
+    string low = line.to_lower()
+    string out = ""
+    int pos = 0
+    while true {
+        int hit = strings.find(low, qlow, pos, true)
+        if hit < 0 { break }
+        if hit > pos { out = out + line.slice(pos, hit - 1) }
+        out = out + repl
+        pos = hit + qlow.len()
+    }
+    if pos <= line.len() - 1 { out = out + line.slice(pos, line.len() - 1) }
+    return out
+}
+
+// 替换单个文件；返回替换次数（0 = 没改）。已打开的标签用内存文本，避免把未保存修改冲掉。
+func _replace_one(IdeApp app, string path, string qlow, string repl): int {
+    int ti = _open_tab(app, path)
+    string raw = ""
+    if ti >= 0 { raw = app.editors[ti].get_text() }
+    else {
+        try { raw = files.read(path) } catch e { return 0 }
+    }
+    bool crlf = strings.has(raw, "\r\n")
+    string text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    var lines = text.lines()
+    int total = 0
+    for lines.len() to i {
+        int c = _count_ci(lines[i], qlow)
+        if c <= 0 { continue }
+        total = total + c
+        lines[i] = _replace_ci(lines[i], qlow, repl)
+    }
+    if total <= 0 { return 0 }
+    string out = strings.join(lines, "\n")
+    if strings.ends_with(text, "\n") and not strings.ends_with(out, "\n") { out = out + "\n" }
+    if crlf { out = out.replace("\n", "\r\n") }
+    try { files.write(path, out) } catch e { return 0 }
+    if ti >= 0 {
+        int cl = app.editors[ti].get_cursor_line()
+        int cc = app.editors[ti].get_cursor_col()
+        app.editors[ti].set_text(out)
+        app.editors[ti].set_cursor(cl, cc)
+        editor.mark_saved(app, ti)      // 磁盘与编辑器同步了 ⇒ 清脏标记、刷新快照
+    }
+    return total
+}
+
+func _replace_walk(IdeApp app, string dir, string qlow, string repl,
+                   int depth, Array[int] budget, Array[int] stat) {
+    if depth > SEARCH_MAX_DEPTH or budget[0] <= 0 { return }
+    var names = dirs.listdir(dir)
+    if names == null { return }
+    names.sort(func(string a, string b) {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    })
+    for names to n {
+        if budget[0] <= 0 { return }
+        if n.starts_with(".") { continue }
+        if _skip_dir(n) { continue }
+        string full = dirs.join(dir, n)
+        if dirs.is_dir(full) {
+            _replace_walk(app, full, qlow, repl, depth + 1, budget, stat)
+            continue
+        }
+        if not _ext_ok(n) { continue }
+        int sz = 0
+        try { sz = files.size(full) } catch e { continue }
+        if sz <= 0 or sz > SEARCH_MAX_BYTES { continue }
+        budget[0] = budget[0] - 1
+        int c = _replace_one(app, full, qlow, repl)
+        if c > 0 { stat[0] = stat[0] + c; stat[1] = stat[1] + 1 }
+    }
+}
+
+export func do_replace_all(IdeApp app) {
+    if g_search is SearchDialog => p {
+        string q = p.query.get_text().trim()
+        if q == "" {
+            p.info.set_text("先输入要查找的文本")
+            return
+        }
+        if p.root == "" {
+            p.info.set_text("请先打开工程")
+            return
+        }
+        string repl = p.repl.get_text()
+        Array[int] budget = [SEARCH_MAX_FILES]
+        Array[int] stat = [0, 0]        // [替换次数, 文件数]
+        _replace_walk(app, p.root, q.to_lower(), repl, 0, budget, stat)
+        if stat[0] == 0 {
+            p.info.set_text("没有可替换的匹配")
+            app.set_status("工程替换：没有找到 " + q)
+            return
+        }
+        p.results.set_items([])
+        do_search(app)                  // 替换后重新扫一遍，结果里看到的是剩余命中
+        side.refresh_outline(app, p.root, editor.active_path(app))
+        p.info.set_text("已替换 " + _str(stat[0]) + " 处 / " + _str(stat[1]) + " 个文件")
+        app.set_status("工程替换：" + _str(stat[0]) + " 处（" + _str(stat[1]) + " 个文件）")
+    }
+}
+
 export func do_search(IdeApp app) {
     if g_search is SearchDialog => p {
         string q = p.query.get_text().trim()
@@ -161,13 +296,13 @@ export func do_search(IdeApp app) {
 export func show_search(IdeApp app, string root, func(string, int):void onPick) {
     if g_search == null {
         var d = SDL3.createOverlayDialog({
-            w: 720, h: 520, title: "在工程中查找",
+            w: 720, h: 570, title: "在工程中查找 / 替换",
             scrim: 0, dismiss_on_scrim: true,
             bg_color: th.BG_PANEL, border_color: th.LINE,
             text_color: th.TEXT, title_size: 15.0,
             close_hover_color: th.RED
         })
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 720, h: 480,
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 720, h: 530,
                                   pad_x: 18, pad_y: 10, spacing: 8})
 
         var r1 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
@@ -182,7 +317,20 @@ export func show_search(IdeApp app, string root, func(string, int):void onPick) 
         r1.add(btn, {basis: 88, shrink: 0, align: 3})
         vb.add(r1, {basis: 34, shrink: 0, align: 3})
 
-        var info = SDL3.createLabel({text: "输入关键字后回车 / 点查找",
+        // ★ 2026-12-09：工程级替换 —— 与查找同框，替换输入留空也能查；点“全部替换”才写盘。
+        var r2 = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
+        var repl = SDL3.createEdit({w: 300, h: 32, font_size: 14.0, multiline: false,
+                                    placeholder: "替换为（留空 = 删除匹配文本）",
+                                    bg_color: th.BG_INPUT, text_color: th.TEXT,
+                                    border: true, border_color: th.LINE, pad_x: 8})
+        var btnAll = SDL3.createButton({text: "全部替换", w: 88, h: 32, font_size: 13.5,
+                                        bg_color: th.RED, text_color: #FFFFFFFF,
+                                        border: false, radius: 4})
+        r2.add(repl, {grow: 1, shrink: 1, align: 3})
+        r2.add(btnAll, {basis: 88, shrink: 0, align: 3})
+        vb.add(r2, {basis: 34, shrink: 0, align: 3})
+
+        var info = SDL3.createLabel({text: "输入关键字后回车 / 点查找；替换会写回工程文件",
                                      font_size: 12.5, text_color: th.MUTED})
         vb.add(info, {basis: 22, shrink: 0, align: 0})
 
@@ -203,10 +351,12 @@ export func show_search(IdeApp app, string root, func(string, int):void onPick) 
         vb.add(res, {grow: 1, shrink: 1, align: 3})
         d.set_body(vb)
 
-        var p = new SearchDialog(dlg = d, query = q, info = info, results = res)
+        var p = new SearchDialog(dlg = d, query = q, repl = repl, info = info, results = res)
         g_search = p
         q.on_enter(func() { do_search(app) })
         btn.on_click(func() { do_search(app) })
+        btnAll.on_click(func() { do_replace_all(app) })
+        repl.on_enter(func() { do_replace_all(app) })
         res.on_click(func(int id) { _pick(app, id) })
         app.win.addOverlayDialog(d)
     }

@@ -1,0 +1,214 @@
+// data/index.leno —— 轻量全工程符号索引（★ 2026-12-09）
+//
+// 为什么不在客户端用 LSP documentSymbol 扫全工程：服务端只索引已 didOpen 的文档，
+//   为了一个大纲去把几百个文件逐个 didOpen，会把 LSP 串行分析队列顶满。
+// 这里只做“看结构”的轻量扫描：顶层 func / struct / cstruct / enum / face / clib，
+//   以及 main() 这类裸函数。真正精确的类型/引用仍由 LSP 负责。
+import dirs
+import files
+import strings
+import "../ui/theme.leno" as th
+
+const int IDX_MAX_FILES = 600
+const int IDX_MAX_SYMBOLS = 4000
+const int IDX_MAX_DEPTH = 8
+
+export struct IndexSymbol {
+    string name = ""
+    string kind = ""
+    int line = 0
+    string sig = ""
+}
+
+func _norm(string p): string {
+    return dirs.abspath(p).replace("\\", "/").to_lower()
+}
+
+func _ident_after(string t, int from): string {
+    int i = from
+    while i < t.len() and t.slice(i, i) == " " { i = i + 1 }
+    int start = i
+    while i < t.len() {
+        string c = t.slice(i, i)
+        if (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+           or (c >= "0" and c <= "9") or c == "_" {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if i <= start { return "" }
+    return t.slice(start, i - 1)
+}
+
+func _strip_mod(string t): string {
+    if strings.starts_with(t, "export ") { return t.slice(7, t.len() - 1).trim() }
+    if strings.starts_with(t, "pri ") { return t.slice(4, t.len() - 1).trim() }
+    if strings.starts_with(t, "pub ") { return t.slice(4, t.len() - 1).trim() }
+    return t
+}
+
+func _is_control(string u): bool {
+    for ["if ", "eif ", "else ", "for ", "while ", "switch ", "match ", "return "] to k {
+        if strings.starts_with(u, k) { return true }
+    }
+    return false
+}
+
+// 裸函数声明：name( ... ) { —— 但不把 w.bind({ / foo(1) 这类调用算进来
+func _bare_func(string u): string {
+    string name = _ident_after(u, 0)
+    if name == "" { return "" }
+    // `func(...)` 这种匿名函数参数不是“名字”；关键字本身也不能当符号
+    for ["func", "struct", "cstruct", "enum", "face", "clib", "var", "const",
+         "import", "use", "module", "type"] to k {
+        if name == k { return "" }
+    }
+    int p = name.len()
+    while p < u.len() and u.slice(p, p) == " " { p = p + 1 }
+    if p >= u.len() or u.slice(p, p) != "(" { return "" }
+    if not strings.ends_with(u, "{") { return "" }
+    if _is_control(u) { return "" }
+    return name
+}
+
+export func scan_text(string txt): Array[IndexSymbol] {
+    Array[IndexSymbol] out = []
+    var lines = txt.lines()
+    bool block = false
+    for lines.len() to i {
+        string t = lines[i].trim()
+        if t == "" { continue }
+        if block {
+            if strings.has(t, "*/") { block = false }
+            continue
+        }
+        if strings.starts_with(t, "/*") {
+            if not strings.has(t, "*/") { block = true }
+            continue
+        }
+        if strings.starts_with(t, "//") { continue }
+
+        string u = _strip_mod(t)
+        string kind = ""
+        int kwlen = 0
+        for ["func", "struct", "cstruct", "enum", "face", "clib"] to kw {
+            if strings.starts_with(u, kw) {
+                string rest = u.slice(kw.len(), u.len() - 1)
+                if rest.len() > 0 and rest.slice(0, 0) == " " {
+                    kind = kw
+                    kwlen = kw.len()
+                    break
+                }
+            }
+        }
+        if kind != "" {
+            string name = _ident_after(u, kwlen)
+            if name != "" {
+                var s = new IndexSymbol()
+                s.name = name
+                s.kind = kind
+                s.line = i
+                s.sig = u
+                out.add(s)
+            }
+            continue
+        }
+        string bare = _bare_func(u)
+        if bare != "" {
+            var s2 = new IndexSymbol()
+            s2.name = bare
+            s2.kind = "func"
+            s2.line = i
+            s2.sig = u
+            out.add(s2)
+        }
+    }
+    return out
+}
+
+export func scan_file(string path): Array[IndexSymbol] {
+    try {
+        return scan_text(files.read(path))
+    } catch e {
+        return []
+    }
+}
+
+func _skip_dir(string n): bool {
+    for [".git", "node_modules", "dist", "cache", ".lenocache", ".lenocache_lsp", "build"] to s {
+        if n == s { return true }
+    }
+    return false
+}
+
+func _collect(string dir, int depth, Array[string] out, Array[int] budget) {
+    if depth > IDX_MAX_DEPTH or budget[0] <= 0 { return }
+    var names = dirs.listdir(dir)
+    if names == null { return }
+    names.sort(func(string a, string b) {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    })
+    for names to n {
+        if budget[0] <= 0 { return }
+        if n.starts_with(".") { continue }
+        if _skip_dir(n) { continue }
+        string full = dirs.join(dir, n)
+        if dirs.is_dir(full) {
+            _collect(full, depth + 1, out, budget)
+            continue
+        }
+        if not n.to_lower().ends_with(".leno") { continue }
+        budget[0] = budget[0] - 1
+        out.add(full)
+    }
+}
+
+func _icon(string kind): string {
+    if kind == "struct" or kind == "cstruct" { return th.icon_path("props") }
+    if kind == "enum" { return th.icon_path("ext") }
+    if kind == "face" { return th.icon_path("layout") }
+    if kind == "clib" { return th.icon_path("package") }
+    return th.icon_path("code")
+}
+
+// 返回 TreeView 用的分组节点：文件 -> 符号（行号 badge，点击跳到具体行）
+export func build_items(string root, string activePath): Array[Dict] {
+    Array[Dict] items = []
+    if root == "" or not dirs.exists(root) { return items }
+    Array[string] paths = []
+    Array[int] budget = [IDX_MAX_FILES]
+    _collect(root, 0, paths, budget)
+
+    int total = 0
+    string active = if activePath == "" then "" else _norm(activePath)
+    for paths to p {
+        if total >= IDX_MAX_SYMBOLS { break }
+        var syms = scan_file(p)
+        if syms.len() == 0 { continue }
+        Array[Dict] kids = []
+        for syms to s {
+            if total >= IDX_MAX_SYMBOLS { break }
+            kids.add({
+                "text": s.name,
+                "image": _icon(s.kind),
+                "badge": "行 " + _str(s.line + 1),
+                "tip": s.sig,
+                "data": {"kind": "sym", "path": p, "line": s.line}
+            })
+            total = total + 1
+        }
+        items.add({
+            "text": dirs.basename(p),
+            "image": th.icon_path("file"),
+            "expanded": active != "" and _norm(p) == active,
+            "badge": _str(kids.len()),
+            "tip": p,
+            "data": {"kind": "file"},
+            "children": kids
+        })
+    }
+    return items
+}

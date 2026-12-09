@@ -96,6 +96,9 @@ export func build_title(IdeApp app) {
     mb.addItem(mEdit, {label: "复制", id: "copy", shortcut: "Ctrl+C", image: th.icon_path("copy")})
     mb.addItem(mEdit, {label: "粘贴", id: "paste", shortcut: "Ctrl+V", image: th.icon_path("paste")})
     mb.addSeparator(mEdit)
+    mb.addItem(mEdit, {label: "重命名符号...", id: "rename_symbol", shortcut: "F2", image: th.icon_path("rename")})
+    mb.addItem(mEdit, {label: "格式化文档", id: "format_doc", shortcut: "Shift+Alt+F", image: th.icon_path("indent")})
+    mb.addSeparator(mEdit)
     mb.addItem(mEdit, {label: "缩进", id: "fmt_indent", image: th.icon_path("indent")})
     mb.addItem(mEdit, {label: "对齐", id: "fmt_align", image: th.icon_path("align")})
 

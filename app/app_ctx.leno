@@ -45,6 +45,7 @@ export struct IdeApp {
     ScrollView sideProps            // 属性页：选中控件的属性表单（可滚动）
     VBox sidePropsBox               // 属性表单内容（每次选中重建）
     TreeView refsTree               // 引用页：查找引用结果（点击跳转）
+    TreeView outlineTree            // 大纲页：全工程符号索引（点击跳转）
     Canvas designer                 // 底部「设计器」页：窗口预览 + 拖拽定位
 
     bool wantQuit = false

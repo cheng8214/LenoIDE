@@ -63,6 +63,8 @@ main() {
     app.win.addShortcut("Shift+F12", func() { act.find_references(app) })
     app.win.addShortcut("F3", func() { find.do_find_next(app) })
     app.win.addShortcut("F5", func() { act.run(app) })
+    app.win.addShortcut("F2", func() { act.menu(app, "编辑", "rename_symbol") })
+    app.win.addShortcut("Shift+Alt+F", func() { act.menu(app, "编辑", "format_doc") })
     // 代码补全：Ctrl+Space 拉候选（弹层在编辑器内，↑↓ 选、Enter/Tab 接受、Esc 关）
     app.win.addShortcut("Ctrl+Space", func() { act.complete(app) })
 
