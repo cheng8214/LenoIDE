@@ -96,7 +96,7 @@ func _g(Renderer r, string typ, float cx, float cy, float s) {
 }
 
 // ==================== 工具箱面板 ====================
-// 每格：上面小图标、下面 10px 名字（尺寸压小，左栏能塞下更多控件）
+// 每格：上面小图标、下面名字（图标与字号同步收小，名字与下边框留出空隙）
 func _item(IdeApp app, string pid, string label, string typ): Canvas {
     var c = SDL3.createCanvas({bg_color: #00000000, border: false, w: 74, h: 46})
     c.on_draw(func(Renderer r, float x, float y, float w, float h) {
@@ -108,11 +108,13 @@ func _item(IdeApp app, string pid, string label, string typ): Canvas {
         r.setColor(if hov then th.ACCENT else th.LINE)
         r.drawRoundedRect(x, y, w, h, 4.0)
         float gs = w * 0.42
-        if gs > 18.0 { gs = 18.0 }
+        // 字号调到 11 后图标同步收小，避免图标比文字显眼（用户 2026-12-09 反馈）
+        if gs > 15.0 { gs = 15.0 }
         _g(r, typ, x + w * 0.5, y + 15.0, gs)
         var f = _lbl_font()
         if f != null and f.ok {
-            r.drawTextCentered(f, label, x, w, y + h - 13.0,
+            // 名字上移 6px：原位置文字底边几乎贴住卡片下边框（用户实测）
+            r.drawTextCentered(f, label, x, w, y + h - 19.0,
                                if hov then th.TEXT_BRIGHT else th.MUTED)
         }
     })

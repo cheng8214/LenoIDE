@@ -8,6 +8,7 @@ import "SDL3" as SDL3
 use SDL3.(TabControl, VBox, Edit, Label, MenuBar)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
+import "../app/settings.leno" as settings
 import "../app/confirm.leno" as confirm
 import "highlight.leno" as hl
 import "theme.leno" as th
@@ -33,7 +34,38 @@ var g_onEditorCtx = func(IdeApp app, string id) { }
 
 export func on_editor_ctx(func(IdeApp, string):void cb) { g_onEditorCtx = cb }
 
+// ★ 2026-12-09：所有代码标签共用一个字号（Alt+滚轮缩放）。
+//   为何放模块级而不是 IdeApp：跨模块给 struct 加字段容易错位；编辑器本来就是本模块建的。
+float g_codeFontSize = 15.0
+const CODE_FONT_MIN = 9.0
+const CODE_FONT_MAX = 32.0
+
+export func get_code_font_size(): float { return g_codeFontSize }
+
+// dy > 0 = 滚轮向上（远离用户）⇒ 放大；dy < 0 ⇒ 缩小。
+// 只处理 Alt（SDL_KMOD_LALT=256 / RALT=512），普通滚轮仍走 Edit 自带的滚动。
+export func zoom_code_font(IdeApp app, float dy, int mod): bool {
+    if (mod & 768) == 0 or dy == 0.0 { return false }
+    float next = g_codeFontSize + (if dy > 0.0 then 1.0 else -1.0)
+    if next < CODE_FONT_MIN { next = CODE_FONT_MIN }
+    if next > CODE_FONT_MAX { next = CODE_FONT_MAX }
+    if next != g_codeFontSize {
+        g_codeFontSize = next
+        settings.set_font_size(g_codeFontSize)   // 立刻落盘，重开还在
+        for app.editors.len() to i {
+            if i < app.tabText.len() and app.tabText[i] {
+                app.editors[i].set_font_size(g_codeFontSize)
+            }
+        }
+        app.set_status("编辑器字号：" + _str(_int(g_codeFontSize)))
+        SDL3.requestRedraw()
+    }
+    return true
+}
+
 export func build_editor(IdeApp app): TabControl {
+    // settings.load() 在 ide.leno 的 layout.build() 之前已跑完，这里恢复上次字号
+    g_codeFontSize = settings.get().fontSize
     app.tabs = SDL3.createTabControl({
         tabs: [],
         active: 0,
@@ -228,7 +260,7 @@ export func open_file(IdeApp app, string path, string title) {
     }
 
     var e = SDL3.createEdit({
-        multiline: true, font_size: 15.0, font_path: th.CODE_FONT,
+        multiline: true, font_size: g_codeFontSize, font_path: th.CODE_FONT,
         line_numbers: true, gutter_text_color: th.DIM,
         bg_color: th.BG_CODE, text_color: th.TEXT, border: false,
         color_swatches: app.colorSwatches,  // 默认关；视图 → 颜色色块 打开
@@ -257,6 +289,8 @@ export func open_file(IdeApp app, string path, string title) {
     g_savedText.add(content)    // 打开时的快照；撤销回这个文本就自动清脏
     // 编辑后打脏标记（标签标题带 •，关闭时确认）
     e.on_change(func() { mark_dirty(app, e) })
+    // Alt+滚轮缩放：所有已打开代码标签同步换字号，普通滚轮继续滚动
+    e.on_wheel(func(float dx, float dy, int mod): bool { return zoom_code_font(app, dy, mod) })
     // 折叠状态变化 → 状态栏（键盘 Ctrl+Shift+[ / ] 也走这里，应用不用自己盯）
     e.on_fold(func(int line, bool folded) {
         if line < 0 {

@@ -34,7 +34,7 @@ export func build_explorer(IdeApp app): VBox {
     var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
 
     var head = SDL3.createHBox({pad_x: 12, pad_y: 5, spacing: 4})
-    head.add(SDL3.createLabel({text: "资源管理器", font_size: th.FS_SMALL,
+    head.add(SDL3.createLabel({text: "资源管理器", font_size: 11.5,
                                text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
     // ★ 2026-12-06：标题右侧三个小按钮（新建文件 / 新建文件夹 / 刷新）
     head.add(toolBtn("new_file", "新建文件", func() { act.explorer_new_file(app) }), {basis: 34, shrink: 0})
@@ -43,10 +43,10 @@ export func build_explorer(IdeApp app): VBox {
     vb.add(head, {basis: 44, shrink: 0, align: 3})
 
     app.explorer = SDL3.createTreeView({
-        font_size: 14.0,
+        font_size: 12.5,
         item_h: 28,
         indent: 14,
-        image_size: 20,
+        image_size: 16,
         image_gap: 6,
         show_lines: false,
         bg_color: th.BG_PANEL,
@@ -626,7 +626,7 @@ func ui_list_context_action(IdeApp app, string id) {
 export func build_ui_list(IdeApp app): VBox {
     var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     var head = SDL3.createHBox({pad_x: 12, pad_y: 6, spacing: 6})
-    head.add(SDL3.createLabel({text: "UI 文件（.ui）", font_size: th.FS_SMALL,
+    head.add(SDL3.createLabel({text: "UI 文件（.ui）", font_size: 11.5,
                                text_color: th.TEXT}), {grow: 1, shrink: 1, align: 3})
     var nb = SDL3.createButton({
         text: "+ 新建", w: 72, h: 30, font_size: 12,
@@ -641,6 +641,7 @@ export func build_ui_list(IdeApp app): VBox {
     vb.add(head, {basis: 38, shrink: 0, align: 3})
 
     var tv = SDL3.createTreeView({
+        font_size: 12.5,
         item_h: 26, indent: 12, image_size: 16, image_gap: 6, show_lines: false,
         bg_color: th.BG_PANEL, text_color: th.TEXT,
         sel_color: th.ACCENT_SOFT, hover_color: th.BG_PANEL2,
@@ -672,7 +673,7 @@ export func build_ui_list(IdeApp app): VBox {
 // 左栏外壳：两个页签（资源管理器 / UI 设计器）
 export func build_left_tabs(IdeApp app): TabControl {
     var tc = SDL3.createTabControl({
-        tabs: ["资源管理器", "UI 设计器"], active: 0, font_size: 13.0,
+        tabs: ["资源管理器", "UI 设计器"], active: 0, font_size: 11.5,
         tab_radius: 0          // 方形页签（默认 8 是胶囊形，贴在左栏顶上看着别扭）
     })
     tc.setPageLayout(0, build_explorer(app))

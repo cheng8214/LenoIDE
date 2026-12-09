@@ -110,7 +110,7 @@ func missing_keys(string props, string typ): Array[string] {
 export func clear_props(IdeApp app) {
     app.sidePropsBox.reset()
     app.sidePropsBox.add(SDL3.createLabel({
-        text: "选择一个控件查看属性", font_size: 12.0, text_color: th.MUTED, wrap: true
+        text: "选择一个控件查看属性", font_size: 11.0, text_color: th.MUTED, wrap: true
     }), {basis: 22, shrink: 0, align: 3})
     app.sideProps.set_scroll(0.0, 0.0)
 }
@@ -146,9 +146,9 @@ func add_prop_row(IdeApp app, int line, string key, string raw) {
     bool propQuoted = quoted
     int propLine = line
     var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
-    row.add(SDL3.createLabel({text: prop_label(key), font_size: 12.0,
+    row.add(SDL3.createLabel({text: prop_label(key), font_size: 11.0,
                               text_color: th.MUTED}), {basis: 64, shrink: 0, align: 3})
-    var e = SDL3.createEdit({h: 24, font_size: 12.0, text: shown,
+    var e = SDL3.createEdit({h: 24, font_size: 11.0, text: shown,
                              bg_color: th.BG_INPUT, text_color: th.TEXT, border: false})
     e.on_enter(func() { commit_prop(app, propLine, propKey, e.get_text(), propQuoted) })
     // ★ 2026-12-06：改完不按回车、直接点别处也应该生效（用户实测：输完没反应）
@@ -207,7 +207,7 @@ func build_prop_form(IdeApp app, Dict d) {
     string props = _str(d.get("props", ""))
     app.sidePropsBox.add(SDL3.createLabel({
         text: typ + " · " + name + " · 行 " + _str(line + 1),
-        font_size: 12.0, text_color: th.MUTED
+        font_size: 11.0, text_color: th.MUTED
     }), {basis: 20, shrink: 0, align: 3})
     // 明确写出提交方式（原来只有回车生效，用户输完点别处会以为没反应）
     app.sidePropsBox.add(SDL3.createLabel({
@@ -215,7 +215,7 @@ func build_prop_form(IdeApp app, Dict d) {
     }), {basis: 16, shrink: 0, align: 3})
     if props == "" {
         app.sidePropsBox.add(SDL3.createLabel({
-            text: "源码里没有常见属性", font_size: 12.0, text_color: th.DIM
+            text: "源码里没有常见属性", font_size: 11.0, text_color: th.DIM
         }), {basis: 20, shrink: 0, align: 3})
     } else {
         for props.lines() to ln {
@@ -228,25 +228,25 @@ func build_prop_form(IdeApp app, Dict d) {
     Array[string] miss = missing_keys(props, typ)
     if allowed_keys(typ).len() == 0 {
         app.sidePropsBox.add(SDL3.createLabel({
-            text: "该控件没有可新增的常用属性", font_size: 12.0, text_color: th.DIM
+            text: "该控件没有可新增的常用属性", font_size: 11.0, text_color: th.DIM
         }), {basis: 20, shrink: 0, align: 3})
     } eif miss.len() == 0 {
         app.sidePropsBox.add(SDL3.createLabel({
-            text: "常用属性已全部添加", font_size: 12.0, text_color: th.DIM
+            text: "常用属性已全部添加", font_size: 11.0, text_color: th.DIM
         }), {basis: 20, shrink: 0, align: 3})
     } else {
         app.sidePropsBox.add(SDL3.createLabel({
-            text: "新增属性", font_size: 12.0, text_color: th.MUTED
+            text: "新增属性", font_size: 11.0, text_color: th.MUTED
         }), {basis: 20, shrink: 0, align: 3})
         Array[string] labels = []
         for miss to k { labels.add(prop_label(k)) }
         var addRow = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
         var combo = SDL3.createComboBox({
-            items: labels, selected: 0, h: 24, w: 74, font_size: 12.0,
+            items: labels, selected: 0, h: 24, w: 74, font_size: 11.0,
             bg_color: th.BG_INPUT, text_color: th.TEXT, border_color: th.LINE
         })
         var val = SDL3.createEdit({
-            h: 24, font_size: 12.0, text: default_prop(miss[0]),
+            h: 24, font_size: 11.0, text: default_prop(miss[0]),
             bg_color: th.BG_INPUT, text_color: th.TEXT, border: false
         })
         combo.on_change(func(int idx) {
@@ -254,7 +254,7 @@ func build_prop_form(IdeApp app, Dict d) {
         })
         val.on_enter(func() { add_prop(app, line, name, typ, props, miss, combo, val) })
         var addBtn = SDL3.createButton({
-            text: "添加", w: 44, h: 24, font_size: 12.0,
+            text: "添加", w: 44, h: 24, font_size: 11.0,
             bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
             text_color: th.TEXT, border_color: th.LINE, shadow: false, radius: 4
         })
@@ -331,7 +331,7 @@ export func build_side(IdeApp app): TabControl {
     var tabs = SDL3.createTabControl({
         tabs: ["属性", "引用", "大纲", "AI 助手"],
         active: 0,
-        font_size: 13.0,
+        font_size: 11.5,
         tab_h: 34,
         tab_fill: true,               // 两个页签各占一半宽度（设计稿）
         underline: true,              // 激活页下方的蓝线
@@ -365,10 +365,10 @@ export func build_side(IdeApp app): TabControl {
     propPage.add(head, {basis: 36, shrink: 0, align: 3})
 
     app.sideTree = SDL3.createTreeView({
-        font_size: 13.0,
+        font_size: 11.5,
         item_h: 26,
         indent: 14,
-        image_size: 18,
+        image_size: 16,
         image_gap: 6,
         show_lines: false,
         bg_color: th.BG_PANEL,
@@ -405,7 +405,7 @@ export func build_side(IdeApp app): TabControl {
     //   点击跳转由 app_layout 注册（这里拿不到 app_actions.open_path，避免循环 import）
     var refPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     app.refsTree = SDL3.createTreeView({
-        font_size: 13.0,
+        font_size: 11.5,
         item_h: 24,
         indent: 8,
         image_size: 16,
@@ -436,7 +436,7 @@ export func build_side(IdeApp app): TabControl {
     outlinePage.add(oh, {basis: 36, shrink: 0, align: 3})
 
     app.outlineTree = SDL3.createTreeView({
-        font_size: 13.0,
+        font_size: 11.5,
         item_h: 24,
         indent: 12,
         image_size: 16,
@@ -458,7 +458,7 @@ export func build_side(IdeApp app): TabControl {
 
     // ==================== 页 3：AI 助手（占位）====================
     var aiPage = SDL3.createVBox({pad_x: 12, pad_y: 10, spacing: 6})
-    aiPage.add(SDL3.createLabel({text: "（AI 助手后续接入）", font_size: 13.0,
+    aiPage.add(SDL3.createLabel({text: "（AI 助手后续接入）", font_size: 11.5,
                                  text_color: th.DIM}), {basis: 22, shrink: 0, align: 0})
     tabs.setPageLayout(3, aiPage)
 

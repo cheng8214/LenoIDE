@@ -6,7 +6,7 @@
 // 存什么（"所有选项"）：
 //   · 布局：三根 splitter 的比例（左栏 / 右栏 / 底部面板）
 //   · 面板显隐：工程资源管理器、控件工具箱、属性面板
-//   · 编辑器：自动换行 / 缩进参考线 / 当前行高亮 / 颜色色块
+//   · 编辑器：自动换行 / 缩进参考线 / 当前行高亮 / 颜色色块 / 字号
 //   · 界面：底部页签选中项（终端 / 日志 / 问题）
 //   · 窗口尺寸
 //
@@ -34,6 +34,7 @@ export struct Settings {
     bool colorSwatches = true
     bool autoSave = false        // 编辑停手后自动保存
     bool paramHint = true        // 输入参数时显示签名/当前参数提示
+    float fontSize = 15.0        // 代码编辑器字号（Alt+滚轮缩放后持久化）
     int bottomTab = 0            // 底部页签：0 终端 / 1 日志 / 2 问题 / 3 设计器
     int winW = 1440
     int winH = 880
@@ -50,6 +51,15 @@ var g_s = new Settings()
 var g_loaded = false
 
 export func get(): Settings { return g_s }
+
+// Alt+滚轮每动一格就写一次盘：用户明确要求"字号改变记得保存"，
+// 不能等退出才写（强杀 / 崩溃时会丢）。范围与编辑器的缩放上下限一致。
+export func set_font_size(float size) {
+    if size < 9.0 or size > 32.0 { return }
+    if g_s.fontSize == size { return }
+    g_s.fontSize = size
+    write()
+}
 
 export func path(): string {
     // 自测 / 便携模式：LENOIDE_SETTINGS 直接指定配置文件（不碰用户 ~/.lenoide）
@@ -92,6 +102,9 @@ export func load() {
         g_s.colorSwatches = _bool(q2.get("colors", g_s.colorSwatches))
         g_s.autoSave = _bool(q2.get("autosave", g_s.autoSave))
         g_s.paramHint = _bool(q2.get("paramhint", g_s.paramHint))
+        g_s.fontSize = _float(q2.get("fontsize", g_s.fontSize))
+        // 老配置没有这个键 ⇒ 保持 15；手改坏了也不能让编辑器字号离谱
+        if g_s.fontSize < 9.0 or g_s.fontSize > 32.0 { g_s.fontSize = 15.0 }
     }
     var ui = d.get("ui", null)
     if ui is Dict {
@@ -230,7 +243,8 @@ export func write() {
                        "inspector": g_s.showInspector},
             "editor": {"wrap": g_s.wordWrap, "guides": g_s.indentGuides,
                        "curline": g_s.curLine, "colors": g_s.colorSwatches,
-                       "autosave": g_s.autoSave, "paramhint": g_s.paramHint},
+                       "autosave": g_s.autoSave, "paramhint": g_s.paramHint,
+                       "fontsize": g_s.fontSize},
             "ui": {"bottomTab": g_s.bottomTab},
             "window": {"w": g_s.winW, "h": g_s.winH},
             "recent": g_s.recent,

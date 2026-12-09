@@ -13,19 +13,19 @@ export func build_status(IdeApp app): Panel {
     var h = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 10})
 
     app.statusLeft = SDL3.createLabel({
-        text: "", font_size: th.FS_SMALL, text_color: th.TEXT
+        text: "", font_size: 11.5, text_color: th.TEXT
     })
     // 左边文件名：自然宽度、窄窗口时收缩（不再靠 grow 把右边顶出去）
     h.add(app.statusLeft, {grow: 1, shrink: 1})
 
-    h.add(SDL3.createLabel({text: "Leno", font_size: th.FS_SMALL,
+    h.add(SDL3.createLabel({text: "Leno", font_size: 11.5,
                             text_color: th.MUTED}), {basis: 40, shrink: 0})
-    h.add(SDL3.createLabel({text: "UTF-8", font_size: th.FS_SMALL,
+    h.add(SDL3.createLabel({text: "UTF-8", font_size: 11.5,
                             text_color: th.MUTED}), {basis: 48, shrink: 0})
-    h.add(SDL3.createLabel({text: "空格: 4", font_size: th.FS_SMALL,
+    h.add(SDL3.createLabel({text: "空格: 4", font_size: 11.5,
                             text_color: th.MUTED}), {basis: 56, shrink: 0})
     app.statusInfo = SDL3.createLabel({
-        text: "LenoIDE 0.1.0", font_size: th.FS_SMALL, text_color: th.MUTED
+        text: "LenoIDE 0.1.0", font_size: 11.5, text_color: th.MUTED
     })
     // ★ 2026-12-08：状态消息原来是 **固定 basis:180** ⇒ 长消息直接被裁（用户实测 ✗）。
     //   改成吃掉全部剩余宽度、右对齐；窄窗口时收缩，完整文本放到悬停提示里（见 set_status ✓）
