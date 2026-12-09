@@ -175,7 +175,8 @@ func _icon(string kind): string {
 }
 
 // 返回 TreeView 用的分组节点：文件 -> 符号（行号 badge，点击跳到具体行）
-export func build_items(string root, string activePath): Array[Dict] {
+// openedPaths：重建时沿用用户之前展开的文件（切标签/保存后刷新不该把别的分支全收起来）
+export func build_items(string root, string activePath, Array[string] openedPaths = null): Array[Dict] {
     Array[Dict] items = []
     if root == "" or not dirs.exists(root) { return items }
     Array[string] paths = []
@@ -184,6 +185,10 @@ export func build_items(string root, string activePath): Array[Dict] {
 
     int total = 0
     string active = if activePath == "" then "" else _norm(activePath)
+    Array[string] opened = []
+    if openedPaths != null {
+        for openedPaths to op { if op != "" { opened.add(_norm(op)) } }
+    }
     for paths to p {
         if total >= IDX_MAX_SYMBOLS { break }
         var syms = scan_file(p)
@@ -200,13 +205,16 @@ export func build_items(string root, string activePath): Array[Dict] {
             })
             total = total + 1
         }
+        string np = _norm(p)
+        bool isOpen = active != "" and np == active
+        for opened to o { if o == np { isOpen = true; break } }
         items.add({
             "text": dirs.basename(p),
             "image": th.icon_path("file"),
-            "expanded": active != "" and _norm(p) == active,
+            "expanded": isOpen,
             "badge": _str(kids.len()),
             "tip": p,
-            "data": {"kind": "file"},
+            "data": {"kind": "file", "path": p},
             "children": kids
         })
     }

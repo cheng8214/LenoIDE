@@ -319,12 +319,54 @@ export func refresh_widget_tree(IdeApp app) {
     app.sideTree.set_items(items)
 }
 
-// 重建全工程符号大纲；activePath 决定哪个文件默认展开
+// 大纲树重建时保住用户现场（★ 2026-12-09）：
+//   点符号 → open_path → on_tab_changed → refresh_outline。原来只按 activePath 展开
+//   当前文件，结果其它已经展开的文件全被收起（用户实测）✗
+//   build_items 给文件节点 data.path 存了稳定标识，这里按它恢复展开/选中/滚动。
+func _outline_expanded_paths(IdeApp app): Array[string] {
+    Array[string] out = []
+    int id = 1
+    while id <= 5000 {
+        var n = app.outlineTree.get_node(id)
+        if n.id < 0 { break }
+        if n.expanded and n.hasChildren {
+            string p = _str(n.data.get("path", ""))
+            if p != "" { out.add(p) }
+        }
+        id = id + 1
+    }
+    return out
+}
+
+// 重建全工程符号大纲；activePath 只是"额外展开当前文件"，不覆盖已有展开状态
 export func refresh_outline(IdeApp app, string root, string activePath) {
     g_outlineRoot = root
     g_outlineActive = activePath
     if app.outlineTree == null { return }
-    app.outlineTree.set_items(idxmod.build_items(root, activePath))
+    Array[string] opened = _outline_expanded_paths(app)
+    var sel = app.outlineTree.get_selected_node()
+    string selPath = ""
+    int selLine = -1
+    if sel.id >= 0 {
+        selPath = _str(sel.data.get("path", ""))
+        selLine = _int(sel.data.get("line", -1))
+    }
+    float scroll = app.outlineTree.get_scroll()
+    app.outlineTree.set_items(idxmod.build_items(root, activePath, opened))
+    if selPath != "" and selLine >= 0 {
+        int id = 1
+        while id <= 5000 {
+            var n = app.outlineTree.get_node(id)
+            if n.id < 0 { break }
+            if _str(n.data.get("path", "")) == selPath
+               and _int(n.data.get("line", -1)) == selLine {
+                app.outlineTree.select(id)
+                break
+            }
+            id = id + 1
+        }
+    }
+    app.outlineTree.set_scroll(scroll)   // select 会 ensure_visible，最后还原滚动位置
 }
 
 export func build_side(IdeApp app): TabControl {
