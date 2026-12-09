@@ -32,10 +32,12 @@ export const FS          = 15.0
 export const FS_SMALL    = 13.5
 export const FS_TITLE    = 14.0
 
-// 代码字体：整行用同一个字体，避免中英混排基线错乱。
-// Consolas 无中文字形，挂 fallback 后中文按 fallback 行盒绘制会下沉且发虚；
-// 微软雅黑中英文齐全、基线一致、ClearType 清晰，视觉上最接近 VSCode 中文注释。
-export const CODE_FONT   = "C:\\Windows\\Fonts\\msyh.ttc"
+// 代码字体：等宽 Consolas，`()` 中间有 VSCode 那种字格留白，列也对齐。
+// ★ 2026-12-09：Consolas 无中文字形，fallback 到雅黑时中文曾整体下沉一截（SDL_ttf 3.2.2
+//   按 fallback 字体自己的 ascent 定位，雅黑 16 vs Consolas 12）。已在框架层修复并重编
+//   SDL3_ttf.dll（见 LenoMoudleSrc/LenoSDL3/src/sdl3_ttf/src/SDL_ttf.c 的 CollectGlyphs），
+//   实测中英基线正常，故这里从 msyh.ttc 切回等宽字体。
+export const CODE_FONT   = "C:\\Windows\\Fonts\\consola.ttf"
 
 // 图标资源：全部用 LenoIDE 自己的图标（tools/gen_icons.py 生成），不依赖任何其它工程
 const ICON_DIR = "D:\\CLeno\\LenoIDE\\assets\\icons\\"
