@@ -15,7 +15,15 @@ const TREE_MAX_DEPTH = 4
 const TREE_MAX_NODES = 1200
 const TREE_MAX_PER_DIR = 300
 
-func dir_kids(string path, int depth, Array[int] budget): Array[Dict] {
+func _path_expanded(Array[string] paths, string p): bool {
+    for paths to x { if x == p { return true } }
+    return false
+}
+
+// ★ 2026-12-09：刷新资源树时把上次展开的目录原样带回来。
+//   原来目录节点写死 expanded:false ⇒ 只要 set_items 重建（刷新/重命名/新建），
+//   用户手工展开的层级全被收起，看起来像"刷新把树重置了"。
+func dir_kids(string path, int depth, Array[int] budget, Array[string] expandedPaths): Array[Dict] {
     Array[Dict] out = []
     if depth > TREE_MAX_DEPTH { return out }
     var names = dirs.listdir(path)
@@ -42,13 +50,12 @@ func dir_kids(string path, int depth, Array[int] budget): Array[Dict] {
             // 预算用完 / 到深度上限 ⇒ 目录照样列出来（有箭头就能点），只是这次不展开
             Array[Dict] kids = []
             if depth < TREE_MAX_DEPTH and budget[0] > 0 {
-                kids = dir_kids(full, depth + 1, budget)
+                kids = dir_kids(full, depth + 1, budget, expandedPaths)
             }
-            // 一律默认收起（2026-12-06 用户实测）：之前"内容少的一级目录自动展开"会让
-            // dist/docs/images/test 开着、cache/lib/tools 关着，看着毫无规律。
+            // ★ 2026-12-09：默认仍全收起（不乱猜该展开谁），但刷新重建时按路径恢复用户上次展开的目录。
             // data.path/is_dir 供资源管理器右键菜单判断"文件 or 文件夹"（两种菜单不同）
             dirsOnly.add({text: n, image: th.icon_path("open"),
-                          expanded: false,
+                          expanded: _path_expanded(expandedPaths, full),
                           tip: "文件夹（点一下展开 / 收起）",
                           data: {path: full, is_dir: true},
                           children: kids})
@@ -77,6 +84,11 @@ export func file_tip(string name): string {
 }
 
 export func dir_nodes(string root): Array[Dict] {
+    return dir_nodes_ex(root, [])
+}
+
+// 刷新重建专用：把上次展开的目录路径带进来（Leno 的默认参数不支持数组字面量，故拆成独立入口）
+export func dir_nodes_ex(string root, Array[string] expandedPaths): Array[Dict] {
     Array[int] budget = [TREE_MAX_NODES]
-    return dir_kids(dirs.abspath(root), 0, budget)
+    return dir_kids(dirs.abspath(root), 0, budget, expandedPaths)
 }

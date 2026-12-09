@@ -7,3 +7,5 @@ license = "Apache-2.0"
 
 [requires]
 LenoSDL3 = ">=0.1.0"
+# 目录变化监控（自动刷新资源管理器）
+LenoFS = ">=0.2.0"

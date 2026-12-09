@@ -2,6 +2,8 @@
 // 只改状态、不建控件。
 import "SDL3" as SDL3
 use SDL3.(HiSpan, Color, CompletionItem, MenuBar)
+import "FS" as fs
+use fs.Watcher
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "new_project.leno" as newproj
@@ -30,6 +32,13 @@ import "../data/project.leno" as proj
 use proj.ProjectInfo
 
 export NewProjectDialog? g_newDialog = null       // 模块级单例（不放 IdeApp struct，避免跨模块字段错位）
+
+// ★ 2026-12-09：工程目录变化监控（LenoFS.watch，Windows 走内核事件、其它平台轮询）
+//   watch_demo.leno 已验证的 poll 模型：非阻塞、不需要后台线程，主线程定时器里收事件即可。
+Watcher? g_treeWatcher = null
+bool     g_treeRefreshPending = false
+float    g_treeChangeAt = 0.0
+const float TREE_AUTO_REFRESH_MS = 250.0    // 保存一次会连报多条，防抖到 250ms 再重建整棵树
 // 已打开工程的根目录（**"" = 没有打开工程**）。
 // ★ 2026-12-06 拆分：以前默认值写成 "D:\\CLeno"，它同时被当"新建/打开工程对话框的默认目录"用
 //   ⇒ 刚启动没开工程时点「刷新」，`ctx_rebuild_tree` 看到非空就列目录，资源管理器直接列出
@@ -148,6 +157,7 @@ export func close_project(IdeApp app) {
 
 func close_project_now(IdeApp app) {
     string root = g_projectRoot
+    tree_watch_stop()                // 旧工程的监控必须先停，别继续给它发刷新
     lsp.cancel()                     // 会话收掉（下次检查会重新拉起，rootUri 也跟着变）
     editor.close_all(app)
     g_projectRoot = ""
@@ -194,13 +204,15 @@ export func open_project_dir(IdeApp app, string dir) {
     side.refresh_widget_tree(app)
     sync_menu_checks(app)             // 最近工程 + 「关闭当前工程」的可用状态
     string entryAbs = proj.entry_path(info)
-    if entryAbs != "" {
-        app.set_status("已打开工程: " + root + "（入口 " + info.entry + "）")
-    } else {
-        app.set_status("已打开工程: " + root)
-    }
-
+    // ★ 2026-12-09：workspace 文件写完之后再启动监控，避免自己写文件触发一次假刷新。
+    bool watching = tree_watch_start(app)
     if entryAbs != "" and files.exists(entryAbs) { open_path(app, entryAbs) }
+    string tail = if watching then " · 目录自动刷新已开启" else " · 目录监控启动失败"
+    if entryAbs != "" {
+        app.set_status("已打开工程: " + root + "（入口 " + info.entry + "）" + tail)
+    } else {
+        app.set_status("已打开工程: " + root + tail)
+    }
 }
 
 // 工程属性保存后：重读 leno.toml，刷新工程名 / 标题
@@ -1898,8 +1910,112 @@ int g_editMode = 0
 string g_editDir = ""         // 新建的目标目录
 bool g_editNewIsDir = false
 
+// ★ 2026-12-09：刷新资源树时保留用户的浏览现场（展开目录 / 选中项 / 滚动位置）。
+//   TreeView.set_items 会重置展开、选中和 scroll，原来刷新一下树就"回到刚打开的样子"；
+//   这里按节点 data.path（稳定标识，不依赖重建后重新分配的 id）跨重建对账。
+//   ⚠ 只用于同一工程的重建（刷新 / 重命名 / 新建）；打开新工程直接 set_items，不该继承旧现场。
+func _tree_expanded_paths(IdeApp app): Array[string] {
+    Array[string] out = []
+    int id = 1
+    while id <= 5000 {
+        var n = app.explorer.get_node(id)
+        if n.id < 0 { break }
+        // hasChildren 而不是 children.len()：预算/深度截断的目录仍有箭头、也能展开，但 children 是空的
+        if n.expanded and n.hasChildren {
+            string p = _str(n.data.get("path", ""))
+            if p != "" { out.add(p) }
+        }
+        id = id + 1
+    }
+    return out
+}
+
+func _tree_selected_path(IdeApp app): string {
+    var n = app.explorer.get_selected_node()
+    if n.id < 0 { return "" }
+    return _str(n.data.get("path", ""))
+}
+
+func _restore_tree_view_state(IdeApp app, string selPath, float scroll) {
+    if selPath != "" {
+        int id = 1
+        while id <= 5000 {
+            var n = app.explorer.get_node(id)
+            if n.id < 0 { break }
+            if _str(n.data.get("path", "")) == selPath {
+                app.explorer.select(id)
+                break
+            }
+            id = id + 1
+        }
+    }
+    // select() 会 ensure_visible 改滚动条；最后按原值覆盖，刷新前后视觉位置完全一致
+    app.explorer.set_scroll(scroll)
+}
+
 func ctx_rebuild_tree(IdeApp app) {
-    if g_projectRoot != "" { app.explorer.set_items(tree.dir_nodes(g_projectRoot)) }
+    if g_projectRoot == "" { return }
+    Array[string] opened = _tree_expanded_paths(app)
+    string selPath = _tree_selected_path(app)
+    float scroll = app.explorer.get_scroll()
+    app.explorer.set_items(tree.dir_nodes_ex(g_projectRoot, opened))
+    _restore_tree_view_state(app, selPath, scroll)
+}
+
+// ==================== 工程目录自动刷新（★ 2026-12-09）====================
+// 参照 LenoFS 的 watch_demo.leno：fs.watch + 主线程 poll（Leno 闭包不能跨线程，
+// 所以不用回调式 API）。Windows 走 ReadDirectoryChangesW 内核事件，其它平台走轮询。
+// 只把"结构会变"的事件计入：add / del / rename / overflow；单纯 mod（保存文件）不改目录树，
+// 刷了也是白刷。事件爆发时 250ms 防抖，一次重建即可。
+func _tree_watch_noise(): Array[string] {
+    // 与 data/tree.leno 的跳过口径一致：隐藏缓存 / 版本库 / 依赖目录不值得触发刷新。
+    return ["$RECYCLE.BIN", "System Volume Information", ".git", "node_modules",
+            ".lenocache", ".lenocache_lsp"]
+}
+
+export func tree_watch_stop() {
+    if g_treeWatcher is Watcher => w { w.stop() }
+    g_treeWatcher = null
+    g_treeRefreshPending = false
+}
+
+export func tree_watch_start(IdeApp app): bool {
+    tree_watch_stop()
+    if g_projectRoot == "" { return false }
+    var w = fs.watch(g_projectRoot, true, "auto", _tree_watch_noise())
+    if not fs.isWatching(w) {
+        app.set_status("目录监控启动失败: " + w.err)
+        return false
+    }
+    g_treeWatcher = w
+    return true
+}
+
+export func tree_watch_poll(IdeApp app) {
+    if g_treeWatcher is Watcher => w {
+        Array[Dict] evs = w.poll()
+        if evs.len() == 0 { return }
+        bool need = false
+        for evs to ev {
+            string act = _str(ev.get("action", ""))
+            if act == "add" or act == "del" or act == "rename" or act == "overflow" {
+                need = true
+                break
+            }
+        }
+        if need {
+            g_treeRefreshPending = true
+            g_treeChangeAt = times.ms()
+        }
+    }
+}
+
+export func tree_watch_tick(IdeApp app) {
+    if not g_treeRefreshPending { return }
+    if times.ms() - g_treeChangeAt < TREE_AUTO_REFRESH_MS { return }
+    g_treeRefreshPending = false
+    ctx_rebuild_tree(app)      // 复用手动刷新的入口 ⇒ 展开目录/选中项/滚动位置同样保留
+    app.set_status("资源管理器已自动刷新")
 }
 
 export func explorer_context(IdeApp app, int id, float mx, float my) {

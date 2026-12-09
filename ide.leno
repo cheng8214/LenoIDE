@@ -45,6 +45,11 @@ main() {
     app.win.setMinSize(1000, 640)
     layout.build(app)
 
+    // ★ 2026-12-09：LenoFS.watch 是 poll 模型（无后台线程），必须主动收事件。
+    //   窗口静止时 SDL 不重绘 ⇒ onRender 不一定跑，所以用 120ms 定时器把 poll 叫醒。
+    //   真正重建前在 app_actions 里做了 250ms 防抖，保存文件连发多条事件也只刷一次。
+    app.win.addTimer(120, func() { act.tree_watch_poll(app); act.tree_watch_tick(app) })
+
     // 全局快捷键（菜单里显示的组合键在这里真正生效）
     app.win.addShortcut("Ctrl+N", func() { act.new_project(app) })
     app.win.addShortcut("Ctrl+O", func() { act.open_project(app) })
@@ -128,6 +133,7 @@ main() {
         func(Renderer r) { r.clearColor(th.BG) }
     )
 
+    act.tree_watch_stop()             // 退出前关掉目录监控，释放 native watch 句柄
     // 退出前落盘一次：捕捉拖动 splitter / 切页签 / 改窗口大小这些"没有回调"的变化
     settings.capture_session(app, act.project_root())
     settings.save(app)

@@ -1,6 +1,6 @@
 // app/confirm.leno —— 通用确认浮层（窗口内模态卡片）
 //
-// 目前用于「关闭未保存的标签」：文案 + 取消 / 关闭 两个按钮。
+// 用于「关闭未保存的标签 / 删除文件」等场景：文案 + 取消 / 确认 两个按钮。
 // 单例复用：每次 ask 只换文案和回调，不重复建控件。
 import "SDL3" as SDL3
 use SDL3.(OverlayDialog, VBox, HBox, Label, Button)
@@ -16,29 +16,31 @@ export struct ConfirmDialog {
 
 export ConfirmDialog? g_confirm = null
 
-// 打开确认框；用户点「关闭」才执行 onOk（「取消」/✕/遮罩都不回调）
+// 打开确认框；用户点「确认」才执行 onOk（「取消」/✕/遮罩都不回调）
 export func ask(IdeApp app, string msg, func():void onOk) {
     if g_confirm == null {
+        // ★ 2026-12-09：原来 440x210 + 56px 文案区，实际上只有一行短句 ⇒ 大片空白很不协调。
+        //   收紧到 340x126（标题行 34），文案和按钮按内容居中；删除/关闭这类破坏性动作仍用红色强调。
         var d = SDL3.createOverlayDialog({
-            w: 440, h: 210, title: "确认",
+            w: 340, h: 126, title: "确认", title_h: 34,
             bg_color: th.BG_PANEL, border_color: th.LINE,
-            text_color: th.TEXT, title_size: 15.0,
+            text_color: th.TEXT, title_size: 14.0,
             close_hover_color: th.RED
         })
 
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 440, h: 170,
-                                  pad_x: 24, pad_y: 12, spacing: 6})
-        var msgLbl = SDL3.createLabel({text: "", font_size: 14.0, text_color: th.TEXT})
-        vb.add(msgLbl, {basis: 56, shrink: 1, align: 0})
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 340, h: 92,
+                                  pad_x: 18, pad_y: 6, spacing: 4})
+        var msgLbl = SDL3.createLabel({text: "", font_size: 14.0, text_color: th.TEXT, align: 1})
+        vb.add(msgLbl, {basis: 30, shrink: 1, align: 1})
 
-        var row = SDL3.createHBox({pad_x: 0, pad_y: 10, spacing: 10, justify: 1})
-        var cancel = SDL3.createButton({text: "取消", w: 90, h: 34, font_size: 14,
+        var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8, justify: 1})
+        var cancel = SDL3.createButton({text: "取消", w: 84, h: 30, font_size: 13,
                                         bg_color: th.BG_PANEL2, text_color: th.TEXT,
                                         border: false, radius: 4})
         cancel.on_click(func() { d.hide() })
-        row.add(cancel, {basis: 90, shrink: 0})
+        row.add(cancel, {basis: 84, shrink: 0})
 
-        var ok = SDL3.createButton({text: "关闭", w: 96, h: 34, font_size: 14,
+        var ok = SDL3.createButton({text: "确认", w: 84, h: 30, font_size: 13,
                                     bg_color: th.RED, text_color: #FFFFFFFF,
                                     border: false, radius: 4})
         ok.on_click(func() {
@@ -49,8 +51,8 @@ export func ask(IdeApp app, string msg, func():void onOk) {
                 if cb != null { cb() }
             }
         })
-        row.add(ok, {basis: 96, shrink: 0})
-        vb.add(row, {basis: 50, shrink: 0, align: 3})
+        row.add(ok, {basis: 84, shrink: 0})
+        vb.add(row, {basis: 36, shrink: 0, align: 3})
         d.set_body(vb)
 
         var p = new ConfirmDialog()
