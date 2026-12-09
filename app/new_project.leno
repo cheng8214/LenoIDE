@@ -56,6 +56,26 @@ func toml_content(string name, int tmpl): string {
          + dep
 }
 
+const UI_PACK_RESOURCE_LINE = "resources = [\"ui/**/*.ui\"]"
+
+// 单文件打包必须显式声明 .ui 资源：否则 exe 运行时找不到 ui/main.ui，
+// main() 里 `if not w.win.ok { return }` 直接静默退出（用户实测"打包窗口打不开"）✗
+// 老工程没有 resource.toml，这里在打包前自动补一份；已有配置只补缺失的 resources 行。
+export func ensure_pack_resources(string root): bool {
+    string rp = dirs.join(root, "resource.toml")
+    if files.exists(rp) {
+        string txt = files.read(rp)
+        if txt.find("resources") >= 0 { return true }
+        if txt.find("[pack]") < 0 { txt = txt + "\n[pack]\n" }
+        files.write(rp, txt + UI_PACK_RESOURCE_LINE + "\n")
+        return true
+    }
+    if not dirs.is_dir(dirs.join(root, "ui")) { return true }
+    files.write(rp, "# 由 LenoIDE 生成：单文件打包时内嵌 .ui 布局\n"
+                  + "[pack]\nonefile = true\n" + UI_PACK_RESOURCE_LINE + "\n")
+    return true
+}
+
 func main_console(string name): string {
     return "// " + name + " —— 控制台程序\n"
          + "// 用 LenoIDE 新建，直接运行：leno main.leno\n"
@@ -186,6 +206,7 @@ export func create_project(string root, string name, int tmpl): string {
     if tmpl == 1 {
         dirs.mkdir_p(dirs.join(proj, "ui"))
         files.write(dirs.join(proj, "ui/main.ui"), main_ui(name))
+        ensure_pack_resources(proj)   // 窗口工程天生要能打包：.ui 必须进内嵌资源
     }
     return mainPath
 }

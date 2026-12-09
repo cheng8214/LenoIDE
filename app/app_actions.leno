@@ -1249,6 +1249,9 @@ export func build(IdeApp app) {
         app.set_status("工程没有可打包入口（leno.toml 的 entry 或 main.leno）")
         return
     }
+    // 老窗口工程可能没有 resource.toml ⇒ 打包前补上 .ui 资源声明，
+    // 否则单文件 exe 运行时 load_ui 找不到布局，窗口直接不出现 ✗
+    newproj.ensure_pack_resources(info.root)
     save_all(app)                     // 先把脏标签都写盘，别打进旧代码
     for app.tabDirty.len() to i {
         if app.tabDirty[i] {
@@ -1259,6 +1262,14 @@ export func build(IdeApp app) {
     string lenoExe = _executable()
     var envExe = _env("LENO_EXE")
     if envExe != null and envExe != "" { lenoExe = envExe }
+
+    // 打包器按入口文件名出 exe（main.leno → main.exe）；同时复制一份工程名 exe，
+    // 免得用户照工程名去找 dist\MyLenoApp.exe 时以为"没打出来"（用户实测）✗
+    string appName = info.name
+    if appName == "" { appName = dirs.basename(info.root) }
+    string entryFile = dirs.basename(ep)
+    string exeFrom = "dist\\" + entryFile.replace(".leno", "") + ".exe"
+    string exeTo = "dist\\" + appName + ".exe"
 
     g_runSeq = g_runSeq + 1
     string tag = "lenoide_build_" + _str(_pid()) + "_" + _str(g_runSeq)
@@ -1271,6 +1282,8 @@ export func build(IdeApp app) {
                + "\"" + lenoExe + "\" -p --onefile \"" + info.entry + "\" 2>&1\r\n"
                + "set RC=%ERRORLEVEL%\r\n"
                + "if exist dist echo [打包] 产物在 dist 目录\r\n"
+               + "if /I not \"" + exeFrom + "\"==\"" + exeTo + "\" if exist \"" + exeFrom + "\" copy /Y \"" + exeFrom + "\" \"" + exeTo + "\" >nul\r\n"
+               + "if exist \"" + exeTo + "\" echo [打包] 可直接运行: " + exeTo + "\r\n"
                + "echo %RC% > \"" + g_runDone + "\"\r\n"
     files.write(g_runBat, bat)
 

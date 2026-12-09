@@ -21,6 +21,7 @@ import files
 import dirs
 
 main() {
+    _console(false)
     SDL3.ttfInit()
     // 浅色主题必须在建控件之前设：菜单 / 标题栏 / 输入框都在构造时读主题
     SDL3.setTheme(SDL3.lightTheme())
