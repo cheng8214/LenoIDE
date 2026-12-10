@@ -840,19 +840,21 @@ func _opts_for(Dict p, float dw, float dh, string typ): Dict {
 
 // 按控件类型建"真控件"（预览直接调它的 render ⇒ 外观和真程序一模一样）
 func _make_widget(string typ, Dict o): Widget? {
-    if typ == "Button" { return SDL3.createButton(o) }
-    eif typ == "Label" { return SDL3.createLabel(o) }
-    eif typ == "Edit" { return SDL3.createEdit(o) }
-    eif typ == "ComboBox" { return SDL3.createComboBox(o) }
-    eif typ == "CheckBox" { return SDL3.createCheckBox(o) }
-    eif typ == "RadioButton" { return SDL3.createRadioButton(o) }
-    eif typ == "Slider" { return SDL3.createSlider(o) }
-    eif typ == "ProgressBar" { return SDL3.createProgressBar(o) }
-    eif typ == "ImageView" { return SDL3.createImageView(o) }
-    eif typ == "Canvas" { return SDL3.createCanvas(o) }
-    // ★ 2026-12-11：Table 进 .ui 后，设计页也要能预览（sdl_ui 已支持建 Table）
-    eif typ == "Table" { return SDL3.createTable(o) }
-    return null
+    switch typ {
+        case "Button"      { return SDL3.createButton(o) }
+        case "Label"       { return SDL3.createLabel(o) }
+        case "Edit"        { return SDL3.createEdit(o) }
+        case "ComboBox"    { return SDL3.createComboBox(o) }
+        case "CheckBox"    { return SDL3.createCheckBox(o) }
+        case "RadioButton" { return SDL3.createRadioButton(o) }
+        case "Slider"      { return SDL3.createSlider(o) }
+        case "ProgressBar" { return SDL3.createProgressBar(o) }
+        case "ImageView"   { return SDL3.createImageView(o) }
+        case "Canvas"      { return SDL3.createCanvas(o) }
+        // ★ 2026-12-11：Table 进 .ui 后，设计页也要能预览（sdl_ui 已支持建 Table）
+        case "Table"       { return SDL3.createTable(o) }
+        default            { return null }        // 容器/未接的控件不建孤立件（几何由 _make_real 负责）
+    }
 }
 
 // 一个节点 → (真控件, 节点)。item = {data:{...}, children:[...]}；parent 为 null = 绝对定位
@@ -2607,12 +2609,14 @@ func _ui_add_opts(Dict d): Dict {
 
 // 建"真控件"：容器也要真身 —— 否则子项无处可挂、relayout() 无从算起
 func _make_real(string typ, Dict o): Widget? {
-    if typ == "HBox" { return SDL3.createHBox(o) }
-    if typ == "VBox" { return SDL3.createVBox(o) }
-    if typ == "AnchorBox" { return SDL3.createAnchorBox(o) }
-    if typ == "Panel" { return SDL3.createPanel(o) }
-    if typ == "ScrollView" { return SDL3.createScrollView(o) }
-    return _make_widget(typ, o)
+    switch typ {
+        case "HBox"       { return SDL3.createHBox(o) }
+        case "VBox"       { return SDL3.createVBox(o) }
+        case "AnchorBox"  { return SDL3.createAnchorBox(o) }
+        case "Panel"      { return SDL3.createPanel(o) }
+        case "ScrollView" { return SDL3.createScrollView(o) }
+        default           { return _make_widget(typ, o) }
+    }
 }
 
 // 把子控件挂到父容器（与 sdl_ui._attach 同口径）
