@@ -67,6 +67,218 @@ func _sel_toggle(int i) {
     }
     g_sels.add(i)
 }
+
+func _sel_in(int i): bool {
+    for g_sels to x { if x == i { return true } }
+    return false
+}
+
+// ==================== 撤销 / 重做（★ 2026-12-11）====================
+// 为什么用"整份 .ui 文本快照"：.ui 是 JSON，结构/属性/层级都是数据 ⇒ 快照一份文件就是
+// 一步完整状态，不用为每种操作写反向操作（写反向操作才是 bug 温床）。
+// 快照在**每次写盘前**拍（`_snap()`），故栈里存的是改动前的内容。
+const int UNDO_MAX = 40
+Array[string] g_undo = []
+Array[string] g_redo = []
+bool g_undoBusy = false            // 撤销/重做恢复期间别再压栈
+
+// 剪贴板：选中节点（含子树）的 JSON 文本 + 原 id（粘贴时插到原节点后面）
+Array[string] g_clipText = []
+Array[string] g_clipId = []
+
+// 框选（空白处拖）
+bool g_boxing = false
+bool g_boxAdd = false
+float g_boxX0 = 0.0, g_boxY0 = 0.0, g_boxX1 = 0.0, g_boxY1 = 0.0
+
+func _minf(float a, float b): float { return if a < b then a else b }
+func _maxf(float a, float b): float { return if a > b then a else b }
+
+// 拍快照（读磁盘上的旧内容；同内容不重复压栈）
+func _snap() {
+    if g_uiPath == "" or g_undoBusy { return }
+    string cur = ""
+    try { cur = files.read(g_uiPath) } catch e { return }
+    if cur == "" { return }
+    int n = g_undo.len()
+    if n > 0 and g_undo[n - 1] == cur { return }
+    g_undo.add(cur)
+    while g_undo.len() > UNDO_MAX { g_undo.remove(0) }
+    g_redo = []
+}
+
+// 所有 .ui 写盘都走这里（先快照再写）
+func _ui_write() {
+    _snap()
+    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+}
+
+// 用快照内容覆盖文件并重载（不清撤销栈）
+func _ui_restore(string text) {
+    g_undoBusy = true
+    files.write(g_uiPath, text)
+    ui_load(g_uiPath)
+    g_undoBusy = false
+    g_texDirty = true
+    SDL3.requestRedraw()
+}
+
+export func ui_undo(IdeApp app): bool {
+    if g_uiPath == "" { return false }
+    if g_undo.len() == 0 {
+        app.set_status("设计器：没有可撤销的操作")
+        return false
+    }
+    string prev = g_undo[g_undo.len() - 1]
+    g_undo.remove(g_undo.len() - 1)
+    string now = ""
+    try { now = files.read(g_uiPath) } catch e { now = "" }
+    if now != "" { g_redo.add(now) }
+    _ui_restore(prev)
+    side.refresh_widget_tree(app)
+    app.set_status("设计器：已撤销（还可撤销 " + _str(g_undo.len()) + " 步，Ctrl+Y 重做）")
+    return true
+}
+
+export func ui_redo(IdeApp app): bool {
+    if g_uiPath == "" { return false }
+    if g_redo.len() == 0 {
+        app.set_status("设计器：没有可重做的操作")
+        return false
+    }
+    string nxt = g_redo[g_redo.len() - 1]
+    g_redo.remove(g_redo.len() - 1)
+    string now = ""
+    try { now = files.read(g_uiPath) } catch e { now = "" }
+    if now != "" { g_undo.add(now) }
+    _ui_restore(nxt)
+    side.refresh_widget_tree(app)
+    app.set_status("设计器：已重做（还可重做 " + _str(g_redo.len()) + " 步）")
+    return true
+}
+
+// ---- 复制 / 粘贴 ----
+export func ui_copy(IdeApp app): bool {
+    if g_uiPath == "" { return false }
+    g_clipText = []
+    g_clipId = []
+    for _sel_list() to i {
+        if i < 0 or i >= g_nodes.len() or i >= g_docs.len() { continue }
+        var d = g_docs[i]
+        if d == null { continue }
+        g_clipText.add(jsons.encode(d))
+        g_clipId.add(g_nodes[i].name)
+    }
+    if g_clipText.len() == 0 {
+        app.set_status("设计器：没有可复制的控件")
+        return false
+    }
+    app.set_status("设计器：已复制 " + _str(g_clipText.len()) + " 个控件（Ctrl+V 粘贴）")
+    return true
+}
+
+// id 是否已存在（递归整棵树）
+func _id_exists(Dict d, string id): bool {
+    if _str(d.get("id", "")) == id { return true }
+    var kids = d.get("children", null)
+    if kids is Array {
+        for kids as Array to k {
+            if k is Dict => kd { if _id_exists(kd, id) { return true } }
+        }
+    }
+    return false
+}
+
+func _uniq_id(Dict doc, string base): string {
+    string b = if base == "" then "widget" else base
+    string cand = b + "_copy"
+    int n = 2
+    while _id_exists(doc, cand) {
+        cand = b + "_copy" + _str(n)
+        n = n + 1
+    }
+    return cand
+}
+
+// 在 arr 里找到 id 对应节点，把 node 插到它**后面**；递归进 children 时把子数组 set 回父 dict
+//   ⚠ children 取出来是拷贝 ⇒ 必须 set 回去（同 _ui_add_widget 的坑）
+func _insert_after(Array arr, string id, Dict node): bool {
+    for arr.len() to i {
+        var e = arr[i]
+        if not (e is Dict) { continue }
+        Dict d = e as Dict
+        if _str(d.get("id", "")) == id {
+            arr.insert(i + 1, node)
+            return true
+        }
+        var ck = d.get("children", null)
+        if not (ck is Array) { continue }
+        Array kids = []
+        for ck as Array to c { kids.add(c) }
+        if _insert_after(kids, id, node) {
+            d.set("children", kids)
+            return true
+        }
+    }
+    return false
+}
+
+func _select_by_ids(Array[string] ids) {
+    g_sels = []
+    g_sel = -1
+    for g_nodes.len() to i {
+        for ids to id {
+            if g_nodes[i].name == id {
+                g_sels.add(i)
+                g_sel = i
+                break
+            }
+        }
+    }
+}
+
+export func ui_paste(IdeApp app): bool {
+    if g_uiPath == "" or g_clipText.len() == 0 {
+        app.set_status("设计器：剪贴板为空（先 Ctrl+C 复制）")
+        return false
+    }
+    _snap()
+    Array[string] newIds = []
+    int n = g_clipText.len()
+    for 0 : n - 1 to k {
+        var dec = null
+        try { dec = jsons.decode(g_clipText[k]) } catch e { dec = null }
+        if not (dec is Dict) { continue }
+        // ⚠ 必须 Dict[string, any]：节点里既有 id（string）又有 x（int），裸 Dict 会被第一次写入定死类型
+        Dict[string, any] node = dec as Dict[string, any]
+        string nid = _uniq_id(g_uiDoc, _str(node.get("id", "")))
+        node.set("id", nid)
+        // 错开 16px，免得和原件完全重叠看不出来
+        if node.get("x", null) is int => xi { node.set("x", xi + 16) }
+        if node.get("y", null) is int => yi { node.set("y", yi + 16) }
+        string anchor = if k < g_clipId.len() then g_clipId[k] else ""
+        Array top = []
+        var kk = g_uiDoc.get("children", null)
+        if kk is Array { for kk as Array to e { top.add(e) } }
+        bool placed = false
+        if anchor != "" { placed = _insert_after(top, anchor, node) }
+        if not placed { top.add(node) }
+        g_uiDoc.set("children", top)
+        newIds.add(nid)
+    }
+    if newIds.len() == 0 {
+        app.set_status("设计器：粘贴失败（剪贴板内容不是合法节点）")
+        return false
+    }
+    _ui_write()
+    ui_load(g_uiPath)
+    _select_by_ids(newIds)
+    g_texDirty = true
+    SDL3.requestRedraw()
+    side.refresh_widget_tree(app)
+    app.set_status("设计器：已粘贴 " + _str(newIds.len()) + " 个控件（Ctrl+Z 可撤销）")
+    return true
+}
 float g_lastRefresh = 0.0
 // 工具箱拖放：当前"待放置"的控件类型（空 = 没有）
 string g_pendId = ""
@@ -638,6 +850,8 @@ func _make_widget(string typ, Dict o): Widget? {
     eif typ == "ProgressBar" { return SDL3.createProgressBar(o) }
     eif typ == "ImageView" { return SDL3.createImageView(o) }
     eif typ == "Canvas" { return SDL3.createCanvas(o) }
+    // ★ 2026-12-11：Table 进 .ui 后，设计页也要能预览（sdl_ui 已支持建 Table）
+    eif typ == "Table" { return SDL3.createTable(o) }
     return null
 }
 
@@ -1244,6 +1458,31 @@ func _show_window_props(IdeApp app) {
                    + " × " + _str(_int(g_winH + g_viewTop)))
 }
 
+// 框选松手：选中所有与选框相交的控件（是否清空旧选中在 _on_down 里按 Ctrl 决定）
+func _box_commit(IdeApp app) {
+    float x0 = _minf(g_boxX0, g_boxX1)
+    float y0 = _minf(g_boxY0, g_boxY1)
+    float x1 = _maxf(g_boxX0, g_boxX1)
+    float y1 = _maxf(g_boxY0, g_boxY1)
+    int last = -1
+    for g_nodes.len() to i {
+        var n = g_nodes[i]
+        bool hit = n.x < x1 and n.x + n.w > x0 and n.y < y1 and n.y + n.h > y0
+        if not hit { continue }
+        if not _sel_in(i) { g_sels.add(i) }
+        last = i
+    }
+    if last >= 0 { g_sel = last }
+    if g_sel >= 0 { _show_selected(app) }
+    else { side.refresh_widget_tree(app) }
+    if g_sels.len() > 1 {
+        app.set_status("已选 " + _str(g_sels.len()) + " 个控件（框选）—— 上方「对齐」按钮按整组对齐")
+    } else {
+        app.set_status("设计器：框选到 " + _str(g_sels.len()) + " 个控件")
+    }
+    SDL3.requestRedraw()
+}
+
 func _show_selected(IdeApp app) {
     if g_sel < 0 or g_sel >= g_nodes.len() { return }
     var n = g_nodes[g_sel]
@@ -1408,7 +1647,16 @@ func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
     // 普通点击 = 单选中（多选组重置）；点空白 = 清空
     if i >= 0 { g_sels = [i] } else { g_sels = [] }
     if i < 0 and g_uiMode {
-        _show_window_props(app)
+        // ★ 2026-12-11：空白处按下 = 起框选。位移 < 3px 松手仍按"点空白"处理（显示窗口属性），
+        //   这样单击空白的老行为不变；Ctrl 起框 = 累加。
+        var p0 = _to_design(cx, cy)
+        g_boxing = true
+        g_boxAdd = _ctrl_down()
+        g_boxX0 = p0[0]
+        g_boxY0 = p0[1]
+        g_boxX1 = p0[0]
+        g_boxY1 = p0[1]
+        if not g_boxAdd { g_sels = [] }
         _update_cursor(cv, cx, cy)
         SDL3.requestRedraw()
         return
@@ -1482,6 +1730,14 @@ func _on_drag(IdeApp app, Canvas cv, float cx, float cy, float dx, float dy) {
         SDL3.requestRedraw()
         return
     }
+    // 框选：只更新选框矩形（不移动任何控件）
+    if g_boxing {
+        var pb = _to_design(cx, cy)
+        g_boxX1 = pb[0]
+        g_boxY1 = pb[1]
+        SDL3.requestRedraw()
+        return
+    }
     if g_dragIdx < 0 or g_dragIdx >= g_nodes.len() { return }
     float nx = g_origX + (p[0] - g_downX)
     float ny = g_origY + (p[1] - g_downY)
@@ -1532,7 +1788,7 @@ func _ui_save(IdeApp app) {
         if d.has("w") or nd.w > 0.0 { d.set("w", _int(nd.w)) }
         if d.has("h") or nd.h > 0.0 { d.set("h", _int(nd.h)) }
     }
-    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    _ui_write()
     app.set_status("已保存 " + g_uiPath)
 }
 
@@ -2182,6 +2438,19 @@ func _on_up(IdeApp app, Canvas cv, float cx, float cy, int btn) {
     g_snapVX = -1.0                     // 松手就收掉吸附辅助线
     g_snapHY = -1.0
     if g_uiMode {
+        // 框选松手：位移小于 3px 当"点空白"（窗口属性），否则选中与选框相交的控件
+        if g_boxing {
+            g_boxing = false
+            float ddx = g_boxX1 - g_boxX0
+            float ddy = g_boxY1 - g_boxY0
+            if ddx * ddx + ddy * ddy < 9.0 {
+                _show_window_props(app)
+            } else {
+                _box_commit(app)
+            }
+            SDL3.requestRedraw()
+            return
+        }
         if (g_resizeIdx >= 0 and g_resizeMoved) or (g_dragIdx >= 0 and g_dragMoved) {
             _ui_save(app)
         }
@@ -2372,6 +2641,7 @@ func _rect_of(Widget w): Array[float] {
     eif w is SDL3.ImageView => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
     eif w is Canvas => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
     eif w is SDL3.ScrollView => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.Table => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
     return [0.0, 0.0, w.get_w(), w.get_h()]
 }
 
@@ -2423,6 +2693,8 @@ func _ui_walk(Array kids, int depth, any parent, string ptyp) {
 
 // 载入 .ui 到设计器状态
 export func ui_load(string path) {
+    // ★ 2026-12-11：换文件才清撤销栈/剪贴板；同文件的重载（每次改完都走这里）不能清
+    bool newFile = (g_uiPath != path)
     g_nodes = []
     g_rw = []
     g_docs = []
@@ -2434,6 +2706,12 @@ export func ui_load(string path) {
     g_uiDoc = {}
     g_snapVX = -1.0            // 换文件：上一次拖动的辅助线不能带过来
     g_snapHY = -1.0
+    if newFile {
+        g_undo = []
+        g_redo = []
+        g_clipText = []
+        g_clipId = []
+    }
     if not files.exists(path) { return }
     var d = null
     try { d = jsons.decode(files.read(path)) } catch e { return }
@@ -2541,7 +2819,7 @@ func _ui_add_widget(string pid, float x, float y): string {
         }
         hostKids.add(n)
         hd.set("children", hostKids)
-        files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+        _ui_write()
         ui_load(g_uiPath)
         return _str(n.get("id", ""))
     }
@@ -2556,7 +2834,7 @@ func _ui_add_widget(string pid, float x, float y): string {
     g_uiDoc.set("children", kids)
     // ⚠ 顺序不能反：`ui_load` 是**从文件重新读**的 —— 先 load 会把内存里刚加的节点丢掉，
     //   再写盘写回的就是旧内容（实测：拖进去的控件一个都没落盘）
-    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    _ui_write()
     ui_load(g_uiPath)
     return _str(n.get("id", ""))
 }
@@ -2619,6 +2897,19 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     //   松手回调丢失永久残留）。这里只画"刚算出来的"（300ms 内的，见 g_snapTick），
     //   并且用虚线、只跨卡片，视觉上不会再像一根乱窜的实线。
     _draw_snap_guides(r)
+    // 框选中的选框（半透明底 + 实线边）
+    if g_boxing {
+        float bx0 = g_ox + _minf(g_boxX0, g_boxX1) * g_scale
+        float by0 = g_oy + _minf(g_boxY0, g_boxY1) * g_scale
+        float bx1 = g_ox + _maxf(g_boxX0, g_boxX1) * g_scale
+        float by1 = g_oy + _maxf(g_boxY0, g_boxY1) * g_scale
+        if bx1 - bx0 > 1.0 and by1 - by0 > 1.0 {
+            r.setColor(#2F6FED22)
+            r.fillRect(bx0, by0, bx1 - bx0, by1 - by0)
+            r.setColor(th.ACCENT)
+            r.drawRect(bx0, by0, bx1 - bx0, by1 - by0)
+        }
+    }
     if g_nodes.len() == 0 and g_font != null {
         r.drawTextCentered(g_font, "这个 .ui 还没有控件（从下面工具箱拖进来）",
                            ox, cw, oy + ch * 0.5 - 8.0, th.DIM)
@@ -2808,7 +3099,7 @@ export func ui_add_field(IdeApp app, int idx, string key, string value) {
             doc.set(key, value)
         }
     }
-    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    _ui_write()
     ui_load(g_uiPath)
     g_sel = idx
     g_texDirty = true
@@ -3144,7 +3435,7 @@ export func ui_nudge(IdeApp app, int dx, int dy): bool {
         doc.set("y", ny)
     }
     // ⚠ 先写盘再 ui_load（ui_load 从文件重读，顺序反了改动会被旧内容覆盖 —— 同 ui_set_field）
-    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    _ui_write()
     ui_load(g_uiPath)
     g_sels = []
     for mov to i { if i >= 0 and i < g_nodes.len() { g_sels.add(i) } }
@@ -3254,7 +3545,7 @@ export func ui_align(IdeApp app, string which): bool {
         }
     }
     // 同 ui_nudge：先写盘再 ui_load（ui_load 从文件重读）
-    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    _ui_write()
     ui_load(g_uiPath)
     // ui_load 清了选中 ⇒ 整组按原下标恢复（节点顺序是 DFS 确定的，不会变）
     g_sels = []
@@ -3300,7 +3591,7 @@ export func ui_set_field(IdeApp app, int idx, string key, string value) {
         }
     }
     // ⚠ 先写盘再 ui_load（ui_load 是从文件重读的，顺序反了改动会被旧内容覆盖）
-    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    _ui_write()
     ui_load(g_uiPath)
     g_sel = idx
     g_texDirty = true
@@ -3372,7 +3663,7 @@ export func ui_delete_selected(IdeApp app): bool {
         return false
     }
     g_uiDoc.set("children", top)
-    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    _ui_write()
     ui_load(g_uiPath)
     g_sel = -1
     g_sels = []
@@ -3396,7 +3687,7 @@ export func ui_remove_field(IdeApp app, int idx, string key) {
         if doc == null { return }
         doc.remove(key)
     }
-    files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    _ui_write()
     ui_load(g_uiPath)
     g_sel = idx
     g_texDirty = true
@@ -3458,7 +3749,7 @@ export func build_ui_page(IdeApp app, string path): VBox {
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     var bar = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 6})
     bar.add(SDL3.createLabel({
-        text: "双击控件选事件/回调（写进 on）；Ctrl+点 多选（对齐/Delete 作用于整组）、拖动改位置、拖角柄改尺寸（底边中点只改高度）；左栏「UI 设计器 → 控件工具箱」拖进来新增",
+        text: "双击控件选事件/回调（写进 on）；Ctrl+点 多选、空白处拖动 = 框选；Ctrl+Z/Y 撤销重做、Ctrl+C/V 复制粘贴；拖动改位置、拖角柄改尺寸（底边中点只改高度）；左栏「UI 设计器 → 控件工具箱」拖进来新增",
         font_size: 12.0, text_color: th.MUTED
     }), {grow: 1, shrink: 1, align: 3})
     var sv = SDL3.createButton({
@@ -3527,12 +3818,21 @@ export func build_ui_page(IdeApp app, string path): VBox {
     // ★ 2026-12-08：画布聚焦时的键盘操作（画布内按下即聚焦，见 sdl_canvas）：
     //   Delete / Backspace = 删除选中控件（含子树）
     //   方向键            = 微调位置 1px（按住 Shift 一次 10px），按住不放可连续走
+    // ★ 2026-12-11：Ctrl+Z / Ctrl+Y 撤销重做、Ctrl+C / Ctrl+V 复制粘贴
     canvas.on_key(func(Event e): bool {
         if not e.isKeyDown() { return false }
         int sc = e.scancode()
+        int mod = e.keyMod()
+        if (mod & 192) != 0 {
+            if sc == Scancode.Z { return ui_undo(app) }
+            if sc == Scancode.Y { return ui_redo(app) }
+            if sc == Scancode.C { return ui_copy(app) }
+            if sc == Scancode.V { return ui_paste(app) }
+            return false
+        }
         if sc == Scancode.DELETE or sc == Scancode.BACKSPACE { return ui_delete_selected(app) }
         // SDL_KMOD_LSHIFT=1 / RSHIFT=2 ⇒ (mod & 3) != 0 即按住 Shift
-        int step = if (e.keyMod() & 3) != 0 then 10 else 1
+        int step = if (mod & 3) != 0 then 10 else 1
         if sc == Scancode.LEFT  { return ui_nudge(app, -step, 0) }
         if sc == Scancode.RIGHT { return ui_nudge(app,  step, 0) }
         if sc == Scancode.UP    { return ui_nudge(app, 0, -step) }
