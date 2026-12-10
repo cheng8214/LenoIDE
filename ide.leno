@@ -18,6 +18,8 @@ import "app/palette.leno" as palette
 import "ui/theme.leno" as th
 import "ui/designer.leno" as designer
 import "ui/wtoolbox.leno" as wtool
+import "ui/editor.leno" as editor
+import "app/bookmarks.leno" as bookmarks
 import files
 import dirs
 
@@ -51,6 +53,11 @@ main() {
     //   窗口静止时 SDL 不重绘 ⇒ onRender 不一定跑，所以用 120ms 定时器把 poll 叫醒。
     //   真正重建前在 app_actions 里做了 250ms 防抖，保存文件连发多条事件也只刷一次。
     app.win.addTimer(120, func() { act.tree_watch_poll(app); act.tree_watch_tick(app) })
+    // ★ 2026-12-11：面包屑 / 书签跟随光标与标签（200ms 轮询；只读行列 + 一次文本长度，
+    //   Edit 没暴露"光标移动"回调，轮询比加框架钩子更省事且零风险）
+    app.win.addTimer(200, func() { editor.refresh_crumbs(app); bookmarks.refresh(app) })
+    // 行号栏点击 = 切书签
+    editor.on_gutter(func(IdeApp a, int line) { bookmarks.toggle_line(a, line) })
 
     // 全局快捷键（菜单里显示的组合键在这里真正生效）
     app.win.addShortcut("Ctrl+N", func() { act.new_project(app) })
@@ -73,6 +80,11 @@ main() {
     palette.set_runner(func(IdeApp a, string menuName, string cmd) { act.menu(a, menuName, cmd) })
     app.win.addShortcut("Ctrl+P", func() { act.menu(app, "文件", "quick_open") })
     app.win.addShortcut("Ctrl+Shift+P", func() { act.menu(app, "视图", "command_palette") })
+    // ★ 2026-12-11：书签 + 标签操作
+    app.win.addShortcut("Ctrl+F2", func() { bookmarks.toggle(app) })
+    app.win.addShortcut("F8", func() { bookmarks.next(app) })
+    app.win.addShortcut("Shift+F8", func() { bookmarks.prev(app) })
+    app.win.addShortcut("Ctrl+Alt+W", func() { act.menu(app, "文件", "close_other_tabs") })
 
     // ★ 2026-12-06：命令行参数可以带工程 —— `leno ide.leno Win1.lenoide` 或目录
     //   （以后做文件关联后，双击 .lenoide 就是走这条路）
@@ -94,7 +106,6 @@ main() {
     // ★ 2026-12-06：恢复完标签后强制编辑器重建布局缓存。
     //   实测首帧缩进参考线画错，用户点一下触发重绘才正常 ⇒ 这里提前把重绘/重排做掉。
     for app.editors to ed { ed.invalidate_layout() }
-
     var shot = _env("IDE_SHOT")
     if shot == null { shot = "" }
     int shotAt = 20

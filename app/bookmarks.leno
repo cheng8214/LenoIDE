@@ -1,0 +1,122 @@
+// app/bookmarks.leno —— 行书签（★ 2026-12-11）
+//
+// 快捷键：Ctrl+F2 切换 / F8 下一个 / Shift+F8 上一个；行号栏**点一下号码区**也能切。
+// 行号栏的橙色小方块由框架 `Edit.set_marks()` 画（`sdl_edit` 的 marks 字段）。
+//
+// 已知限制（先记着，以后要做再改设计）：
+//   · 存的是**行号**，编辑时不做位移跟随 —— 在书签上方增删行，标记会偏。
+//     VSCode 用位置索引做，需要 Edit 暴露"行号变化事件"，那是框架级改动。
+//   · 不持久化（关掉 IDE 就没了）。
+import "SDL3" as SDL3
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../ui/editor.leno" as editor
+import dirs
+
+// key = 绝对小写路径（未命名标签用 "tab:<名字>"）
+Dict[string, Array[int]] g_bm = {}
+// 上次刷到编辑器上的内容（key + 行数），一样就不重复 set_marks（否则每 120ms 重绘整窗）
+string g_lastKey = ""
+int g_lastLen = -1
+
+func _key(IdeApp app): string {
+    string p = editor.active_path(app)
+    if p != "" { return dirs.abspath(p).replace("\\", "/").to_lower() }
+    if app.activeTab >= 0 and app.activeTab < app.tabNames.len() {
+        return "tab:" + app.tabNames[app.activeTab]
+    }
+    return ""
+}
+
+func _lines(string k): Array[int] {
+    var v = g_bm.get(k, null)
+    if v is Array[int] => a { return a }
+    return []
+}
+
+func _store(string k, Array[int] ls) {
+    if ls.len() == 0 { g_bm.remove(k) } else { g_bm.set(k, ls) }
+}
+
+// 把当前标签的书签刷到行号栏（切标签 / 切换书签后调；内容没变就什么都不做）
+export func refresh(IdeApp app) {
+    if not editor.is_text_tab(app) { return }
+    string k = _key(app)
+    if k == "" { return }
+    Array[int] ls = _lines(k)
+    if k == g_lastKey and ls.len() == g_lastLen {
+        // 内容可能变了（同一标签内增删）⇒ 用"总行号"做一次指纹
+    }
+    int sum = 0
+    for ls to x { sum = sum + x }
+    string fp = k + ":" + _str(ls.len()) + ":" + _str(sum)
+    if fp == g_lastKey { return }
+    g_lastKey = fp
+    g_lastLen = ls.len()
+    SDL3.edit_set_marks(app.editor, ls)
+}
+
+// 切换某一行的书签（行号栏点击 / Ctrl+F2 共用）
+export func toggle_line(IdeApp app, int line) {
+    if not editor.is_text_tab(app) {
+        app.set_status("当前标签不是文本文件，不能加书签")
+        return
+    }
+    string k = _key(app)
+    if k == "" { return }
+    Array[int] ls = _lines(k)
+    int at = -1
+    for ls.len() to i { if ls[i] == line { at = i } }
+    if at >= 0 {
+        ls.remove(at)
+        app.set_status("已删除书签（行 " + _str(line + 1) + "）")
+    } else {
+        ls.add(line)
+        app.set_status("已加书签（行 " + _str(line + 1) + "）· F8 跳到下一个")
+    }
+    _store(k, ls)
+    g_lastKey = ""      // 强制重刷
+    refresh(app)
+    SDL3.markFrameRedraw()
+}
+
+export func toggle(IdeApp app) {
+    if not editor.is_text_tab(app) { return }
+    toggle_line(app, app.editor.get_cursor_line())
+}
+
+// 下一个 / 上一个书签（到头绕回）
+export func next(IdeApp app) { _jump(app, 1) }
+export func prev(IdeApp app) { _jump(app, -1) }
+
+func _jump(IdeApp app, int dir) {
+    if not editor.is_text_tab(app) { return }
+    string k = _key(app)
+    Array[int] ls = _lines(k)
+    if ls.len() == 0 {
+        app.set_status("这个文件没有书签（Ctrl+F2 加一个）")
+        return
+    }
+    Array[int] sorted = []
+    for ls to x { sorted.add(x) }
+    int n = sorted.len()
+    if n > 1 {
+        for 0 : n - 2 to a {
+            for a + 1 : n - 1 to b {
+                if sorted[a] > sorted[b] { int t = sorted[a]; sorted[a] = sorted[b]; sorted[b] = t }
+            }
+        }
+    }
+    int cur = app.editor.get_cursor_line()
+    int target = -1
+    if dir > 0 {
+        for sorted to x { if x > cur { target = x; break } }
+        if target < 0 { target = sorted[0] }
+    } else {
+        for sorted to x { if x < cur { target = x } }
+        if target < 0 { target = sorted[n - 1] }
+    }
+    app.editor.set_cursor(target, 0)
+    app.editor.scroll_to_line(target)
+    app.set_status("书签：" + _str(_int(1)) + "/" + _str(n) + "（行 " + _str(target + 1) + "）")
+}

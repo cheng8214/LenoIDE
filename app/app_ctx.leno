@@ -24,6 +24,8 @@ export struct IdeApp {
     VBox toolbox                    // 控件工具箱（视图菜单显隐用）
     TabControl tabs
     Edit editor
+    // ★ 2026-12-11：编辑器上方的面包屑（文件 › 结构 › 函数），内容由 editor.refresh_crumbs 更新
+    Label? crumbs = null
     Array[Edit] editors
     Array[string] tabNames          // 与 TabControl 的页一一对应，关闭时同步删除
     Array[string] tabPaths          // 与 tabNames 平行的磁盘路径（"保存/运行"要用；新建的标签为真实路径）

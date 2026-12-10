@@ -67,6 +67,9 @@ export func build_title(IdeApp app) {
     mb.addItem(mFile, {label: "保存", id: "save", shortcut: "Ctrl+S", image: th.icon_path("save")})
     mb.addItem(mFile, {label: "保存全部", id: "save_all", shortcut: "Ctrl+Shift+S", image: th.icon_path("save")})
     mb.addItem(mFile, {label: "关闭全部标签", id: "close_all_tabs", image: th.icon_path("exit")})
+    // ★ 2026-12-11：标签页操作（关闭其他/右侧；拖拽重排直接拖标签即可）
+    mb.addItem(mFile, {label: "关闭其他标签", id: "close_other_tabs", shortcut: "Ctrl+Alt+W", image: th.icon_path("close")})
+    mb.addItem(mFile, {label: "关闭右侧标签", id: "close_right_tabs", image: th.icon_path("close")})
     // 关闭当前工程：回到空工作台（没有工程时禁用，状态由 act.sync_menu_checks 刷新）
     mb.addItem(mFile, {label: "关闭当前工程", id: "close_project",
                        image: th.icon_path("close"), enabled: act.project_root() != ""})
@@ -94,6 +97,11 @@ export func build_title(IdeApp app) {
     mb.addItem(mEdit, {label: "展开", id: "unfold", shortcut: "Ctrl+Shift+]", image: th.icon_path("unfold")})
     mb.addItem(mEdit, {label: "全部折叠", id: "fold_all", image: th.icon_path("fold")})
     mb.addItem(mEdit, {label: "全部展开", id: "unfold_all", image: th.icon_path("unfold")})
+    // ★ 2026-12-11：书签（行号栏点击也能切）
+    mb.addSeparator(mEdit)
+    mb.addItem(mEdit, {label: "切换书签", id: "bm_toggle", shortcut: "Ctrl+F2", image: th.icon_path("chevron_down")})
+    mb.addItem(mEdit, {label: "下一个书签", id: "bm_next", shortcut: "F8", image: th.icon_path("chevron_down")})
+    mb.addItem(mEdit, {label: "上一个书签", id: "bm_prev", shortcut: "Shift+F8", image: th.icon_path("chevron_up")})
     mb.addSeparator(mEdit)
     mb.addItem(mEdit, {label: "复制", id: "copy", shortcut: "Ctrl+C", image: th.icon_path("copy")})
     mb.addItem(mEdit, {label: "粘贴", id: "paste", shortcut: "Ctrl+V", image: th.icon_path("paste")})

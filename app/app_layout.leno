@@ -21,6 +21,23 @@ import "../ui/editor.leno" as editor
 import "../ui/console.leno" as console
 import "../ui/side_panel.leno" as side
 import "../ui/status_bar.leno" as statusbar
+import "../ui/theme.leno" as th
+
+// ★ 2026-12-11：中间区 = 面包屑条 + 编辑区页签。
+//   面包屑放**页签上方**（TabControl 自己画页面，没法塞到页签和正文之间）——
+//   看起来就是"文件路径头"，正好当当前文件的位置提示。
+func build_center(IdeApp app): SDL3.VBox {
+    var wrap = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var bar = SDL3.createHBox({h: 22, pad_x: 12, pad_y: 2, spacing: 6,
+                               bg_color: th.BG_PANEL})
+    var crumbs = SDL3.createLabel({text: "", font_size: 11.5, text_color: th.MUTED,
+                                  max_w: 900, truncate: 1})
+    bar.add(crumbs, {grow: 1, shrink: 1, align: 1})
+    app.crumbs = crumbs
+    wrap.add(bar, {basis: 22, shrink: 0, align: 3})
+    wrap.add(editor.build_editor(app), {grow: 1, shrink: 1, align: 3})
+    return wrap
+}
 
 export func build(IdeApp app) {
     // ★ 2026-12-06：先把**持久化的选项**灌进 app 字段（编辑器/面板创建时就按它初始化），
@@ -41,7 +58,7 @@ export func build(IdeApp app) {
         min_first: 240, min_second: 120,
         sep_width: 2, hit_pad: 3
     })
-    app.mid.set_first(editor.build_editor(app))
+    app.mid.set_first(build_center(app))
     app.mid.set_second(console.build_console(app))
 
     // 补全候选的"接受"回调：弹层回车/Tab 后由 Edit 调回来，我们负责替换光标前那个词

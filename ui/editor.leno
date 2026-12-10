@@ -13,6 +13,7 @@ import "../app/confirm.leno" as confirm
 import "highlight.leno" as hl
 import "theme.leno" as th
 import "../lsp/client.leno" as lsp
+import "../data/index.leno" as idxpg
 import dirs
 import strings
 
@@ -33,6 +34,53 @@ export func on_tab_changed(func(IdeApp, int):void cb) { g_onTabChanged = cb }
 var g_onEditorCtx = func(IdeApp app, string id) { }
 
 export func on_editor_ctx(func(IdeApp, string):void cb) { g_onEditorCtx = cb }
+
+// 行号栏点击（书签用；由应用注入 —— 本模块不 import bookmarks，避免成环）
+var g_onGutter = func(IdeApp app, int line) { }
+
+export func on_gutter(func(IdeApp, int):void cb) { g_onGutter = cb }
+
+// ==================== 面包屑（文件 › 结构 › 函数）★ 2026-12-11 ====================
+// 符号来自轻量的 data/index（只看顶层 func/struct/…，不打扰 LSP）；按"光标所在行"取
+// 最近的外层 struct + 最近的 func。缓存 key = 路径 + 文本长度（文本变了才重扫）。
+string g_crumbKey = ""
+Array[idxpg.IndexSymbol] g_crumbSyms = []
+
+export func refresh_crumbs(IdeApp app) {
+    var lbl = app.crumbs
+    if lbl == null { return }
+    if not is_text_tab(app) {
+        lbl.set_text("")
+        return
+    }
+    string p = active_path(app)
+    string base = if p != "" then dirs.basename(p) else
+                  (if app.activeTab >= 0 and app.activeTab < app.tabNames.len()
+                   then app.tabNames[app.activeTab] else "")
+    int ln = app.editor.get_cursor_line()
+    int tlen = app.editor.get_text().len()
+    string key = p + "#" + _str(tlen)
+    if key != g_crumbKey {
+        g_crumbKey = key
+        g_crumbSyms = []
+        if p != "" and p.to_lower().ends_with(".leno") {
+            try { g_crumbSyms = idxpg.scan_text(app.editor.get_text()) } catch e { g_crumbSyms = [] }
+        }
+    }
+    string host = ""
+    string fn = ""
+    for g_crumbSyms to s {
+        if s.line > ln { continue }
+        if s.kind == "func" { fn = s.name }
+        else { host = s.name; fn = "" }
+    }
+    string trail = base
+    if host != "" { trail = trail + "  ›  " + host }
+    if fn != "" { trail = trail + "  ›  " + fn }
+    trail = trail + "     行 " + _str(ln + 1)
+    lbl.set_text(trail)
+    lbl.set_tip(if p != "" then p else base)
+}
 
 // ★ 2026-12-09：所有代码标签共用一个字号（Alt+滚轮缩放）。
 //   为何放模块级而不是 IdeApp：跨模块给 struct 加字段容易错位；编辑器本来就是本模块建的。
@@ -103,7 +151,105 @@ export func build_editor(IdeApp app): TabControl {
         }
     })
     app.tabs.on_close(func(int idx) { close_tab(app, idx) })
+    // ★ 2026-12-11：标签拖拽重排 —— 框架已经把页自己搬好了，这里把并行数组一起搬
+    app.tabs.on_reorder(func(int src, int dst) { move_tab_data(app, src, dst) })
     return app.tabs
+}
+
+// 标签拖拽重排后同步"平行数组"（tabNames/路径/脏标记…与 TabControl 的页一一对应）
+//   ⚠ 顺序必须和 TabControl.move_page 完全一致，否则关标签会关错文件
+export func move_tab_data(IdeApp app, int src, int dst) {
+    int n = app.tabNames.len()
+    if src < 0 or src >= n or dst < 0 or dst >= n or src == dst { return }
+    string nm = app.tabNames[src]
+    app.tabNames.remove(src)
+    app.tabNames.insert(dst, nm)
+    if src < app.tabPaths.len() and dst < app.tabPaths.len() {
+        string p = app.tabPaths[src]
+        app.tabPaths.remove(src)
+        app.tabPaths.insert(dst, p)
+    }
+    if src < app.tabDirty.len() and dst < app.tabDirty.len() {
+        bool d = app.tabDirty[src]
+        app.tabDirty.remove(src)
+        app.tabDirty.insert(dst, d)
+    }
+    if src < app.tabText.len() and dst < app.tabText.len() {
+        bool t = app.tabText[src]
+        app.tabText.remove(src)
+        app.tabText.insert(dst, t)
+    }
+    if src < app.tabCrlf.len() and dst < app.tabCrlf.len() {
+        bool c = app.tabCrlf[src]
+        app.tabCrlf.remove(src)
+        app.tabCrlf.insert(dst, c)
+    }
+    if src < app.editors.len() and dst < app.editors.len() {
+        var ed = app.editors[src]
+        app.editors.remove(src)
+        app.editors.insert(dst, ed)
+    }
+    if src < g_savedText.len() and dst < g_savedText.len() {
+        string sv = g_savedText[src]
+        g_savedText.remove(src)
+        g_savedText.insert(dst, sv)
+    }
+    app.activeTab = app.tabs.get_active()
+    if app.activeTab >= 0 and app.activeTab < app.tabNames.len() {
+        app.activeFile = app.tabNames[app.activeTab]
+        if app.activeTab < app.editors.len() { app.editor = app.editors[app.activeTab] }
+    }
+    app.set_status("标签已移动：" + _str(src + 1) + " → " + _str(dst + 1))
+}
+
+// 关闭其他标签（keep = 保留的那个；有未保存的会先问一次）
+export func close_others(IdeApp app, int keep) {
+    int n = app.tabNames.len()
+    if keep < 0 or keep >= n { return }
+    Array[int] victims = []
+    for n to i { if i != keep { victims.add(i) } }
+    _ask_close_many(app, victims, "关闭其他 " + _str(victims.len()) + " 个标签？")
+}
+
+// 关闭右侧标签（from 与其右侧全部关掉）
+export func close_right(IdeApp app, int idx) {
+    int n = app.tabNames.len()
+    if idx < 0 or idx >= n - 1 {
+        app.set_status("右侧没有标签")
+        return
+    }
+    Array[int] victims = []
+    for idx + 1 : n - 1 to i { victims.add(i) }
+    _ask_close_many(app, victims, "关闭右侧 " + _str(victims.len()) + " 个标签？")
+}
+
+// 批量关闭：有脏标签先确认一次；确认后**从大到小**删（下标不失效）
+func _ask_close_many(IdeApp app, Array[int] victims, string ask) {
+    if victims.len() == 0 { return }
+    bool dirty = false
+    for victims to i { if i < app.tabDirty.len() and app.tabDirty[i] { dirty = true } }
+    if dirty {
+        confirm.ask(app, ask + "（有未保存修改）", func() { _close_many_now(app, victims) })
+        return
+    }
+    _close_many_now(app, victims)
+}
+
+func _close_many_now(IdeApp app, Array[int] victims) {
+    Array[int] sorted = []
+    for victims to i { sorted.add(i) }
+    int m = sorted.len()
+    if m > 1 {
+        for 0 : m - 2 to a {
+            for a + 1 : m - 1 to b {
+                if sorted[a] < sorted[b] {
+                    int t = sorted[a]; sorted[a] = sorted[b]; sorted[b] = t
+                }
+            }
+        }
+    }
+    for sorted to i { close_tab_now(app, i) }
+    app.set_status("已关闭 " + _str(m) + " 个标签")
 }
 
 // 关闭第 idx 个标签（on_close 与程序化调用共用同一入口）
@@ -309,6 +455,8 @@ export func open_file(IdeApp app, string path, string title) {
         mb.addContextItem(ch, {label: "查找引用", id: "lsp_refs", shortcut: "Shift+F12"})
     }
     e.on_context_select(func(string id) { g_onEditorCtx(app, id) })
+    // ★ 2026-12-11：行号栏点击 = 切换书签（应用注入的回调）
+    SDL3.edit_on_gutter(e, func(int line, int btn) { g_onGutter(app, line) })
 
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     page.add(e, {grow: 1, shrink: 1, align: 3})
