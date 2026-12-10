@@ -14,6 +14,7 @@ import "app/app_layout.leno" as layout
 import "app/app_actions.leno" as act
 import "app/settings.leno" as settings
 import "app/find.leno" as find
+import "app/palette.leno" as palette
 import "ui/theme.leno" as th
 import "ui/designer.leno" as designer
 import "ui/wtoolbox.leno" as wtool
@@ -68,6 +69,10 @@ main() {
     app.win.addShortcut("Shift+Alt+F", func() { act.menu(app, "编辑", "format_doc") })
     // 代码补全：Ctrl+Space 拉候选（弹层在编辑器内，↑↓ 选、Enter/Tab 接受、Esc 关）
     app.win.addShortcut("Ctrl+Space", func() { act.complete(app) })
+    // ★ 2026-12-11：快速打开 / 命令面板（palette 模块自己不 import 业务，运行器在这里注入）
+    palette.set_runner(func(IdeApp a, string menuName, string cmd) { act.menu(a, menuName, cmd) })
+    app.win.addShortcut("Ctrl+P", func() { act.menu(app, "文件", "quick_open") })
+    app.win.addShortcut("Ctrl+Shift+P", func() { act.menu(app, "视图", "command_palette") })
 
     // ★ 2026-12-06：命令行参数可以带工程 —— `leno ide.leno Win1.lenoide` 或目录
     //   （以后做文件关联后，双击 .lenoide 就是走这条路）

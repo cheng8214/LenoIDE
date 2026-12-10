@@ -25,6 +25,7 @@ import "../ui/theme.leno" as th
 import "../ui/side_panel.leno" as side
 import "options.leno" as options
 import "search.leno" as search
+import "palette.leno" as palette
 import dirs
 import files
 import strings
@@ -510,6 +511,9 @@ export func menu(IdeApp app, string menuName, string id) {
         return
     }
     if id == "build" { build(app); return }
+    // ★ 2026-12-11：快速打开（Ctrl+P）/ 命令面板（Ctrl+Shift+P）
+    if id == "quick_open" { palette.show_quick_open(app, g_projectRoot); return }
+    if id == "command_palette" { palette.show_commands(app); return }
     if id == "new_project" { new_project(app); return }
     if id == "open_workspace" { open_workspace_file(app); return }
     if id == "open_project" { open_project(app); return }

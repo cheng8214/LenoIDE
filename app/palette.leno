@@ -1,0 +1,330 @@
+// app/palette.leno —— Ctrl+P 快速打开文件 / Ctrl+Shift+P 命令面板（2026-12-11）
+//
+// 两者共用同一个浮层：一个输入框 + 一个列表，"输入即筛选"。
+//   · 文件模式：扫工程目录得到扁平的相对路径清单（60s 缓存），按 名字精确 > 名字前缀 >
+//     名字包含 > 路径包含 排序，取前 40 条
+//   · 命令模式：一张静态命令表（label + 快捷键 + 菜单 id），执行时转给 app_actions.menu
+//     —— 这里**不 import app_actions**（它要反过来 import 本模块做菜单接线，会成环），
+//     运行器由入口 ide.leno 注入（set_runner）。
+import "SDL3" as SDL3
+use SDL3.(OverlayDialog, VBox, HBox, Label, Edit, ListBox, Scancode)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../ui/editor.leno" as editor
+import "../ui/theme.leno" as th
+import dirs
+import strings
+import times
+
+const float PAL_W = 620.0
+const float PAL_H = 430.0
+const int PAL_MAX_SHOW = 40
+const int QO_MAX_FILES = 4000
+const int QO_MAX_DEPTH = 8
+
+struct PaletteBox {
+    OverlayDialog dlg
+    Edit query
+    ListBox list
+    Label hint
+    bool cmdMode = false
+}
+
+PaletteBox? g_pal = null
+Array[Dict] g_shown = []          // 当前列表对应的条目（下标与 ListBox 行一一对应）
+// 程序化 set_items/set_selected 也会触发 ListBox.on_change —— 不挡的话"一打开就自动执行第一行"
+//   （实测：命令面板一弹就把第一条命令「快速打开文件」跑了，形成递归）。
+bool g_pickGuard = false
+
+// 命令执行器：由 ide.leno 注入 = app_actions.menu（避免本模块反向 import 业务模块）
+var g_run = func(IdeApp app, string menu, string id) { }
+
+export func set_runner(func(IdeApp, string, string):void cb) { g_run = cb }
+
+// ==================== 文件清单（按需扫描 + 60s 缓存） ====================
+Array[Dict] g_files = []          // {rel, path, name}
+string g_filesRoot = ""
+float g_filesAt = 0.0
+
+// 明显打不开的二进制/产物不列（列了只会让列表变噪音）
+func _skip_ext(string low): bool {
+    for ["exe", "dll", "so", "lib", "a", "o", "obj", "pdb", "png", "jpg", "jpeg",
+         "gif", "bmp", "ico", "webp", "ttf", "otf", "ttc", "zip", "7z", "gz", "lenb",
+         "lenosymc", "lenomc", "pyc", "class", "mp3", "wav", "ogg", "mp4", "db"] to x {
+        if low.ends_with("." + x) { return true }
+    }
+    return false
+}
+
+func _scan_files(string dir, string rel, int depth, Array[Dict] out) {
+    if depth > QO_MAX_DEPTH or out.len() >= QO_MAX_FILES { return }
+    Array? names = null
+    try { names = dirs.listdir(dir) } catch e { return }
+    if names is Array => arr {
+        for arr to it {
+            string n = _str(it)
+            if n == "" { continue }
+            if n.starts_with(".") { continue }               // .lenocache / .git / .vscode …
+            if n == "node_modules" { continue }
+            string full = dirs.join(dir, n)
+            string r = if rel == "" then n else rel + "/" + n
+            var isDir = false
+            try { isDir = dirs.is_dir(full) } catch e { continue }
+            if isDir {
+                _scan_files(full, r, depth + 1, out)
+            } else {
+                if _skip_ext(n.to_lower()) { continue }
+                out.add({rel: r, path: full, name: n})
+            }
+            if out.len() >= QO_MAX_FILES { return }
+        }
+    }
+}
+
+func _ensure_files(string root) {
+    if root == "" { return }
+    float now = times.ms()
+    if root == g_filesRoot and g_files.len() > 0 and now - g_filesAt < 60000.0 { return }
+    Array[Dict] out = []
+    _scan_files(root, "", 0, out)
+    g_files = out
+    g_filesRoot = root
+    g_filesAt = now
+}
+
+// 匹配打分：-1 不匹配；0 名字全等 / 1 名字前缀 / 2 名字包含 / 3 路径包含
+func _score(Dict f, string ql): int {
+    string nm = _str(f.get("name", "")).to_lower()
+    string rel = _str(f.get("rel", "")).to_lower()
+    if ql == "" { return 0 }
+    if nm == ql { return 0 }
+    if nm.starts_with(ql) { return 1 }
+    if strings.has(nm, ql) { return 2 }
+    if strings.has(rel, ql) { return 3 }
+    return -1
+}
+
+// ==================== 命令表 ====================
+Array[Dict] g_cmds = []
+
+func build_cmds() {
+    if g_cmds.len() > 0 { return }
+    // 文件
+    g_cmds.add({"label": "快速打开文件…", "key": "Ctrl+P", "menu": "视图", "id": "quick_open"})
+    g_cmds.add({"label": "新建工程", "key": "Ctrl+N", "menu": "文件", "id": "new_project"})
+    g_cmds.add({"label": "打开工程…", "key": "Ctrl+O", "menu": "文件", "id": "open_project"})
+    g_cmds.add({"label": "保存", "key": "Ctrl+S", "menu": "文件", "id": "save"})
+    g_cmds.add({"label": "保存全部", "key": "Ctrl+Shift+S", "menu": "文件", "id": "save_all"})
+    g_cmds.add({"label": "关闭全部标签", "key": "", "menu": "文件", "id": "close_all_tabs"})
+    g_cmds.add({"label": "关闭当前工程", "key": "", "menu": "文件", "id": "close_project"})
+    g_cmds.add({"label": "工程属性", "key": "", "menu": "文件", "id": "project_props"})
+    g_cmds.add({"label": "清理缓存", "key": "", "menu": "文件", "id": "project_clean"})
+    g_cmds.add({"label": "选项 / 设置", "key": "", "menu": "文件", "id": "options"})
+    // 编辑
+    g_cmds.add({"label": "撤销", "key": "Ctrl+Z", "menu": "编辑", "id": "undo"})
+    g_cmds.add({"label": "重做", "key": "Ctrl+Y", "menu": "编辑", "id": "redo"})
+    g_cmds.add({"label": "查找 / 替换…", "key": "Ctrl+F", "menu": "编辑", "id": "find"})
+    g_cmds.add({"label": "在工程中查找…", "key": "Ctrl+Shift+F", "menu": "编辑", "id": "search_project"})
+    g_cmds.add({"label": "跳转行…", "key": "Ctrl+G", "menu": "编辑", "id": "goto_line"})
+    g_cmds.add({"label": "跳转定义", "key": "F12", "menu": "编辑", "id": "lsp_def"})
+    g_cmds.add({"label": "查找引用", "key": "Shift+F12", "menu": "编辑", "id": "lsp_refs"})
+    g_cmds.add({"label": "重命名符号…", "key": "F2", "menu": "编辑", "id": "rename_symbol"})
+    g_cmds.add({"label": "格式化文档", "key": "Shift+Alt+F", "menu": "编辑", "id": "format_doc"})
+    g_cmds.add({"label": "全部折叠", "key": "", "menu": "编辑", "id": "fold_all"})
+    g_cmds.add({"label": "全部展开", "key": "", "menu": "编辑", "id": "unfold_all"})
+    // 视图
+    g_cmds.add({"label": "命令面板…", "key": "Ctrl+Shift+P", "menu": "视图", "id": "command_palette"})
+    g_cmds.add({"label": "工程资源管理器（显示/隐藏）", "key": "", "menu": "视图", "id": "panel_explorer"})
+    g_cmds.add({"label": "属性面板（显示/隐藏）", "key": "", "menu": "视图", "id": "panel_inspector"})
+    g_cmds.add({"label": "自动换行（开/关）", "key": "", "menu": "视图", "id": "toggle_wrap"})
+    g_cmds.add({"label": "缩进参考线（开/关）", "key": "", "menu": "视图", "id": "toggle_guides"})
+    g_cmds.add({"label": "当前行高亮（开/关）", "key": "", "menu": "视图", "id": "toggle_curline"})
+    g_cmds.add({"label": "颜色色块（开/关）", "key": "", "menu": "视图", "id": "toggle_colors"})
+    g_cmds.add({"label": "重置布局", "key": "", "menu": "视图", "id": "reset_layout"})
+    // 运行 / 构建
+    g_cmds.add({"label": "运行工程", "key": "", "menu": "运行", "id": "run_project"})
+    g_cmds.add({"label": "运行当前文件", "key": "F5", "menu": "运行", "id": "run"})
+    g_cmds.add({"label": "停止", "key": "", "menu": "运行", "id": "stop"})
+    g_cmds.add({"label": "检查代码（LSP）", "key": "", "menu": "运行", "id": "lsp_check"})
+    g_cmds.add({"label": "打包 / 发布（Windows 单文件）", "key": "", "menu": "构建", "id": "build"})
+    g_cmds.add({"label": "关于 LenoIDE", "key": "", "menu": "帮助", "id": "about"})
+    g_cmds.add({"label": "退出 LenoIDE", "key": "Alt+F4", "menu": "文件", "id": "exit"})
+}
+
+// ==================== 过滤 / 展示 ====================
+func _display(Dict it, bool cmd, bool withKey): string {
+    if cmd {
+        string lb = _str(it.get("label", ""))
+        string k = _str(it.get("key", ""))
+        if withKey and k != "" { return lb + "    " + k }
+        return lb
+    }
+    return _str(it.get("rel", ""))
+}
+
+func _refilter() {
+    var pv = g_pal
+    if pv is PaletteBox => p {
+        _refilter_in(p)
+    }
+}
+
+func _refilter_in(PaletteBox p) {
+    string ql = p.query.get_text().to_lower().trim()
+    Array[Dict] out = []
+    if p.cmdMode {
+        build_cmds()
+        for g_cmds to c {
+            if ql == "" or strings.has(_str(c.get("label", "")).to_lower(), ql) {
+                out.add(c)
+                if out.len() >= PAL_MAX_SHOW { break }
+            }
+        }
+    } else {
+        // 分档取前 N：0/1/2/3 四档依次扫，保证"名字命中"排在"路径命中"前面
+        Array[int] levels = [0, 1, 2, 3]
+        for levels to lv {
+            for g_files to f {
+                if out.len() >= PAL_MAX_SHOW { break }
+                if _score(f, ql) == lv { out.add(f) }
+            }
+            if out.len() >= PAL_MAX_SHOW { break }
+        }
+    }
+    g_shown = out
+    Array[string] labels = []
+    for out to it { labels.add(_display(it, p.cmdMode, true)) }
+    g_pickGuard = true
+    p.list.set_items(labels)
+    if labels.len() > 0 { p.list.set_selected(0) }
+    g_pickGuard = false
+    if out.len() == 0 {
+        p.hint.set_text(if p.cmdMode then "没有匹配的命令" else "没有匹配的文件（还没有打开工程？）")
+    } else {
+        p.hint.set_text(_str(out.len()) + " 条 · Enter 打开第一条 · ↑↓ 选择 · Esc 关闭")
+    }
+}
+
+func _pick(IdeApp app, int idx) {
+    if idx < 0 or idx >= g_shown.len() { return }
+    var it = g_shown[idx]
+    bool cmd = false
+    if g_pal is PaletteBox => p {
+        cmd = p.cmdMode
+        p.dlg.hide()
+    }
+    if cmd {
+        g_run(app, _str(it.get("menu", "")), _str(it.get("id", "")))
+    } else {
+        editor.open_file(app, _str(it.get("path", "")), _str(it.get("name", "")))
+        app.win.addTimerOnce(1, func() { app.win.focus_widget(app.editor) })
+    }
+}
+
+// ==================== 弹层本体 ====================
+func _ensure_pal(IdeApp app): PaletteBox {
+    if g_pal is PaletteBox => p { return p }
+    var d = SDL3.createOverlayDialog({
+        w: PAL_W, h: PAL_H, title: "快速打开",
+        scrim: 90, dismiss_on_scrim: true,
+        bg_color: th.BG_PANEL, border_color: th.LINE,
+        text_color: th.TEXT, title_size: 14.0,
+        close_hover_color: th.RED
+    })
+    var vb = SDL3.createVBox({x: 0, y: 0, w: PAL_W, h: PAL_H - 40.0,
+                              pad_x: 12, pad_y: 10, spacing: 8})
+    var q = SDL3.createEdit({h: 34, font_size: 14.0, multiline: false,
+                             placeholder: "输入文件名 / 路径片段，或命令名",
+                             bg_color: th.BG_INPUT, text_color: th.TEXT,
+                             border: true, border_color: th.LINE, radius: 6, pad_x: 9})
+    vb.add(q, {basis: 34, shrink: 0, align: 3})
+    var list = SDL3.createListBox({
+        h: 290, w: PAL_W - 24.0, font_size: 13.0, item_h: 26,
+        bg_color: th.BG_INPUT, text_color: th.TEXT,
+        sel_color: th.ACCENT_SOFT, hover_color: th.BG_PANEL2,
+        border_color: th.LINE,
+        bar_auto_hide: false
+    })
+    vb.add(list, {grow: 1, shrink: 1, align: 3})
+    var hint = SDL3.createLabel({text: "", font_size: 11.5, text_color: th.MUTED})
+    vb.add(hint, {basis: 18, shrink: 0, align: 0})
+    d.set_body(vb)
+    app.win.addOverlayDialog(d)      // ⚠ 漏这句 show() 是空操作（浮层要挂到窗口上才参与渲染/输入）
+
+    var p = new PaletteBox()
+    p.dlg = d
+    p.query = q
+    p.list = list
+    p.hint = hint
+    g_pal = p
+
+    q.on_change(func() { _refilter() })
+    list.on_change(func(Array[int] rows) {
+        if g_pickGuard { return }                     // 程序化选中不算"用户点了"
+        if rows.len() > 0 { _pick(app, rows[0]) }
+    })
+    // 键盘：↑↓ 移选中、Enter 打开、Esc 关（Edit 的 on_key 返回 true = 吃掉，不再给编辑器）
+    q.on_key(func(int sc, int mod): bool {
+        if sc == Scancode.ESCAPE { d.hide(); return true }
+        if sc == Scancode.RETURN or sc == Scancode.KP_ENTER {
+            int idx = 0
+            if g_pal is PaletteBox => pp { idx = pp.list.get_selected_index() }
+            if idx < 0 { idx = 0 }
+            _pick(app, idx)
+            return true
+        }
+        if sc == Scancode.UP or sc == Scancode.DOWN {
+            if g_pal is PaletteBox => pp {
+                int n = g_shown.len()
+                if n > 0 {
+                    int cur = pp.list.get_selected_index()
+                    if cur < 0 { cur = 0 }
+                    if sc == Scancode.DOWN { cur = if cur + 1 < n then cur + 1 else n - 1 }
+                    else { cur = if cur > 0 then cur - 1 else 0 }
+                    g_pickGuard = true
+                    pp.list.set_selected(cur)
+                    g_pickGuard = false
+                }
+            }
+            return true
+        }
+        return false
+    })
+    return p
+}
+
+func _open_pal(IdeApp app, bool cmd, string root, string title) {
+    var p = _ensure_pal(app)
+    p.cmdMode = cmd
+    p.dlg.set_title(title)
+    p.query.set_text("")
+    if not cmd {
+        _ensure_files(root)
+    }
+    _refilter()
+    p.dlg.show()
+    app.win.focus_widget(p.query)
+    if cmd {
+        app.set_status("命令面板：输入命令名，Enter 执行（" + _str(g_cmds.len()) + " 条命令）")
+    } else if g_files.len() == 0 {
+        app.set_status("快速打开：没有打开工程（先 打开工程…）")
+    } else {
+        app.set_status("快速打开：共 " + _str(g_files.len()) + " 个文件，输入片段筛选")
+    }
+}
+
+export func show_quick_open(IdeApp app, string root) {
+    _open_pal(app, false, root, "快速打开文件")
+}
+
+export func show_commands(IdeApp app) {
+    build_cmds()
+    _open_pal(app, true, "", "命令面板")
+}
+
+export func is_open(): bool {
+    if g_pal is PaletteBox => p {
+        return p.dlg.is_visible()
+    }
+    return false
+}

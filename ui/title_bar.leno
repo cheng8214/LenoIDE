@@ -58,6 +58,8 @@ export func build_title(IdeApp app) {
     //   现在各自独立：工程=带 <> 的文件夹、工作区=带 L<> 的文档、最近=时钟。
     mb.addItem(mFile, {label: "打开工程...", id: "open_project", shortcut: "Ctrl+O", image: th.icon_path("open_project")})
     mb.addItem(mFile, {label: "打开工作区 (.lenoide)...", id: "open_workspace", image: th.icon_path("open_workspace")})
+    // ★ 2026-12-11：快速打开（按文件名跳，Ctrl+P）
+    mb.addItem(mFile, {label: "快速打开...", id: "quick_open", shortcut: "Ctrl+P", image: th.icon_path("goto")})
     // 最近工程：子菜单由 act.sync_menu_checks → refresh_recent_menu 动态重建
     app.recentMenuIdx = mFile
     app.recentItemIdx = mb.addItem(mFile, {label: "最近工程", id: "recent_root",
@@ -103,6 +105,9 @@ export func build_title(IdeApp app) {
     mb.addItem(mEdit, {label: "对齐", id: "fmt_align", image: th.icon_path("align")})
 
     var mView = mb.addMenu("视图")
+    // ★ 2026-12-11：命令面板（Ctrl+Shift+P）——所有菜单动作都能搜出来执行
+    mb.addItem(mView, {label: "命令面板...", id: "command_palette", shortcut: "Ctrl+Shift+P", image: th.icon_path("palette")})
+    mb.addSeparator(mView)
     mb.addItem(mView, {label: "工程资源管理器", id: "panel_explorer", image: th.icon_path("panel_left"), checkable: true})
     mb.addItem(mView, {label: "属性面板", id: "panel_inspector", image: th.icon_path("panel_right"), checkable: true})
     mb.addSeparator(mView)
