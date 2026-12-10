@@ -46,6 +46,27 @@ string g_title = "窗口"
 float g_winW = DESIGNER_WINDOW_W
 float g_winH = DESIGNER_WINDOW_H
 int g_sel = -1
+// ★ 2026-12-11：多选。g_sels 是"整组"，g_sel 是"主选中"（属性面板 / 拖柄 / 拖拽锚点）。
+//   单点时 g_sels = [g_sel]；Ctrl+点在组里增删。对齐工具条按整组算基准矩形。
+Array[int] g_sels = []
+// 画布回调只给 (cx, cy, btn)，**不带修饰键** ⇒ 直接查 SDL 的全局修饰键状态
+//   （SDL3.modState()，滚轮/鼠标事件在框架里也是这么拿的）。SDL_KMOD_LCTRL=0x40 / RCTRL=0x80
+func _ctrl_down(): bool { return (SDL3.modState() & 192) != 0 }
+
+// 当前选中的全部下标（没多选时就是主选中那一个）
+func _sel_list(): Array[int] {
+    if g_sels.len() > 0 { return g_sels }
+    if g_sel >= 0 and g_sel < g_nodes.len() { return [g_sel] }
+    return []
+}
+
+// Ctrl+点：在组里增删
+func _sel_toggle(int i) {
+    for g_sels.len() to k {
+        if g_sels[k] == i { g_sels.remove(k); return }
+    }
+    g_sels.add(i)
+}
 float g_lastRefresh = 0.0
 // 工具箱拖放：当前"待放置"的控件类型（空 = 没有）
 string g_pendId = ""
@@ -715,19 +736,15 @@ func _relayout_all() {
         var rb = g_rw[g_nodes[i].widx]
         if rb.hb != null { rb.hb.relayout() }
         eif rb.vb != null { rb.vb.relayout() }
+        eif rb.w is SDL3.AnchorBox => ab { ab.relayout() }
     }
     for g_nodes.len() to i {
         var rb = g_rw[g_nodes[i].widx]
         var nd = g_nodes[i]
-        if rb.hb != null {
-            nd.x = rb.hb.get_x(); nd.y = rb.hb.get_y()
-            nd.w = rb.hb.get_w(); nd.h = rb.hb.get_h()
-        } eif rb.vb != null {
-            nd.x = rb.vb.get_x(); nd.y = rb.vb.get_y()
-            nd.w = rb.vb.get_w(); nd.h = rb.vb.get_h()
-        } else {
-            nd.x = rb.pn.get_x(); nd.y = rb.pn.get_y()
-            nd.w = rb.pn.get_w(); nd.h = rb.pn.get_h()
+        // ★ 2026-12-11：任何真控件都回读（原来只认 hb/vb/pn ⇒ 布局里的叶子节点坐标一直是 0）
+        if rb.w is Widget => wd {
+            var r = _rect_of(wd)
+            nd.x = r[0]; nd.y = r[1]; nd.w = r[2]; nd.h = r[3]
         }
     }
 }
@@ -749,6 +766,7 @@ export func refresh(IdeApp app) {
     g_rw = []
     g_addOpts = {}
     g_sel = -1
+    g_sels = []
     g_uiOverlay = false
     g_viewTop = 0.0
     g_title = "窗口"
@@ -1001,6 +1019,16 @@ func _draw_sel(Renderer r, DNode n) {
     r.fillRect(sx + sw * 0.5 - 2.5, sy + sh - 2.0, 5.0, 5.0)
 }
 
+// 多选时"组内其它控件"的框：细线、不带拖柄（拖柄只跟主选中走，避免一堆柄抢命中）
+func _draw_sel_soft(Renderer r, DNode n) {
+    float sx = g_ox + n.x * g_scale
+    float sy = g_oy + n.y * g_scale
+    float sw = n.w * g_scale
+    float sh = n.h * g_scale
+    r.setColor(th.ACCENT)
+    r.drawRect(sx - 1.0, sy - 1.0, sw + 2.0, sh + 2.0)
+}
+
 // ==================== 离屏渲染（★ 2026-12-06）====================
 // 为什么这么做：直接在画布上调控件 render 只能出来一部分（缩放/视口把控件自绘搞坏）。
 // 正确做法（也是真编辑器设计器的做法）：把窗口**1:1 画进一张纹理**，再把纹理缩放到预览区。
@@ -1173,6 +1201,10 @@ func _draw(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
         _scene(r, false)
     }
     if g_sel >= 0 and g_sel < g_nodes.len() { _draw_sel(r, g_nodes[g_sel]) }
+    // 多选：其余被选中的控件画细框（Ctrl+点出来的那组）
+    for _sel_list() to si {
+        if si != g_sel and si >= 0 and si < g_nodes.len() { _draw_sel_soft(r, g_nodes[si]) }
+    }
 
     if g_nodes.len() == 0 and g_font != null {
         r.drawTextCentered(g_font, "当前文件没有可预览的控件",
@@ -1205,6 +1237,7 @@ func _hit(float cx, float cy): int {
 // 点画布空白处 / 窗口空白处 ⇒ 右栏显示窗口属性
 func _show_window_props(IdeApp app) {
     g_sel = -1
+    g_sels = []
     side.refresh_widget_tree(app)
     string kind = if g_uiOverlay then "浮层" else "窗口"
     app.set_status(kind + " " + g_title + "  " + _str(_int(g_winW))
@@ -1306,6 +1339,23 @@ func _update_cursor(Canvas cv, float cx, float cy) {
     cv.set_cursor(kind)
 }
 
+// Ctrl+点：把第 i 个控件在"多选组"里增删（多选入口，_on_down 调它）
+func _multi_click(IdeApp app, int i): bool {
+    if i < 0 or i >= g_nodes.len() { return false }
+    _sel_toggle(i)
+    g_sel = i
+    g_lastDownIdx = -1
+    g_dragIdx = -1
+    g_resizeIdx = -1
+    _show_selected(app)
+    if g_sels.len() > 1 {
+        app.set_status("已选 " + _str(g_sels.len()) + " 个控件 —— 上方「对齐」按钮按整组对齐")
+    } else {
+        app.set_status("已选 1 个控件（Ctrl+点可继续加选）")
+    }
+    return true
+}
+
 func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
     if btn != 1 { return }
     g_snapVX = -1.0                 // 新一次点击/拖动开始：先收掉上一次的辅助线
@@ -1344,10 +1394,19 @@ func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
         SDL3.requestRedraw()
         return
     }
+    // ★ 2026-12-11：Ctrl+点 = 多选（把这一项在组里增删），不进入拖动
+    if i >= 0 and _ctrl_down() {
+        _multi_click(app, i)
+        _update_cursor(cv, cx, cy)
+        SDL3.requestRedraw()
+        return
+    }
     g_lastDownIdx = i
     g_lastDownMs = times.ms()
     g_lastDrag = false
     g_sel = i
+    // 普通点击 = 单选中（多选组重置）；点空白 = 清空
+    if i >= 0 { g_sels = [i] } else { g_sels = [] }
     if i < 0 and g_uiMode {
         _show_window_props(app)
         _update_cursor(cv, cx, cy)
@@ -2253,53 +2312,99 @@ func _vbool(any v, bool def): bool {
     return def
 }
 
-// AnchorBox 子项的几何：**与 sdl_layout.leno 的 AnchorBox.relayout 逐条对齐**
-//   （left/top/right/bottom 是相对父框的偏移，-1 = 不约束；left+right 同时给 ⇒ 宽度拉伸）
-func _anchor_geom(Dict d, float bx, float by, float bw, float bh, float dw, float dh): Array[float] {
-    float cw = dw
-    float ch = dh
-    float l = _vnum(d.get("left", null), -1.0)
-    float t = _vnum(d.get("top", null), -1.0)
-    float r = _vnum(d.get("right", null), -1.0)
-    float b = _vnum(d.get("bottom", null), -1.0)
-    bool cX = _vbool(d.get("centerX", null), false)
-    bool cY = _vbool(d.get("centerY", null), false)
-    float px = bx
-    float py = by
-    if l >= 0.0 and r >= 0.0 { cw = bw - l - r; px = bx + l }
-    eif l >= 0.0 and cX { px = bx + (bw - cw) / 2.0 }
-    eif l >= 0.0 { px = bx + l }
-    eif r >= 0.0 { px = bx + bw - r - cw }
-    eif cX { px = bx + (bw - cw) / 2.0 }
-    if t >= 0.0 and b >= 0.0 { ch = bh - t - b; py = by + t }
-    eif t >= 0.0 and cY { py = by + (bh - ch) / 2.0 }
-    eif t >= 0.0 { py = by + t }
-    eif b >= 0.0 { py = by + bh - b - ch }
-    eif cY { py = by + (bh - ch) / 2.0 }
-    return [px, py, cw, ch]
+// ==================== .ui（JSON）预览：建真控件 + 真 relayout ====================
+// ★ 2026-12-11 修：原来这里给每个节点只建一个**孤立**控件（容器连控件都不建），
+//   子项的 x/y/w/h 一律按 JSON 里写的取（没写就是 0）⇒ 嵌套的 VBox/HBox 全塌到左上角。
+//   用户实测：CacheSweep 的 ui/main.ui 在设计页只剩左上角一小条，其余整个空白。
+//   现在改成和源码模式（_make_node）同一套：容器建真控件、子项 add 进去、跑真 relayout()、
+//   回读矩形 ⇒ 布局数学只有框架那一份，预览 = 运行时。
+//   （原来那个手算锚点的 _anchor_geom 随之删掉：AnchorBox 现在也是真控件、真 relayout。）
+
+// .ui 的 add(...) 参数（与 sdl_ui._add_opts 同一套键：basis/grow/shrink/align/left/top/…）
+func _ui_add_opts(Dict d): Dict {
+    Dict o = {}
+    for ["basis", "grow", "shrink"] to k {
+        if d.has(k) { o.set(k, _vnum(d.get(k, null), 0.0)) }
+    }
+    if d.has("align") { o.set("align", _int(_vnum(d.get("align", null), 0.0))) }
+    for ["left", "top", "right", "bottom"] to k {
+        if d.has(k) { o.set(k, _vnum(d.get(k, null), -1.0)) }
+    }
+    for ["centerX", "centerY"] to k {
+        if d.has(k) and d.get(k, false) is bool { o.set(k, d.get(k, false)) }
+    }
+    return o
 }
 
-func _ui_walk(Array kids, int depth, string ptyp, float bx, float by, float bw, float bh) {
+// 建"真控件"：容器也要真身 —— 否则子项无处可挂、relayout() 无从算起
+func _make_real(string typ, Dict o): Widget? {
+    if typ == "HBox" { return SDL3.createHBox(o) }
+    if typ == "VBox" { return SDL3.createVBox(o) }
+    if typ == "AnchorBox" { return SDL3.createAnchorBox(o) }
+    if typ == "Panel" { return SDL3.createPanel(o) }
+    if typ == "ScrollView" { return SDL3.createScrollView(o) }
+    return _make_widget(typ, o)
+}
+
+// 把子控件挂到父容器（与 sdl_ui._attach 同口径）
+func _ui_attach(any parent, Widget w, Dict ad) {
+    if parent == null { return }
+    if parent is HBox => h { h.add(w, ad); return }
+    if parent is VBox => v { v.add(w, ad); return }
+    if parent is SDL3.AnchorBox => a { a.add(w, ad); return }
+    if parent is Panel => p { p.add(w); return }
+}
+
+// 任意控件的矩形：Widget 接口只有 get_w/get_h，x/y 得按具体类型取
+func _rect_of(Widget w): Array[float] {
+    if w is HBox => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is VBox => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.AnchorBox => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is Panel => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is Button => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is Label => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is Edit => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is CheckBox => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.RadioButton => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.Slider => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.ProgressBar => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.ComboBox => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.ImageView => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is Canvas => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.ScrollView => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    return [0.0, 0.0, w.get_w(), w.get_h()]
+}
+
+func _ui_walk(Array kids, int depth, any parent, string ptyp) {
     for kids to it {
         if not (it is Dict) { continue }
         Dict d = it as Dict
         string typ = _str(d.get("type", "Panel"))
         var nat = _default_size(typ)
-        float x = _vnum(d.get("x", null), 0.0)
-        float y = _vnum(d.get("y", null), 0.0)
-        float w = _vnum(d.get("w", null), nat[0])
-        float h = _vnum(d.get("h", null), nat[1])
+        Widget? rw = _make_real(typ, _opts_from_json(d))
+        float w = nat[0]
+        float h = nat[1]
+        if rw != null { w = rw.get_w(); h = rw.get_h() }
         if _is_container(typ) {
             if not d.has("w") { w = 240.0 }
             if not d.has("h") { h = 120.0 }
         }
-        // ★ 2026-12-08：锚点容器的子项按锚点算几何（预览 = 运行时；x/y 会被算出的位置覆盖）
-        if ptyp == "AnchorBox" {
-            var ag = _anchor_geom(d, bx, by, bw, bh, w, h)
-            x = ag[0]; y = ag[1]; w = ag[2]; h = ag[3]
-        }
+        if d.has("w") { w = _vnum(d.get("w", null), w) }
+        if d.has("h") { h = _vnum(d.get("h", null), h) }
+        float x = _vnum(d.get("x", null), 0.0)
+        float y = _vnum(d.get("y", null), 0.0)
+
         var rb = new RBox()
-        rb.w = _make_widget(typ, _opts_from_json(d))
+        rb.w = rw
+        if rw is HBox => hb { rb.hb = hb }
+        eif rw is VBox => vb { rb.vb = vb }
+        eif rw is Panel => pn { rb.pn = pn }
+        if rw != null {
+            rw.set_size(w, h)
+            rw.set_pos(x, y)
+            _ui_attach(parent, rw, _ui_add_opts(d))
+        }
+
         g_rw.add(rb)
         g_docs.add(d)
         g_nodes.add(new DNode(line = 0, depth = depth, typ = typ,
@@ -2311,14 +2416,7 @@ func _ui_walk(Array kids, int depth, string ptyp, float bx, float by, float bw, 
                               container = _is_container(typ)))
         var ck = d.get("children", null)
         if ck is Array {
-            if typ == "AnchorBox" {
-                float padx = _vnum(d.get("pad_x", null), 0.0)
-                float pady = _vnum(d.get("pad_y", null), 0.0)
-                _ui_walk(ck as Array, depth + 1, "AnchorBox",
-                         x + padx, y + pady, w - 2.0 * padx, h - 2.0 * pady)
-            } else {
-                _ui_walk(ck as Array, depth + 1, "", 0.0, 0.0, 0.0, 0.0)
-            }
+            _ui_walk(ck as Array, depth + 1, rw, typ)
         }
     }
 }
@@ -2329,6 +2427,7 @@ export func ui_load(string path) {
     g_rw = []
     g_docs = []
     g_sel = -1
+    g_sels = []
     g_texDirty = true
     g_uiMode = true
     g_uiPath = path
@@ -2358,7 +2457,8 @@ export func ui_load(string path) {
     else { g_winBg = _hex(bgStr, #FFFFFFFF) }
     _apply_palette(g_title, g_winBg)
     var kids = g_uiDoc.get("children", null)
-    if kids is Array { _ui_walk(kids as Array, 0, "", 0.0, 0.0, 0.0, 0.0) }
+    if kids is Array { _ui_walk(kids as Array, 0, null, "") }
+    _relayout_all()      // 真控件建完 ⇒ 跑一次真布局再回读矩形（预览 = 运行时）
     g_texDirty = true
 }
 
@@ -2511,6 +2611,10 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
         _scene(r, false)
     }
     if g_sel >= 0 and g_sel < g_nodes.len() { _draw_sel(r, g_nodes[g_sel]) }
+    // 多选：其余被选中的控件画细框（Ctrl+点出来的那组）
+    for _sel_list() to si {
+        if si != g_sel and si >= 0 and si < g_nodes.len() { _draw_sel_soft(r, g_nodes[si]) }
+    }
     // ★ 2026-12-08：吸附辅助线**画在画布里面**（原来画在窗口叠加层 ⇒ 会越出画布、还会因
     //   松手回调丢失永久残留）。这里只画"刚算出来的"（300ms 内的，见 g_snapTick），
     //   并且用虚线、只跨卡片，视觉上不会再像一根乱窜的实线。
@@ -3008,74 +3112,162 @@ func _ui_form(IdeApp app, int idx) {
 //   布局容器（HBox/VBox/Grid/AnchorBox）里的子项**位置由布局算**，x/y 改了也不生效 ⇒ 直接拦下并说明。
 export func ui_nudge(IdeApp app, int dx, int dy): bool {
     if g_uiPath == "" { return false }
-    if g_sel < 0 or g_sel >= g_nodes.len() { return false }
-    int keep = g_sel
-    var nd = g_nodes[keep]
-    if _layout_owned(nd.parentType) {
-        if nd.parentType == "AnchorBox" {
-            app.set_status("设计器：" + nd.name + " 在锚点容器里，位置由锚点决定（右侧改 左/上/右/下）")
+    Array[int] ids = _sel_list()
+    if ids.len() == 0 { return false }
+    // ★ 2026-12-11：多选时整组一起挪（方向键微调）
+    Array[int] mov = []
+    int skipped = 0
+    for ids to i {
+        if i < 0 or i >= g_nodes.len() or i >= g_docs.len() { continue }
+        if g_docs[i] == null { continue }
+        if _layout_owned(g_nodes[i].parentType) { skipped = skipped + 1; continue }
+        mov.add(i)
+    }
+    if mov.len() == 0 {
+        var nd0 = g_nodes[ids[0]]
+        if nd0.parentType == "AnchorBox" {
+            app.set_status("设计器：" + nd0.name + " 在锚点容器里，位置由锚点决定（右侧改 左/上/右/下）")
         } else {
-            app.set_status("设计器：" + nd.name + " 在 " + nd.parentType + " 里，位置由布局决定")
+            app.set_status("设计器：" + nd0.name + " 在 " + nd0.parentType + " 里，位置由布局决定")
         }
         return true
     }
-    if keep >= g_docs.len() { return false }
-    var doc = g_docs[keep]
-    if doc == null { return false }
-    int nx = _int(nd.x) + dx
-    int ny = _int(nd.y) + dy
-    if nx < 0 { nx = 0 }
-    if ny < 0 { ny = 0 }
-    doc.set("x", nx)
-    doc.set("y", ny)
+    int keep = g_sel
+    for mov to i {
+        var nd = g_nodes[i]
+        var doc = g_docs[i]
+        int nx = _int(nd.x) + dx
+        int ny = _int(nd.y) + dy
+        if nx < 0 { nx = 0 }
+        if ny < 0 { ny = 0 }
+        doc.set("x", nx)
+        doc.set("y", ny)
+    }
     // ⚠ 先写盘再 ui_load（ui_load 从文件重读，顺序反了改动会被旧内容覆盖 —— 同 ui_set_field）
     files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
     ui_load(g_uiPath)
+    g_sels = []
+    for mov to i { if i >= 0 and i < g_nodes.len() { g_sels.add(i) } }
     if keep < g_nodes.len() { g_sel = keep }               // ui_load 会清选中 ⇒ 恢复
     g_texDirty = true
     SDL3.requestRedraw()
     side.refresh_widget_tree(app)                          // 属性页的 X/Y 跟着变
-    app.set_status("设计：" + nd.typ + " " + nd.name + "  x=" + _str(nx) + ", y=" + _str(ny))
+    string msg = "设计：" + _str(mov.len()) + " 个控件 x" + _str(dx) + ", y" + _str(dy)
+    if skipped > 0 { msg = msg + "（跳过 " + _str(skipped) + " 个布局托管控件）" }
+    app.set_status(msg)
     return true
 }
 
 // ★ 2026-12-08：把选中控件对齐到**卡片**（左/水平居中/右/上/垂直居中/下）。
 //   只对"直接摆在卡片上"的控件生效（x/y 真正起作用）；布局容器里的子项位置由布局算 ⇒ 直接说明。
+// ★ 2026-12-11：支持**多选**（Ctrl+点）：整组按"选中矩形的并集"对齐；单选仍按整张卡片/浮层中线。
 //   which: left / hc / right / top / vc / bottom
 export func ui_align(IdeApp app, string which): bool {
     if g_uiPath == "" { return false }
-    if g_sel < 0 or g_sel >= g_nodes.len() {
-        app.set_status("设计器：先在画布上选中一个控件")
+    Array[int] ids = _sel_list()
+    if ids.len() == 0 {
+        app.set_status("设计器：先在画布上选中控件（Ctrl+点可多选）")
         return false
+    }
+    // 只移动"位置真正生效"的控件（直接摆在卡片/浮层上）；布局容器里的子项跳过并说明
+    Array[int] mov = []
+    int skipped = 0
+    for ids to i {
+        if i < 0 or i >= g_nodes.len() or i >= g_docs.len() { continue }
+        if g_docs[i] == null { continue }
+        if _layout_owned(g_nodes[i].parentType) { skipped = skipped + 1; continue }
+        mov.add(i)
+    }
+    if mov.len() == 0 {
+        app.set_status("设计器：选中的控件都在布局容器里，位置由布局决定（改 spacing / basis）")
+        return false
+    }
+    bool multi = mov.len() > 1
+    // 基准矩形：多选 = 选中项并集；单选 = 整张卡片（老行为）
+    float bx = 0.0
+    float by = 0.0
+    float bw = g_winW
+    float bh = g_winH
+    if multi {
+        float x0 = 1e9
+        float y0 = 1e9
+        float x1 = -1e9
+        float y1 = -1e9
+        for mov to i {
+            var n = g_nodes[i]
+            if n.x < x0 { x0 = n.x }
+            if n.y < y0 { y0 = n.y }
+            if n.x + n.w > x1 { x1 = n.x + n.w }
+            if n.y + n.h > y1 { y1 = n.y + n.h }
+        }
+        bx = x0
+        by = y0
+        bw = x1 - x0
+        bh = y1 - y0
     }
     int keep = g_sel
-    var nd = g_nodes[keep]
-    if nd.parentType != "" {
-        app.set_status("设计器：" + nd.name + " 在 " + nd.parentType + " 里，位置由布局决定")
-        return false
+    // ★ 2026-12-11：多选默认**整组刚体移动**（保持彼此间距）—— 对话框里选一排按钮点「水平居中」，
+    //   要的是"这一排整体居中"，逐个对中线会叠在一起。按住 Shift 才逐个对齐（对齐左边界这类用法）。
+    bool perObject = (SDL3.modState() & 3) != 0
+    if multi and not perObject {
+        float dx = 0.0
+        float dy = 0.0
+        if which == "left" { dx = -bx }
+        eif which == "hc" { dx = (g_winW - bw) * 0.5 - bx }
+        eif which == "right" { dx = (g_winW - bw) - bx }
+        eif which == "top" { dy = -by }
+        eif which == "vc" { dy = (g_winH - bh) * 0.5 - by }
+        eif which == "bottom" { dy = (g_winH - bh) - by }
+        else { return false }
+        // 别把整组推出卡片左边/上边（右下不裁：超出由用户自己看着办）
+        if bx + dx < 0.0 { dx = -bx }
+        if by + dy < 0.0 { dy = -by }
+        int idx = _int(dx)
+        int idy = _int(dy)
+        for mov to i {
+            var nd2 = g_nodes[i]
+            var doc2 = g_docs[i]
+            int nx2 = _int(nd2.x) + idx
+            int ny2 = _int(nd2.y) + idy
+            if nx2 < 0 { nx2 = 0 }
+            if ny2 < 0 { ny2 = 0 }
+            doc2.set("x", nx2)
+            doc2.set("y", ny2)
+        }
+    } else {
+        for mov to i {
+            var nd = g_nodes[i]
+            var doc = g_docs[i]
+            int nx = _int(nd.x)
+            int ny = _int(nd.y)
+            if which == "left" { nx = _int(bx) }
+            eif which == "hc" { nx = _int(bx + (bw - nd.w) * 0.5) }
+            eif which == "right" { nx = _int(bx + bw - nd.w) }
+            eif which == "top" { ny = _int(by) }
+            eif which == "vc" { ny = _int(by + (bh - nd.h) * 0.5) }
+            eif which == "bottom" { ny = _int(by + bh - nd.h) }
+            else { return false }
+            if nx < 0 { nx = 0 }
+            if ny < 0 { ny = 0 }
+            doc.set("x", nx)
+            doc.set("y", ny)
+        }
     }
-    if keep >= g_docs.len() { return false }
-    var doc = g_docs[keep]
-    if doc == null { return false }
-    int nx = _int(nd.x)
-    int ny = _int(nd.y)
-    if which == "left" { nx = 0 }
-    eif which == "hc" { nx = _int((g_winW - nd.w) * 0.5) }
-    eif which == "right" { nx = _int(g_winW - nd.w) }
-    eif which == "top" { ny = 0 }
-    eif which == "vc" { ny = _int((g_winH - nd.h) * 0.5) }
-    eif which == "bottom" { ny = _int(g_winH - nd.h) }
-    else { return false }
-    doc.set("x", nx)
-    doc.set("y", ny)
     // 同 ui_nudge：先写盘再 ui_load（ui_load 从文件重读）
     files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
     ui_load(g_uiPath)
-    if keep < g_nodes.len() { g_sel = keep }
+    // ui_load 清了选中 ⇒ 整组按原下标恢复（节点顺序是 DFS 确定的，不会变）
+    g_sels = []
+    for mov to i {
+        if i >= 0 and i < g_nodes.len() { g_sels.add(i) }
+    }
+    if keep >= 0 and keep < g_nodes.len() { g_sel = keep }
     g_texDirty = true
     SDL3.requestRedraw()
     side.refresh_widget_tree(app)
-    app.set_status($"设计：{nd.name} 已对齐（x={nx}, y={ny}）")
+    string msg = "设计：" + _str(mov.len()) + " 个控件已" + (if (multi and not perObject) then "整组" else "") + "对齐（" + which + "）"
+    if skipped > 0 { msg = msg + "，跳过 " + _str(skipped) + " 个布局托管控件" }
+    app.set_status(msg)
     return true
 }
 
@@ -3142,28 +3334,53 @@ func _ui_remove_node(Array kids, string id, string typ, int wantDepth, int curDe
     return false
 }
 
-// Delete / Backspace：删除当前选中的 .ui 控件（连它的子树一起），整份写回文件并重载
+// Delete / Backspace：删除选中的 .ui 控件（连它的子树一起），整份写回文件并重载
+// ★ 2026-12-11：支持多选 —— 一次删掉整组；深的先删（同一父下先删子再删父）
 export func ui_delete_selected(IdeApp app): bool {
-    if not g_uiMode or g_uiPath == "" or g_sel < 0 or g_sel >= g_nodes.len() { return false }
-    var nd = g_nodes[g_sel]
-    string id = nd.name
-    string typ = nd.typ
-    int dep = nd.depth
+    if not g_uiMode or g_uiPath == "" { return false }
+    Array[int] ids = _sel_list()
+    Array[int] ordered = []
+    for ids to i { if i >= 0 and i < g_nodes.len() { ordered.add(i) } }
+    int m = ordered.len()
+    if m == 0 {
+        app.set_status("设计器：先在画布上选中控件")
+        return false
+    }
+    if m > 1 {
+        for 0 : m - 2 to a {
+            for a + 1 : m - 1 to b {
+                if g_nodes[ordered[a]].depth < g_nodes[ordered[b]].depth {
+                    int tmp = ordered[a]; ordered[a] = ordered[b]; ordered[b] = tmp
+                }
+            }
+        }
+    }
     Array top = []
     var kids = g_uiDoc.get("children", null)
     if kids is Array { for kids as Array to e { top.add(e) } }
-    if not _ui_remove_node(top, id, typ, dep, 0) {
-        app.set_status("删除失败：找不到 " + typ + " " + id)
+    string firstId = ""
+    int done = 0
+    for ordered to i {
+        var nd = g_nodes[i]
+        if _ui_remove_node(top, nd.name, nd.typ, nd.depth, 0) {
+            done = done + 1
+            if firstId == "" { firstId = nd.name }
+        }
+    }
+    if done == 0 {
+        app.set_status("删除失败：找不到选中的控件")
         return false
     }
     g_uiDoc.set("children", top)
     files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
     ui_load(g_uiPath)
     g_sel = -1
+    g_sels = []
     g_texDirty = true
     app.sideProps.set_scroll(0.0, 0.0)
     side.refresh_widget_tree(app)
-    app.set_status("已删除控件 " + typ + " " + id)
+    if done == 1 { app.set_status("已删除控件 " + firstId) }
+    else { app.set_status("已删除 " + _str(done) + " 个控件") }
     SDL3.requestRedraw()
     return true
 }
@@ -3241,7 +3458,7 @@ export func build_ui_page(IdeApp app, string path): VBox {
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     var bar = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 6})
     bar.add(SDL3.createLabel({
-        text: "双击控件选事件/回调（写进 on）；拖动改位置、拖角柄改尺寸（底边中点只改高度）、Delete 删除；左栏「UI 设计器 → 控件工具箱」拖进来新增",
+        text: "双击控件选事件/回调（写进 on）；Ctrl+点 多选（对齐/Delete 作用于整组）、拖动改位置、拖角柄改尺寸（底边中点只改高度）；左栏「UI 设计器 → 控件工具箱」拖进来新增",
         font_size: 12.0, text_color: th.MUTED
     }), {grow: 1, shrink: 1, align: 3})
     var sv = SDL3.createButton({
@@ -3260,12 +3477,12 @@ export func build_ui_page(IdeApp app, string path): VBox {
     abar.add(SDL3.createLabel({text: "对齐", font_size: 12.0, text_color: th.DIM}),
              {basis: 30, shrink: 0, align: 3})
     var aligns = [
-        {"icon": "align_left",    "id": "left",   "tip": "左贴边（x=0）"},
-        {"icon": "align_hcenter", "id": "hc",     "tip": "水平居中（卡片中线）"},
-        {"icon": "align_right",   "id": "right",  "tip": "右贴边"},
-        {"icon": "align_top",     "id": "top",    "tip": "上贴边（y=0）"},
-        {"icon": "align_vcenter", "id": "vc",     "tip": "垂直居中（卡片中线）"},
-        {"icon": "align_bottom",  "id": "bottom", "tip": "下贴边"}
+        {"icon": "align_left",    "id": "left",   "tip": "左贴边（多选=整组平移，Shift=逐个对齐左边界）"},
+        {"icon": "align_hcenter", "id": "hc",     "tip": "水平居中（多选=整组居中，Shift=逐个对中线）"},
+        {"icon": "align_right",   "id": "right",  "tip": "右贴边（多选=整组平移，Shift=逐个对齐右边界）"},
+        {"icon": "align_top",     "id": "top",    "tip": "上贴边（多选=整组平移，Shift=逐个对齐上边界）"},
+        {"icon": "align_vcenter", "id": "vc",     "tip": "垂直居中（多选=整组居中，Shift=逐个对中线）"},
+        {"icon": "align_bottom",  "id": "bottom", "tip": "下贴边（多选=整组平移，Shift=逐个对齐下边界）"}
     ]
     for aligns to a {
         if a not is Dict { continue }
