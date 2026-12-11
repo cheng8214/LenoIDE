@@ -2953,6 +2953,11 @@ func ui_key_is_num(string k): bool {
     string kd = SDL3.schema_kind(k)
     return kd == "int" or kd == "float"
 }
+// ★ 2026-12-12：float 必须写进 .ui 时保留小数（原先把所有数字都 _int，aa/opacity 这种
+//   0.5 会被截成 0；控件 font_size 等其实也一直被悄悄截断，这里一起修正）。
+func ui_key_is_float(string k): bool {
+    return SDL3.schema_kind(k) == "float"
+}
 func ui_key_is_bool(string k): bool {
     if k == "centerX" or k == "centerY" { return true }
     return SDL3.schema_kind(k) == "bool"
@@ -3090,12 +3095,26 @@ export func ui_add_field(IdeApp app, int idx, string key, string value) {
         return
     }
     if idx < 0 {
-        if ui_key_is_num(key) { g_uiDoc.set(key, _int(value)) } else { g_uiDoc.set(key, value) }
+        // 窗口：resizable 原来是按字符串写进 .ui 的 ⇒ sdl_ui 的 `is bool` 判断不成立，
+        // 改成 false 实际完全没生效。数值也要按 schema 分 int/float（opacity=0.5 不能被截成 0）。
+        if ui_key_is_bool(key) {
+            g_uiDoc.set(key, value == "true" or value == "1" or value == "是")
+        } eif ui_key_is_float(key) {
+            g_uiDoc.set(key, _float(value))
+        } eif ui_key_is_num(key) {
+            g_uiDoc.set(key, _int(value))
+        } else {
+            g_uiDoc.set(key, value)
+        }
     } else {
         if idx >= g_docs.len() { return }
         var doc = g_docs[idx]
         if doc == null { return }
-        if ui_key_is_num(key) {
+        if key == "w" or key == "h" {
+            doc.set(key, _int(value))
+        } eif ui_key_is_float(key) {
+            doc.set(key, _float(value))
+        } eif ui_key_is_num(key) {
             doc.set(key, _int(value))
         } eif ui_key_is_bool(key) {
             doc.set(key, value == "true" or value == "1" or value == "是")
@@ -3142,7 +3161,7 @@ export func ui_nodes_tree(): Array[Dict] {
     var kids = _ui_items(0)
     Dict root = {"text": (if g_uiOverlay then "浮层  " else "窗口  ") + g_title, "image": "",
                  "badge": _str(_int(g_winW)) + "×" + _str(_int(g_winH + g_viewTop)),
-                 "tip": "窗口属性（标题 / 尺寸 / 背景色）",
+                 "tip": "窗口属性（标题 / 位置 / 尺寸 / 最小尺寸 / 背景色 / 标志 / 图标 / 透明度）",
                  "expanded": true,
                  "data": {"kind": "ui", "idx": -1, "type": "Window", "id": ""}}
     if kids.len() > 0 { root.set("children", kids) }
@@ -3295,7 +3314,8 @@ func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
         // ★ 2026-12-08：图片路径不用手打 —— 编辑框后面放一个「打开」按钮，
         //   点它弹系统文件对话框选图片（png/jpg/jpeg/bmp/gif/webp），选中即写回 .ui。
         //   image_path_disabled / hover / pressed 这些同源字段也一起覆盖 ✓
-        if strings.starts_with(rowKey, "image_path") {
+        //   2026-12-12：窗口图标 icon 也走同一条路径（它是 PNG 路径，不是控件图片键）。
+        if strings.starts_with(rowKey, "image_path") or rowKey == "icon" {
             var pb = SDL3.createButton({
                 text: "", w: 26, h: 24, font_size: 12.0,
                 image_path: th.icon_path("open"), image_size: 14,
@@ -3335,8 +3355,12 @@ func _ui_form(IdeApp app, int idx) {
             font_size: 12.0, text_color: th.MUTED}), {basis: 20, shrink: 0, align: 3})
         all = ui_allowed_keys("Window")
         if g_uiOverlay {
+            // 浮层不是 OS 窗口：x/y/flags/aa/icon/opacity/min_* 写进 .ui 也不会被
+            // load_overlay 读取 ⇒ 不显示，免得"改了没反应"再次被当成属性丢失。
+            Array[string] skipOS = ["resizable", "x", "y", "min_w", "min_h",
+                                    "flags", "aa", "icon", "opacity"]
             Array[string] filt = []
-            for all to k { if k != "resizable" { filt.add(k) } }
+            for all to k { if not _ui_in(skipOS, k) { filt.add(k) } }
             all = filt
         }
     } else {
@@ -3373,6 +3397,14 @@ func _ui_form(IdeApp app, int idx) {
     for all to k {
         if k == "x" or k == "y" or k == "w" or k == "h" { continue }
         if _ui_in(firstText, k) { continue }      // 上面已经画过（别重复）
+        // 2026-12-12：flags 是 SDL 位掩码（十进制），不是单选枚举；怕填错就在行上方
+        // 写清常用值，省得用户看见一个孤零零的"窗口标志=0"猜半天。
+        if k == "flags" {
+            app.sidePropsBox.add(SDL3.createLabel({
+                text: "窗口标志=十进制位掩码：16 无边框 / 32 可缩放 / 48 两者都要",
+                font_size: 11.0, text_color: th.DIM
+            }), {basis: 16, shrink: 0, align: 3})
+        }
         bool has = _ui_has_key(idx, k)
         _ui_row(app, idx, k, _ui_cur(idx, k), if has then "" else ui_default(typ, k))
     }
@@ -3574,6 +3606,13 @@ export func ui_set_field(IdeApp app, int idx, string key, string value) {
             int v = _int(value)
             if v < 40 { v = 40 }
             g_uiDoc.set(key, v)
+        } eif ui_key_is_bool(key) {
+            // 2026-12-12：窗口 bool 必须写真正的 bool（resizable=false 原来写字符串没生效）
+            g_uiDoc.set(key, value == "true" or value == "1" or value == "是")
+        } eif ui_key_is_float(key) {
+            g_uiDoc.set(key, _float(value))
+        } eif ui_key_is_num(key) {
+            g_uiDoc.set(key, _int(value))
         } eif key == "radius" or key == "scrim" {
             g_uiDoc.set(key, _int(value))
         } else {
@@ -3584,10 +3623,15 @@ export func ui_set_field(IdeApp app, int idx, string key, string value) {
         var doc = g_docs[idx]
         if doc == null { return }
         // 数字 / 布尔 / 字符串分开写：JSON 里类型错了运行时 _num/_str 都取不到
-        if ui_key_is_num(key) {
+        // w/h 保持 int + 最小 4px 的旧口径（schema 里它们是 float，别让 float 分支抢走）
+        if key == "w" or key == "h" {
             int v = _int(value)
-            if key == "w" or key == "h" { if v < 4 { v = 4 } }
+            if v < 4 { v = 4 }
             doc.set(key, v)
+        } eif ui_key_is_float(key) {
+            doc.set(key, _float(value))
+        } eif ui_key_is_num(key) {
+            doc.set(key, _int(value))
         } eif ui_key_is_bool(key) {
             doc.set(key, value == "true" or value == "1" or value == "是")
         } else {
