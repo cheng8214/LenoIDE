@@ -390,6 +390,22 @@ Array[Dict[string, any]] g_docs = []   // 与 g_nodes 平行：指向 .ui 里的
 Color g_winBg = #FFFFFFFF
 // 浮层 .ui（kind: "overlay"）：卡片比窗口多一条标题行，设计器要把这条也画出来
 bool g_uiOverlay = false
+// ★ 2026-12-12：窗口根 titlebar:true —— 和浮层共用"顶部让位"机制，但画的是系统窗口按钮
+bool g_uiTitleBar = false
+string g_tbSel = ""          // 预览里点中的标题栏部件：menu:文件 / action:id / title / sys:close
+// 绘制期缓存的真实矩形（像素）：点击直接拿它命中，保证"看到的框"和"能点的位置"完全一致
+float g_tbTitleX = 0.0
+float g_tbTitleW = 0.0
+float g_tbActionX = 0.0
+float g_tbActionW = 0.0
+float g_tbSysX = 0.0
+float g_tbBtnW = 0.0
+float g_tbTop = 0.0
+float g_tbBottom = 0.0
+// 预览菜单弹出编辑：点菜单标题展开，点某一项进入"菜单项属性"（含事件 handler）
+int g_tbMenuOpen = -1
+int g_tbItemSel = -1
+Array[float] g_tbPopupRects = []   // 每项 [x,y,w,h]，绘制和命中共用
 float g_uiTitleH = 40.0
 float g_viewTop = 0.0       // 预览内容上方额外的标题行高度（浮层 = 40，普通窗口 = 0）
 
@@ -1602,6 +1618,83 @@ func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
     g_snapVX = -1.0                 // 新一次点击/拖动开始：先收掉上一次的辅助线
     g_snapHY = -1.0
     if g_pendId != "" { return }   // 工具箱拖放中：这次点击留给"放置"
+    // ★ 2026-12-12：自绘标题栏区域先接住点击（菜单/标题/动作/系统按钮）。
+    //   以前这里落到"点空白"，只显示窗口属性 ⇒ 预览里的菜单看着有却点不中。
+    // 条件放宽到内容区上沿：实测有主题/缩放偏差时精确标题栏带可能差几像素，
+    // 那种情况下也至少选中"标题"，不再让用户觉得整条标题栏点不动。
+    // ⚠ on_mouse_down 给的是 canvas 局部坐标；g_ox/g_oy 是窗口坐标（_to_design 也要先加
+    //   g_canvasX/Y）。之前直接拿局部坐标比窗口坐标，差一个画布原点 ⇒ 标题栏永远点不中，
+    //   点击落到下面的 Label 上。这里统一先换算成窗口坐标。
+    float ax = g_canvasX + cx
+    float ay = g_canvasY + cy
+    // 已展开的菜单：先判弹层里的菜单项（点中 ⇒ 右栏进入"菜单项属性"）
+    if g_uiMode and g_tbMenuOpen >= 0 {
+        int hitItem = -1
+        for g_tbPopupRects.len() / 4 to k {
+            float rx = g_tbPopupRects[k * 4]
+            float ry = g_tbPopupRects[k * 4 + 1]
+            float rw = g_tbPopupRects[k * 4 + 2]
+            float rh = g_tbPopupRects[k * 4 + 3]
+            if ax >= rx and ax <= rx + rw and ay >= ry and ay <= ry + rh {
+                hitItem = k
+                break
+            }
+        }
+        if hitItem >= 0 {
+            g_tbItemSel = hitItem
+            g_sel = -3
+            g_lastDownIdx = -1
+            g_dragIdx = -1
+            g_resizeIdx = -1
+            _tb_refresh_side(app, "菜单项属性 · " + dirs.basename(g_uiPath))
+            app.set_status("已选菜单项：" + _str(hitItem + 1) + "（右栏可改文本/快捷键/事件）")
+            SDL3.requestRedraw()
+            return
+        }
+        // 点在弹层外 ⇒ 收起菜单，继续走正常选中流程
+        g_tbMenuOpen = -1
+        g_tbItemSel = -1
+    }
+    if g_uiMode and g_uiTitleBar and ay <= g_oy + 8.0 * g_scale {
+        string tb = _tb_hit(ax, ay)
+        if tb == "" and ax >= g_ox and ax <= g_ox + g_winW * g_scale
+           and ay >= g_oy - g_viewTop * g_scale - 8.0 * g_scale {
+            tb = "title"
+        }
+        if tb != "" {
+            g_tbSel = tb
+            g_tbItemSel = -1
+            if strings.starts_with(tb, "menu:") {
+                int mi = _tb_menu_index(tb.slice(5, tb.len()))
+                if g_tbMenuOpen == mi {
+                    g_tbMenuOpen = -1
+                } else {
+                    g_tbMenuOpen = mi
+                }
+                g_sel = -3
+            } else {
+                g_tbMenuOpen = -1
+                g_sel = -2
+            }
+            g_sels = []
+            g_lastDownIdx = -1
+            g_dragIdx = -1
+            g_resizeIdx = -1
+            g_texDirty = true
+            // 不走 side.refresh_widget_tree：它那条路会先按 tab 路径重查一次状态，
+            // 这里状态已经确定，直接重建右栏，避免又回落到窗口属性。
+            if g_tbMenuOpen >= 0 {
+                _tb_refresh_side(app, "菜单编辑 · " + dirs.basename(g_uiPath))
+                app.set_status("已展开菜单：" + tb + "（点列表项改属性/事件）")
+            } else {
+                _tb_refresh_side(app, "标题栏属性 · " + dirs.basename(g_uiPath))
+                app.set_status("已选标题栏：" + tb + "（右侧编辑 titlebar_* 属性）")
+            }
+            _update_cursor(cv, cx, cy)
+            SDL3.requestRedraw()
+            return
+        }
+    }
     // ① 先判拖柄（缩放优先级高于"重新选中"）
     int corner = _hit_handle(cx, cy)
     if corner >= 0 {
@@ -2708,6 +2801,17 @@ export func ui_load(string path) {
     g_uiMode = true
     g_uiPath = path
     g_uiDoc = {}
+    // 换文件先清掉上一份的顶部口径，避免 titlebar 状态串到普通窗口/浮层
+    g_uiOverlay = false
+    g_uiTitleBar = false
+    g_tbSel = ""
+    g_tbMenuOpen = -1
+    g_tbItemSel = -1
+    g_tbPopupRects = []
+    g_tbTitleW = 0.0
+    g_tbActionW = 0.0
+    g_tbSysX = 0.0
+    g_viewTop = 0.0
     g_snapVX = -1.0            // 换文件：上一次拖动的辅助线不能带过来
     g_snapHY = -1.0
     if newFile {
@@ -2722,9 +2826,14 @@ export func ui_load(string path) {
     if not (d is Dict) { return }
     g_uiDoc = d as Dict
     g_uiOverlay = _str(g_uiDoc.get("kind", "")) == "overlay"
+    // 2026-12-12：普通窗口也能开自绘标题栏（sdl_titlebar）。设计器沿用浮层那套
+    // "顶部让位"机制：g_viewTop 是标题栏高，g_winH 是内容高，两者相加才是 .ui 的 h。
+    g_uiTitleBar = _str(g_uiDoc.get("titlebar", false)) == "true"
     float fullH = _vnum(g_uiDoc.get("h", null), 420.0)
-    g_uiTitleH = _vnum(g_uiDoc.get("title_h", null), 40.0)
-    if g_uiOverlay {
+    float defaultTitleH = if g_uiTitleBar then 32.0 else 40.0
+    g_uiTitleH = _vnum(g_uiDoc.get("titlebar_h", null),
+                       _vnum(g_uiDoc.get("title_h", null), defaultTitleH))
+    if g_uiOverlay or g_uiTitleBar {
         g_viewTop = g_uiTitleH
         g_winH = fullH - g_uiTitleH
         if g_winH < 40.0 { g_winH = 40.0 }
@@ -2843,6 +2952,371 @@ func _ui_add_widget(string pid, float x, float y): string {
     return _str(n.get("id", ""))
 }
 
+// ★ 2026-12-12：设计器里的自绘标题栏预览按真实 sdl_titlebar 的口径画。
+//   以前这里只写死"标题靠左 + − □ ×"，和运行时（菜单左 / 标题居中 / 动作按钮 / 颜色）对不上。
+func _tb_preview_bool(string k, bool def): bool {
+    var v = g_uiDoc.get("titlebar_" + k, null)
+    if v is bool => b { return b }
+    return def
+}
+func _tb_preview_num(string k, float def): float {
+    var v = g_uiDoc.get("titlebar_" + k, null)
+    if v is int => i { return _float(i) }
+    if v is float => f { return f }
+    return def
+}
+func _tb_preview_str(string k, string def): string {
+    var v = g_uiDoc.get("titlebar_" + k, null)
+    if v == null { return def }
+    return _str(v)
+}
+// 预览与点击共用同一份菜单位置，避免"看到的菜单"和"能点中的菜单"错位
+func _tb_menu_items(): Array[Dict] {
+    Array[Dict] out = []
+    var mv = g_uiDoc.get("titlebar_menus", null)
+    if mv is Array {
+        float x = g_ox + 12.0 * g_scale
+        for mv as Array to item {
+            if item is Dict => md {
+                string t = _str(md.get("title", ""))
+                float tw = 0.0
+                if g_font != null {
+                    var[float, float](w0, h0) = g_font.measureString(t)
+                    tw = w0
+                }
+                Dict[string, any] d = {"title": t, "x": x, "w": tw}
+                out.add(d)
+                x = x + tw + 30.0
+            }
+        }
+    }
+    return out
+}
+// 标题栏在当前屏幕坐标里的部件命中；空串 = 不在标题栏上
+func _tb_menus_doc(): Array {
+    var ms = g_uiDoc.get("titlebar_menus", null)
+    if ms is Array { return ms as Array }
+    return []
+}
+func _tb_menu_doc(int mi): Dict? {
+    var ms = _tb_menus_doc()
+    if mi < 0 or mi >= ms.len() { return null }
+    var m = ms[mi]
+    if m is Dict { return m as Dict }
+    return null
+}
+func _tb_menu_index(string title): int {
+    var ms = _tb_menus_doc()
+    for ms.len() to i {
+        var m = ms[i]
+        if m is Dict and _str((m as Dict).get("title", "")) == title { return i }
+    }
+    return -1
+}
+func _tb_item_doc(int mi, int ii): Dict? {
+    var m = _tb_menu_doc(mi)
+    if m == null { return null }
+    var its = m.get("items", null)
+    if its is Array and ii >= 0 and ii < (its as Array).len() {
+        var it = (its as Array)[ii]
+        if it is Dict { return it as Dict }
+    }
+    return null
+}
+// 标题栏/菜单编辑统一刷新右栏（绕开会回落到窗口属性的 side.refresh_widget_tree）
+func _tb_refresh_side(IdeApp app, string titleText) {
+    app.sideTitle.set_text(titleText)
+    app.sideTree.set_placeholder("")
+    app.sideTree.set_items(ui_nodes_tree())
+    _ui_form(app, g_sel)
+}
+export func ui_menu_add_item(IdeApp app) {
+    var menu = _tb_menu_doc(g_tbMenuOpen)
+    if menu == null { return }
+    Array[Dict] arr = []
+    var its = menu.get("items", null)
+    if its is Array {
+        for its as Array to it { if it is Dict => d { arr.add(d) } }
+    }
+    Dict[string, any] ni = {"label": "新菜单项", "id": "item" + _str(arr.len() + 1)}
+    Dict[string, any] on = {}
+    on.set("click", "")
+    ni.set("on", on)
+    arr.add(ni)
+    menu.set("items", arr)
+    g_tbItemSel = arr.len() - 1
+    _tb_item_commit(app)
+    app.set_status("已添加菜单项")
+}
+export func ui_menu_del_item(IdeApp app) {
+    var menu = _tb_menu_doc(g_tbMenuOpen)
+    if menu == null { return }
+    var its = menu.get("items", null)
+    if not (its is Array) { return }
+    int ni = g_tbItemSel
+    if ni < 0 or ni >= (its as Array).len() { return }
+    (its as Array).remove(ni)
+    menu.set("items", its)
+    g_tbItemSel = -1
+    _tb_item_commit(app)
+    app.set_status("已删除菜单项")
+}
+// 菜单项改动统一出口：ui_load 会清掉选中状态，先记住菜单/项索引再还回去
+func _tb_item_commit(IdeApp app) {
+    int km = g_tbMenuOpen
+    int ki = g_tbItemSel
+    _ui_write()
+    ui_load(g_uiPath)
+    g_tbMenuOpen = km
+    g_tbItemSel = ki
+    g_sel = -3
+    g_texDirty = true
+    SDL3.requestRedraw()
+    _tb_refresh_side(app, "菜单项属性 · " + dirs.basename(g_uiPath))
+}
+
+// 命中直接用 _draw_titlebar_preview 缓存下来的矩形，不再自己重算一遍（实测差几像素就点不中）
+func _tb_hit(float cx, float cy): string {
+    if not g_uiTitleBar { return "" }
+    float ww = g_winW * g_scale
+    if cx < g_ox - 8.0 * g_scale or cx > g_ox + ww + 8.0 * g_scale { return "" }
+    if cy < g_tbTop - 12.0 * g_scale or cy > g_tbBottom + 12.0 * g_scale { return "" }
+    // 菜单：用绘制时同一份位置，并放宽到文字右侧空白
+    for _tb_menu_items() to m {
+        float mx = _vnum(m.get("x", null), 0.0)
+        float mw = _vnum(m.get("w", null), 0.0)
+        if cx >= mx - 4.0 * g_scale and cx <= mx + mw + 24.0 * g_scale {
+            return "menu:" + _str(m.get("title", ""))
+        }
+    }
+    if g_tbActionW > 0.0 and cx >= g_tbActionX - 4.0 * g_scale
+       and cx <= g_tbActionX + g_tbActionW + 4.0 * g_scale {
+        string aid = "action"
+        var av = g_uiDoc.get("titlebar_actions", null)
+        if av is Array and (av as Array).len() > 0 {
+            var a0 = (av as Array)[0]
+            if a0 is Dict => ad { aid = _str(ad.get("id", "action")) }
+        }
+        return "action:" + aid
+    }
+    if g_tbSysX > 0.0 and g_tbBtnW > 0.0 and cx >= g_tbSysX - 4.0 * g_scale {
+        float sx = g_tbSysX
+        if _tb_preview_bool("show_minimize", true) {
+            if cx <= sx + g_tbBtnW + 4.0 * g_scale { return "sys:minimize" }
+            sx = sx + g_tbBtnW
+        }
+        if _tb_preview_bool("show_maximize", true) {
+            if cx <= sx + g_tbBtnW + 4.0 * g_scale { return "sys:maximize" }
+            sx = sx + g_tbBtnW
+        }
+        if _tb_preview_bool("show_close", true) {
+            if cx <= sx + g_tbBtnW + 4.0 * g_scale { return "sys:close" }
+        }
+    }
+    if g_tbTitleW > 0.0 and cx >= g_tbTitleX - 4.0 * g_scale
+       and cx <= g_tbTitleX + g_tbTitleW + 4.0 * g_scale {
+        return "title"
+    }
+    // 标题栏带里点到空白也算选中整个标题栏
+    return "title"
+}
+// 预览里点菜单标题后弹出的编辑菜单：项位置存进 g_tbPopupRects，点击命中直接复用
+func _draw_tb_menu_popup(Renderer r) {
+    g_tbPopupRects = []
+    if g_tbMenuOpen < 0 or g_font == null { return }
+    var menu = _tb_menu_doc(g_tbMenuOpen)
+    if menu == null { return }
+    float px = g_ox + 12.0 * g_scale
+    string mtitle = _str(menu.get("title", ""))
+    for _tb_menu_items() to mm {
+        if _str(mm.get("title", "")) == mtitle {
+            px = _vnum(mm.get("x", null), 0.0)
+            break
+        }
+    }
+    float ih = 26.0 * g_scale
+    float pw = 190.0 * g_scale
+    var its = menu.get("items", null)
+    int n = 0
+    if its is Array { n = (its as Array).len() }
+    if n < 1 { n = 1 }
+    float ph = _float(n) * ih + 8.0 * g_scale
+    Color bg = _hex(_tb_preview_str("bg_color", ""), #FFFFFFFF)
+    Color fg = _hex(_tb_preview_str("text_color", ""), th.TEXT)
+    r.setColor(bg)
+    r.fillRoundedRect(px, g_tbBottom, pw, ph, 6.0)
+    r.setColor(th.LINE)
+    r.drawRect(px, g_tbBottom, pw, ph)
+    if its is Array {
+        int i = 0
+        for its as Array to it {
+            float iy = g_tbBottom + 4.0 * g_scale + _float(i) * ih
+            if it is Dict => d {
+                bool sep = false
+                if d.get("separator", false) is bool { sep = d.get("separator", false) as bool }
+                if sep {
+                    r.setColor(th.LINE)
+                    r.drawLine(px + 8.0 * g_scale, iy + ih * 0.5,
+                               px + pw - 8.0 * g_scale, iy + ih * 0.5)
+                } else {
+                    if i == g_tbItemSel {
+                        r.setColor(th.ACCENT_SOFT)
+                        r.fillRect(px + 2.0 * g_scale, iy, pw - 4.0 * g_scale, ih - 2.0 * g_scale)
+                        r.setColor(fg)
+                    }
+                    r.drawText(g_font, _str(d.get("label", "")), px + 10.0 * g_scale, iy + 3.0 * g_scale, fg)
+                    string sc = _str(d.get("shortcut", ""))
+                    if sc != "" {
+                        r.drawText(g_font, sc, px + pw - 80.0 * g_scale, iy + 3.0 * g_scale, th.MUTED)
+                    }
+                }
+                g_tbPopupRects.add(px + 4.0 * g_scale)
+                g_tbPopupRects.add(iy)
+                g_tbPopupRects.add(pw - 8.0 * g_scale)
+                g_tbPopupRects.add(ih - 2.0 * g_scale)
+            }
+            i = i + 1
+        }
+    }
+}
+
+func _draw_titlebar_preview(Renderer r, float cardY, float ww, float titleSC) {
+    Color bg = _hex(_tb_preview_str("bg_color", ""), th.BG_TITLE)
+    Color fg = _hex(_tb_preview_str("text_color", ""), th.TEXT)
+    Color sep = _hex(_tb_preview_str("sep_color", ""), th.LINE)
+    r.setColor(bg)
+    r.fillRect(g_ox, cardY, ww, titleSC)
+    g_tbTop = cardY
+    g_tbBottom = g_oy
+    if _tb_preview_bool("show_separator", true) {
+        r.setColor(sep)
+        r.drawLine(g_ox, g_oy, g_ox + ww, g_oy)
+    }
+    if g_font == null { return }
+    float pad = 12.0 * g_scale
+    float txtY = cardY + titleSC * 0.5 - 8.0
+
+    // 左侧嵌入式菜单（titlebar_menus[].title）—— 和点击命中共用 _tb_menu_items
+    float menusW = 0.0
+    for _tb_menu_items() to m {
+        string mt = _str(m.get("title", ""))
+        float mx = _vnum(m.get("x", null), 0.0)
+        float mw = _vnum(m.get("w", null), 0.0)
+        r.drawText(g_font, mt, mx, txtY, fg)
+        menusW = menusW + mw + 30.0
+    }
+
+    // 标题（先量整块：图标 + 间隙 + 文字），对齐口径与 sdl_titlebar 一致
+    float titleW = 0.0
+    bool hasIcon = _tb_preview_str("title_icon", "") != ""
+    if hasIcon { titleW = titleW + 25.0 }
+    var[float, float](tw, thh) = g_font.measureString(g_title)
+    titleW = titleW + tw
+    float bx = g_ox + pad + menusW + 8.0
+    if _tb_preview_str("title_align", "left") == "center" {
+        bx = g_ox + (ww - titleW) * 0.5
+    }
+    int sysN = 0
+    if _tb_preview_bool("show_minimize", true) { sysN = sysN + 1 }
+    if _tb_preview_bool("show_maximize", true) { sysN = sysN + 1 }
+    if _tb_preview_bool("show_close", true) { sysN = sysN + 1 }
+    float btnW = _tb_preview_num("btn_width", 40.0) * g_scale
+    if btnW < 20.0 { btnW = 20.0 }
+    float rightLimit = g_ox + ww - _float(sysN) * btnW - 8.0
+    if bx + titleW > rightLimit { bx = rightLimit - titleW }
+    if bx < g_ox + pad { bx = g_ox + pad }
+    g_tbTitleX = bx          // 含图标的整块起始位置（点击命中就认这块）
+    g_tbTitleW = titleW
+    if hasIcon {
+        float isz = 16.0 * g_scale
+        r.setColor(#2AA5A5)
+        r.fillRoundedRect(bx, cardY + (titleSC - isz) * 0.5, isz, isz, 3.0)
+        r.drawText(g_font, "L", bx + 3.0 * g_scale, txtY, #FFFFFFFF)
+        bx = bx + isz + 8.0 * g_scale
+    }
+    r.drawText(g_font, g_title, bx, txtY, fg)
+
+    // 动作按钮（titlebar_actions）：设计器里画一个三角占位，位置按 actionGap 贴近系统按钮
+    int actN = 0
+    var av = g_uiDoc.get("titlebar_actions", null)
+    if av is Array { actN = (av as Array).len() }
+    if actN > 0 {
+        float gap = _tb_preview_num("action_gap", 0.0) * g_scale
+        float ax = g_ox + ww - _float(sysN) * btnW - gap - btnW
+        r.drawText(g_font, "▶", ax + btnW * 0.28, txtY, fg)
+        g_tbActionX = ax
+        g_tbActionW = btnW
+    } else {
+        g_tbActionX = 0.0
+        g_tbActionW = 0.0
+    }
+
+    // 系统按钮：从右往左 close / maximize / minimize
+    g_tbSysX = g_ox + ww - _float(sysN) * btnW
+    g_tbBtnW = btnW
+    float sx = g_ox + ww
+    if _tb_preview_bool("show_close", true) {
+        sx = sx - btnW
+        r.drawText(g_font, "×", sx + btnW * 0.32, txtY, fg)
+    }
+    if _tb_preview_bool("show_maximize", true) {
+        sx = sx - btnW
+        r.drawText(g_font, "□", sx + btnW * 0.32, txtY, fg)
+    }
+    if _tb_preview_bool("show_minimize", true) {
+        sx = sx - btnW
+        r.drawText(g_font, "−", sx + btnW * 0.32, txtY, fg)
+    }
+
+    // 选中框：用绘制期缓存的矩形画一圈，用户能明确看到"我点中了哪一项"
+    if g_tbSel != "" {
+        float sx0 = 0.0, sy0 = 0.0, sw0 = 0.0, sh0 = titleSC
+        if strings.starts_with(g_tbSel, "menu:") {
+            string mname = g_tbSel.slice(5, g_tbSel.len())
+            for _tb_menu_items() to m {
+                if _str(m.get("title", "")) == mname {
+                    sx0 = _vnum(m.get("x", null), 0.0) - 4.0 * g_scale
+                    sy0 = cardY + 2.0
+                    sw0 = _vnum(m.get("w", null), 0.0) + 28.0 * g_scale
+                    sh0 = titleSC - 4.0
+                    break
+                }
+            }
+        } eif g_tbSel == "title" {
+            sx0 = g_tbTitleX - 4.0 * g_scale
+            sy0 = cardY + 2.0
+            sw0 = g_tbTitleW + 8.0 * g_scale
+            sh0 = titleSC - 4.0
+        } eif strings.starts_with(g_tbSel, "action:") {
+            sx0 = g_tbActionX - 2.0 * g_scale
+            sy0 = cardY + 2.0
+            sw0 = g_tbActionW + 4.0 * g_scale
+            sh0 = titleSC - 4.0
+        } eif strings.starts_with(g_tbSel, "sys:") {
+            string which = g_tbSel.slice(4, g_tbSel.len())
+            sx0 = g_tbSysX
+            if _tb_preview_bool("show_minimize", true) {
+                if which == "minimize" { sx0 = g_tbSysX }
+                else { sx0 = sx0 + g_tbBtnW }
+            }
+            if _tb_preview_bool("show_maximize", true) and which == "maximize" {
+                if _tb_preview_bool("show_minimize", true) { sx0 = g_tbSysX + g_tbBtnW }
+                else { sx0 = g_tbSysX }
+            }
+            if which == "close" {
+                sx0 = g_ox + ww - g_tbBtnW
+            }
+            sy0 = cardY + 2.0
+            sw0 = g_tbBtnW
+            sh0 = titleSC - 4.0
+        }
+        if sw0 > 0.0 {
+            r.setColor(th.ACCENT)
+            r.drawRect(sx0, sy0, sw0, sh0)
+        }
+    }
+}
+
 // 设计页绘制：和底部设计器同一套（网格/仿画容器/真控件/选框），只是数据来自 .ui
 func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     g_canvasX = ox
@@ -2866,18 +3340,25 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
                      + "    " + dirs.basename(g_uiPath)
         r.drawText(g_font, cap, g_ox, g_oy - titleSC - 17.0, th.MUTED)
     }
-    if g_uiOverlay {
+    if g_uiOverlay or g_uiTitleBar {
         float cardY = g_oy - titleSC
-        r.setColor(#00000024)
-        r.fillRoundedRect(g_ox + 4.0, cardY + 6.0, ww, wh + titleSC, 10.0)
-        // 标题栏（多画 8px 让下缘被内容卡片盖住，得到"上圆下方"的卡片）
-        r.setColor(th.BG_TITLE)
-        r.fillRoundedRect(g_ox, cardY, ww, titleSC + 8.0, 10.0)
-        r.setColor(th.LINE)
-        r.drawLine(g_ox, g_oy, g_ox + ww, g_oy)
-        if g_font != null {
-            r.drawText(g_font, g_title, g_ox + 14.0, cardY + titleSC * 0.5 - 8.0, th.TEXT)
-            r.drawText(g_font, "×", g_ox + ww - 26.0, cardY + titleSC * 0.5 - 9.0, th.MUTED)
+        if g_uiOverlay {
+            r.setColor(#00000024)
+            r.fillRoundedRect(g_ox + 4.0, cardY + 6.0, ww, wh + titleSC, 10.0)
+            // 浮层标题栏：圆角卡片头（保持原样，浮层不走 sdl_titlebar）
+            r.setColor(th.BG_TITLE)
+            r.fillRoundedRect(g_ox, cardY, ww, titleSC + 8.0, 10.0)
+            r.setColor(th.LINE)
+            r.drawLine(g_ox, g_oy, g_ox + ww, g_oy)
+            if g_font != null {
+                r.drawText(g_font, g_title, g_ox + 14.0, cardY + titleSC * 0.5 - 8.0, th.TEXT)
+                r.drawText(g_font, "×", g_ox + ww - 26.0, cardY + titleSC * 0.5 - 9.0, th.MUTED)
+            }
+        } else {
+            r.setColor(#00000012)
+            r.fillRoundedRect(g_ox + 3.0, cardY + 5.0, ww, wh + titleSC, 8.0)
+            // 普通窗口：按 .ui 里的 titlebar_* 真实配置画（菜单/居中/动作/颜色）
+            _draw_titlebar_preview(r, cardY, ww, titleSC)
         }
     } else {
         // 窗口投影（与底部设计器同款）
@@ -2918,6 +3399,8 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
         r.drawTextCentered(g_font, "这个 .ui 还没有控件（从下面工具箱拖进来）",
                            ox, cw, oy + ch * 0.5 - 8.0, th.DIM)
     }
+    // 菜单编辑弹层画在最上层（运行时菜单也是浮在内容之上）
+    if g_uiTitleBar { _draw_tb_menu_popup(r) }
 }
 
 // ==================== 右栏：.ui 模式下的「窗口属性 / 控件属性」====================
@@ -2934,6 +3417,15 @@ func ui_prop_label(string key): string {
     if key == "bottom" { return "下锚" }
     if key == "centerX" { return "水平居中" }
     if key == "centerY" { return "垂直居中" }
+    // 菜单项字段（titlebar_menus[].items[]）不在控件 schema 里，给中文名
+    if key == "label" { return "菜单文本" }
+    if key == "shortcut" { return "快捷键" }
+    if key == "enabled" { return "启用" }
+    if key == "separator" { return "分隔线" }
+    if key == "checkable" { return "可勾选" }
+    if key == "checked" { return "已勾选" }
+    if key == "on_click" { return "点击事件" }
+    if key == "image" { return "图标路径" }
     return key
 }
 
@@ -2958,8 +3450,12 @@ func ui_key_is_num(string k): bool {
 func ui_key_is_float(string k): bool {
     return SDL3.schema_kind(k) == "float"
 }
+// ★ 2026-12-12：自绘标题栏属性不是子控件，统一写在窗口根 `titlebar_<键>`。
+//   属性表单用 idx=-2 代表它（窗口=-1，普通控件>=0），键名在这里换算。
+func _tb_key(string k): string { return "titlebar_" + k }
 func ui_key_is_bool(string k): bool {
     if k == "centerX" or k == "centerY" { return true }
+    if k == "separator" or k == "checkable" { return true }
     return SDL3.schema_kind(k) == "bool"
 }
 // 固定取值（空数组 = 自由输入）：来自 schema；布尔给 false/true
@@ -3023,11 +3519,13 @@ func _theme_default_color(string k): string {
     eif k == "bg_color" or k == "bg" or k == "tab_color" { c = t.bg }
     eif k == "active_color" or k == "fill_color" or k == "thumb_color"
          or k == "checked_color" or k == "on_color" or k == "color" { c = t.accent }
-    eif k == "border_color" or k == "unchecked_color" { c = t.border }
+    eif k == "border_color" or k == "unchecked_color" or k == "sep_color" { c = t.border }
     eif k == "hover_color" { c = t.bgHover }
     eif k == "sel_color" { c = t.bgSel }
     eif k == "track_color" or k == "off_color" { c = t.bgAlt }
-    eif k == "placeholder_color" { c = t.txtDim }
+    eif k == "placeholder_color" or k == "icon_color" { c = t.txtDim }
+    // createTitleBar 先 applyTheme（close_hover 取主题 accent），不是字段字面量的红
+    eif k == "close_hover_color" { c = t.accent }
     return ui_color_text(c)
 }
 
@@ -3037,6 +3535,19 @@ func ui_key_default(string k): string {
 }
 
 func _ui_has_key(int idx, string k): bool {
+    if idx == -3 {
+        var it = _tb_item_doc(g_tbMenuOpen, g_tbItemSel)
+        if it is Dict => sd {
+            if k == "on_click" {
+                var ov = sd.get("on", null)
+                if ov is Dict => od { return od.has("click") }
+                return false
+            }
+            return sd.has(k)
+        }
+        return false
+    }
+    if idx == -2 { return g_uiDoc.has(_tb_key(k)) }
     if idx < 0 { return g_uiDoc.has(k) }
     if idx >= g_docs.len() { return false }
     var d = g_docs[idx]
@@ -3046,6 +3557,27 @@ func _ui_has_key(int idx, string k): bool {
 
 // 该属性的当前值：几何四项以设计器节点为准（拖动后立刻反映），其余读 .ui 文档
 func _ui_cur(int idx, string k): string {
+    if idx == -3 {
+        var it = _tb_item_doc(g_tbMenuOpen, g_tbItemSel)
+        if it is Dict => sd {
+            if k == "on_click" {
+                var ov = sd.get("on", null)
+                if ov is Dict => od { return _str(od.get("click", "")) }
+                return ""
+            }
+            return _str(sd.get(k, ""))
+        }
+        return ""
+    }
+    if idx == -2 {
+        // 数组键（actions/menus）在输入框里显示紧凑 JSON（编辑后按同样口径 decode 回数组）
+        if SDL3.schema_kind(k) == "array" {
+            var av = g_uiDoc.get(_tb_key(k), null)
+            if av is Array { return jsons.encode(av) }
+            return ""
+        }
+        return _str(g_uiDoc.get(_tb_key(k), ""))
+    }
     if idx < 0 {
         if k == "w" { return _str(_int(g_winW)) }
         // 浮层的 .ui h 是整张卡片（含标题行），设计器内部 g_winH 只是内容高度
@@ -3081,7 +3613,9 @@ export func ui_add_field(IdeApp app, int idx, string key, string value) {
         return
     }
     string typ = ""
-    if idx < 0 {
+    if idx == -2 {
+        typ = "TitleBar"
+    } eif idx < 0 {
         typ = "Window"
     } eif idx < g_nodes.len() {
         typ = g_nodes[idx].typ
@@ -3094,7 +3628,33 @@ export func ui_add_field(IdeApp app, int idx, string key, string value) {
         app.set_status(typ + " 不支持属性 " + key)
         return
     }
-    if idx < 0 {
+    if idx == -2 {
+        // 自绘标题栏：所有键写在窗口根的 titlebar_<key> 上，和运行时 sdl_ui.load 对账
+        if SDL3.schema_kind(key) == "array" {
+            var v = null
+            try { v = jsons.decode(value) } catch e { v = null }
+            Array[Dict] acts = []
+            bool bad = false
+            if v is Array {
+                for v as Array to ae {
+                    if ae is Dict => ad { acts.add(ad) } else { bad = true; break }
+                }
+            } else { bad = true }
+            if bad {
+                app.set_status("该属性必须是 JSON 数组，且每个元素都是对象")
+                return
+            }
+            g_uiDoc.set(_tb_key(key), acts)
+        } eif ui_key_is_bool(key) {
+            g_uiDoc.set(_tb_key(key), value == "true" or value == "1" or value == "是")
+        } eif ui_key_is_float(key) {
+            g_uiDoc.set(_tb_key(key), _float(value))
+        } eif ui_key_is_num(key) {
+            g_uiDoc.set(_tb_key(key), _int(value))
+        } else {
+            g_uiDoc.set(_tb_key(key), value)
+        }
+    } eif idx < 0 {
         // 窗口：resizable 原来是按字符串写进 .ui 的 ⇒ sdl_ui 的 `is bool` 判断不成立，
         // 改成 false 实际完全没生效。数值也要按 schema 分 int/float（opacity=0.5 不能被截成 0）。
         if ui_key_is_bool(key) {
@@ -3161,7 +3721,7 @@ export func ui_nodes_tree(): Array[Dict] {
     var kids = _ui_items(0)
     Dict root = {"text": (if g_uiOverlay then "浮层  " else "窗口  ") + g_title, "image": "",
                  "badge": _str(_int(g_winW)) + "×" + _str(_int(g_winH + g_viewTop)),
-                 "tip": "窗口属性（标题 / 位置 / 尺寸 / 最小尺寸 / 背景色 / 标志 / 图标 / 透明度）",
+                 "tip": "窗口属性（标题 / 位置 / 尺寸 / 最小尺寸 / 背景色 / 标志 / 图标 / 透明度 / 自绘标题栏）",
                  "expanded": true,
                  "data": {"kind": "ui", "idx": -1, "type": "Window", "id": ""}}
     if kids.len() > 0 { root.set("children", kids) }
@@ -3170,7 +3730,8 @@ export func ui_nodes_tree(): Array[Dict] {
 
 // 选中 .ui 里的控件（-1 = 窗口）：画布点击 / 控件树点击都走这里
 export func ui_select(int idx) {
-    if idx < -1 or idx >= g_nodes.len() { return }
+    // -1 = 窗口；-2 = 自绘标题栏；-3 = 菜单/菜单项；>=0 = 普通控件
+    if idx < -3 or idx >= g_nodes.len() { return }
     g_sel = idx
     g_texDirty = true
     SDL3.requestRedraw()
@@ -3315,7 +3876,13 @@ func _ui_row(IdeApp app, int idx, string key, string shown, string ph) {
         //   点它弹系统文件对话框选图片（png/jpg/jpeg/bmp/gif/webp），选中即写回 .ui。
         //   image_path_disabled / hover / pressed 这些同源字段也一起覆盖 ✓
         //   2026-12-12：窗口图标 icon 也走同一条路径（它是 PNG 路径，不是控件图片键）。
-        if strings.starts_with(rowKey, "image_path") or rowKey == "icon" {
+        //   自绘标题栏的 icon_* / title_icon 同理，别让用户手打图片路径。
+        bool isIconPath = strings.starts_with(rowKey, "image_path") or rowKey == "icon"
+        if rowIdx == -2 and (strings.starts_with(rowKey, "icon_") or rowKey == "title_icon") {
+            isIconPath = true
+        }
+        if rowIdx == -3 and rowKey == "image" { isIconPath = true }
+        if isIconPath {
             var pb = SDL3.createButton({
                 text: "", w: 26, h: 24, font_size: 12.0,
                 image_path: th.icon_path("open"), image_size: 14,
@@ -3348,7 +3915,74 @@ func _ui_form(IdeApp app, int idx) {
     app.sidePropsBox.reset()
     Array[string] all = []
     string typ = "Window"
-    if idx < 0 or idx >= g_nodes.len() {
+    if idx == -3 {
+        typ = "MenuItem"
+        var menu = _tb_menu_doc(g_tbMenuOpen)
+        string mtitle = "菜单"
+        var its = null
+        if menu is Dict => md {
+            mtitle = _str(md.get("title", "菜单"))
+            its = md.get("items", null)
+        }
+        int itemN = 0
+        if its is Array { itemN = (its as Array).len() }
+        string itemLabel = ""
+        var selItem = _tb_item_doc(g_tbMenuOpen, g_tbItemSel)
+        if selItem is Dict => sd { itemLabel = _str(sd.get("label", "")) }
+        string head = if g_tbItemSel < 0 then "菜单 · " + mtitle + "（" + _str(itemN) + " 项）"
+                      else "菜单项 · " + mtitle + " / " + itemLabel
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: head, font_size: 12.0, text_color: th.MUTED}), {basis: 20, shrink: 0, align: 3})
+        all = []
+        if g_tbItemSel < 0 {
+            // 菜单本身：列出所有项，点一项进入它的属性/事件页
+            app.sidePropsBox.add(SDL3.createLabel({
+                text: "点菜单项编辑文本、快捷键和事件", font_size: 11.0, text_color: th.DIM
+            }), {basis: 16, shrink: 0, align: 3})
+            if its is Array {
+                for (its as Array).len() to ii {
+                    var it = (its as Array)[ii]
+                    if it is Dict => d {
+                        int keep = ii
+                        var b = SDL3.createButton({
+                            text: _str(d.get("label", "(分隔线)")), h: 26,
+                            font_size: 12.0, bg_color: th.BG_INPUT,
+                            text_color: th.TEXT, border: false, radius: 4
+                        })
+                        b.on_click(func() {
+                            g_tbItemSel = keep
+                            g_sel = -3
+                            _tb_refresh_side(app, "菜单项属性 · " + dirs.basename(g_uiPath))
+                        })
+                        app.sidePropsBox.add(b, {basis: 28, shrink: 0, align: 3})
+                    }
+                }
+            }
+            var addBtn = SDL3.createButton({
+                text: "＋ 添加菜单项", h: 26, font_size: 12.0,
+                bg_color: th.ACCENT_SOFT, text_color: th.TEXT, border: false, radius: 4
+            })
+            addBtn.on_click(func() { ui_menu_add_item(app) })
+            app.sidePropsBox.add(addBtn, {basis: 28, shrink: 0, align: 3})
+        } else {
+            all = ["label", "id", "shortcut", "image", "enabled",
+                   "separator", "checkable", "checked", "on_click"]
+            var delBtn = SDL3.createButton({
+                text: "删除此菜单项", h: 26, font_size: 12.0,
+                bg_color: th.BG_INPUT, text_color: th.TEXT, border: false, radius: 4
+            })
+            delBtn.on_click(func() { ui_menu_del_item(app) })
+            app.sidePropsBox.add(delBtn, {basis: 28, shrink: 0, align: 3})
+        }
+    } eif idx == -2 {
+        // 预览里点中标题栏的菜单/标题/动作 ⇒ 右栏只显示 TitleBar 属性
+        typ = "TitleBar"
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "标题栏 · " + _str(_int(g_uiTitleH)) + "px"
+                  + (if g_tbSel == "" then "" else " · 已选 " + g_tbSel),
+            font_size: 12.0, text_color: th.MUTED}), {basis: 20, shrink: 0, align: 3})
+        all = []
+    } eif idx < 0 or idx >= g_nodes.len() {
         app.sidePropsBox.add(SDL3.createLabel({
             text: (if g_uiOverlay then "浮层 · " else "窗口 · ")
                   + _str(_int(g_winW)) + " × " + _str(_int(g_winH + g_viewTop)),
@@ -3358,7 +3992,8 @@ func _ui_form(IdeApp app, int idx) {
             // 浮层不是 OS 窗口：x/y/flags/aa/icon/opacity/min_* 写进 .ui 也不会被
             // load_overlay 读取 ⇒ 不显示，免得"改了没反应"再次被当成属性丢失。
             Array[string] skipOS = ["resizable", "x", "y", "min_w", "min_h",
-                                    "flags", "aa", "icon", "opacity"]
+                                    "flags", "aa", "icon", "opacity",
+                                    "titlebar", "titlebar_h"]
             Array[string] filt = []
             for all to k { if not _ui_in(skipOS, k) { filt.add(k) } }
             all = filt
@@ -3405,8 +4040,42 @@ func _ui_form(IdeApp app, int idx) {
                 font_size: 11.0, text_color: th.DIM
             }), {basis: 16, shrink: 0, align: 3})
         }
+        // 2026-12-12：标题栏是根级开关，勾上后运行时挂 sdl_titlebar、内容自动下移；
+        // 不是把 TitleBar 当子控件拖进来，所以这里写清它管的是"整个窗口"。
+        if k == "titlebar" {
+            app.sidePropsBox.add(SDL3.createLabel({
+                text: "自绘标题栏=窗口联动：内容自动下移，× 关闭窗口",
+                font_size: 11.0, text_color: th.DIM
+            }), {basis: 16, shrink: 0, align: 3})
+        }
         bool has = _ui_has_key(idx, k)
         _ui_row(app, idx, k, _ui_cur(idx, k), if has then "" else ui_default(typ, k))
+    }
+    // ★ 2026-12-12：自绘标题栏（窗口根 titlebar=true）—— 属性来自 TitleBar schema，
+    //   但写进 .ui 时统一加 titlebar_ 前缀（运行时 sdl_ui.load 按同一张表读回）。
+    //   h/title/resizable 由窗口根提供，不在这里重复画，避免两处改同一个值。
+    if idx < 0 and g_uiTitleBar {
+        app.sidePropsBox.add(SDL3.createLabel({
+            text: "自绘标题栏（写入 .ui 的 titlebar_* 键）", font_size: 11.0, text_color: th.DIM
+        }), {basis: 16, shrink: 0, align: 3})
+        for ui_allowed_keys("TitleBar") to tk {
+            if tk == "h" or tk == "title" or tk == "resizable" { continue }
+            if tk == "actions" {
+                app.sidePropsBox.add(SDL3.createLabel({
+                    text: "动作按钮=JSON数组：[{\"id\":\"run\",\"icon\":\"gear\",\"tip\":\"运行\"}]",
+                    font_size: 11.0, text_color: th.DIM
+                }), {basis: 16, shrink: 0, align: 3})
+            }
+            if tk == "menus" {
+                app.sidePropsBox.add(SDL3.createLabel({
+                    text: "菜单=JSON数组：[{\"title\":\"文件\",\"items\":[{\"label\":\"新建\",\"id\":\"new\",\"on\":{\"click\":\"onNew\"}}]}]",
+                    font_size: 11.0, text_color: th.DIM
+                }), {basis: 16, shrink: 0, align: 3})
+            }
+            bool tbHas = _ui_has_key(-2, tk)
+            _ui_row(app, -2, tk, _ui_cur(-2, tk),
+                    if tbHas then "" else ui_default("TitleBar", tk))
+        }
     }
     // ★ 2026-12-08：锚点容器（AnchorBox）里的子项再补一组**锚点定位**键。
     //   它们是 add() 的布局参数（不在控件 @optkeys 里），但 .ui 里写在节点自己身上，
@@ -3601,7 +4270,58 @@ export func ui_align(IdeApp app, string which): bool {
 // 改一个字段 ⇒ 写回 .ui 并重建预览（文字/颜色/尺寸都立刻反映）
 export func ui_set_field(IdeApp app, int idx, string key, string value) {
     if g_uiPath == "" { return }
-    if idx < 0 {
+    if idx == -3 {
+        var menu = _tb_menu_doc(g_tbMenuOpen)
+        if menu == null { return }
+        var its = menu.get("items", null)
+        if not (its is Array) { return }
+        int ni = g_tbItemSel
+        if ni < 0 or ni >= (its as Array).len() { return }
+        var it = (its as Array)[ni]
+        if not (it is Dict) { return }
+        Dict[string, any] sd = it as Dict
+        if key == "on_click" {
+            Dict[string, any] on = {}
+            var ov = sd.get("on", null)
+            if ov is Dict { on = ov as Dict }
+            on.set("click", value)
+            sd.set("on", on)
+        } eif ui_key_is_bool(key) {
+            sd.set(key, value == "true" or value == "1" or value == "是")
+        } else {
+            sd.set(key, value)
+        }
+        menu.set("items", its)
+        _tb_item_commit(app)
+        app.set_status("已修改菜单项 " + ui_prop_label(key) + " = " + value)
+        return
+    }
+    if idx == -2 {
+        if SDL3.schema_kind(key) == "array" {
+            var v = null
+            try { v = jsons.decode(value) } catch e { v = null }
+            Array[Dict] acts = []
+            bool bad = false
+            if v is Array {
+                for v as Array to ae {
+                    if ae is Dict => ad { acts.add(ad) } else { bad = true; break }
+                }
+            } else { bad = true }
+            if bad {
+                app.set_status("该属性必须是 JSON 数组，且每个元素都是对象")
+                return
+            }
+            g_uiDoc.set(_tb_key(key), acts)
+        } eif ui_key_is_bool(key) {
+            g_uiDoc.set(_tb_key(key), value == "true" or value == "1" or value == "是")
+        } eif ui_key_is_float(key) {
+            g_uiDoc.set(_tb_key(key), _float(value))
+        } eif ui_key_is_num(key) {
+            g_uiDoc.set(_tb_key(key), _int(value))
+        } else {
+            g_uiDoc.set(_tb_key(key), value)
+        }
+    } eif idx < 0 {
         if key == "w" or key == "h" {
             int v = _int(value)
             if v < 40 { v = 40 }
@@ -3727,7 +4447,30 @@ export func ui_delete_selected(IdeApp app): bool {
 // 恢复默认：把这个键从 .ui 里删掉（下拉里选「默认」时走这里）
 export func ui_remove_field(IdeApp app, int idx, string key) {
     if g_uiPath == "" { return }
-    if idx < 0 {
+    if idx == -3 {
+        var menu = _tb_menu_doc(g_tbMenuOpen)
+        if menu == null { return }
+        var its = menu.get("items", null)
+        if not (its is Array) { return }
+        int ni = g_tbItemSel
+        if ni < 0 or ni >= (its as Array).len() { return }
+        var it = (its as Array)[ni]
+        if not (it is Dict) { return }
+        Dict[string, any] sd = it as Dict
+        if key == "on_click" {
+            var ov = sd.get("on", null)
+            if ov is Dict { (ov as Dict).remove("click") }
+        } else {
+            sd.remove(key)
+        }
+        menu.set("items", its)
+        _tb_item_commit(app)
+        app.set_status("已恢复菜单项默认 " + ui_prop_label(key))
+        return
+    }
+    if idx == -2 {
+        g_uiDoc.remove(_tb_key(key))
+    } eif idx < 0 {
         g_uiDoc.remove(key)
     } else {
         if idx >= g_docs.len() { return }
@@ -3753,7 +4496,9 @@ func _ui_side_refresh(IdeApp app): bool {
     if p == "" { return false }
     // 切到另一个 .ui 标签（或刚从源码模式过来）⇒ 先把设计器状态换成这个文件
     if p != g_uiPath or not g_uiMode { ui_load(p) }
-    app.sideTitle.set_text(if g_sel >= 0 then "控件属性 · " + dirs.basename(p)
+    app.sideTitle.set_text(if g_sel == -3 then "菜单项属性 · " + dirs.basename(p)
+                            eif g_sel == -2 then "标题栏属性 · " + dirs.basename(p)
+                            eif g_sel >= 0 then "控件属性 · " + dirs.basename(p)
                             eif g_uiOverlay then "浮层属性 · " + dirs.basename(p)
                             else "窗口属性 · " + dirs.basename(p))
     app.sideTree.set_placeholder("")
@@ -3773,7 +4518,9 @@ func _ui_side_click(IdeApp app, Dict d): bool {
     if idx >= g_nodes.len() { return true }
     ui_select(idx)
     _ui_form(app, idx)
-    app.sideTitle.set_text(if idx >= 0 then "控件属性 · " + dirs.basename(g_uiPath)
+    app.sideTitle.set_text(if idx == -3 then "菜单项属性 · " + dirs.basename(g_uiPath)
+                           eif idx == -2 then "标题栏属性 · " + dirs.basename(g_uiPath)
+                           eif idx >= 0 then "控件属性 · " + dirs.basename(g_uiPath)
                            eif g_uiOverlay then "浮层属性 · " + dirs.basename(g_uiPath)
                            else "窗口属性 · " + dirs.basename(g_uiPath))
     if idx < 0 {
