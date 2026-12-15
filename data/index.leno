@@ -174,21 +174,22 @@ func _icon(string kind): string {
     return th.icon_path("code")
 }
 
-// 返回 TreeView 用的分组节点：文件 -> 符号（行号 badge，点击跳到具体行）
-// openedPaths：重建时沿用用户之前展开的文件（切标签/保存后刷新不该把别的分支全收起来）
-export func build_items(string root, string activePath, Array[string] openedPaths = null): Array[Dict] {
-    Array[Dict] items = []
-    if root == "" or not dirs.exists(root) { return items }
+// ★ 2026-12-15：全工程符号索引缓存。
+//   为什么：切标签 / 开关文件时右栏大纲会重建。原来每次都重新遍历目录 + 读盘 + 扫描全部
+//   .leno，项目一大（600 文件 / 4000 符号上限）开一个文件就要几百毫秒。索引只在工程打开、
+//   保存、文件树刷新、查找替换/重命名后真正变化 ⇒ 这些入口传 rescan=true；单纯切标签传 false，
+//   复用已解析好的 children/data（TreeView 只读不修改入参字典）。
+string g_cacheRoot = ""
+Array[string] g_cachePaths = []
+Array[Dict] g_cacheItems = []
+
+func _rebuild_index(string root) {
+    g_cachePaths = []
+    g_cacheItems = []
     Array[string] paths = []
     Array[int] budget = [IDX_MAX_FILES]
     _collect(root, 0, paths, budget)
-
     int total = 0
-    string active = if activePath == "" then "" else _norm(activePath)
-    Array[string] opened = []
-    if openedPaths != null {
-        for openedPaths to op { if op != "" { opened.add(_norm(op)) } }
-    }
     for paths to p {
         if total >= IDX_MAX_SYMBOLS { break }
         var syms = scan_file(p)
@@ -205,17 +206,62 @@ export func build_items(string root, string activePath, Array[string] openedPath
             })
             total = total + 1
         }
-        string np = _norm(p)
-        bool isOpen = active != "" and np == active
-        for opened to o { if o == np { isOpen = true; break } }
-        items.add({
+        g_cachePaths.add(p)
+        g_cacheItems.add({
             "text": dirs.basename(p),
             "image": th.icon_path("file"),
-            "expanded": isOpen,
+            "expanded": false,
             "badge": _str(kids.len()),
             "tip": p,
             "data": {"kind": "file", "path": p},
             "children": kids
+        })
+    }
+}
+
+// 返回 TreeView 用的分组节点：文件 -> 符号（行号 badge，点击跳到具体行）
+// openedPaths：重建时沿用用户之前展开的文件（切标签/保存后刷新不该把别的分支全收起来）
+// rescan=false：同 root 下复用缓存（切标签用）；true：强制重扫（打开工程/保存/树刷新/手动刷新）
+export func build_items(string root, string activePath, Array[string] openedPaths, bool rescan): Array[Dict] {
+    Array[Dict] items = []
+    if root == "" or not dirs.exists(root) {
+        g_cacheRoot = ""
+        g_cachePaths = []
+        g_cacheItems = []
+        return items
+    }
+    string nr = _norm(root)
+    if nr != g_cacheRoot {
+        rescan = true
+        g_cacheRoot = nr
+        g_cachePaths = []
+        g_cacheItems = []
+    }
+    if rescan { _rebuild_index(root) }
+
+    string active = if activePath == "" then "" else _norm(activePath)
+    Array[string] opened = []
+    if openedPaths != null {
+        for openedPaths to op { if op != "" { opened.add(_norm(op)) } }
+    }
+    for g_cacheItems.len() to fi {
+        Dict base = g_cacheItems[fi]
+        string np = _norm(g_cachePaths[fi])
+        bool isOpen = active != "" and np == active
+        if not isOpen {
+            for opened to o {
+                if o == np { isOpen = true; break }
+            }
+        }
+        // 顶层每次新建字典（expanded 随当前标签变化）；children / data 复用缓存只读
+        items.add({
+            "text": base.get("text", ""),
+            "image": base.get("image", ""),
+            "expanded": isOpen,
+            "badge": base.get("badge", ""),
+            "tip": base.get("tip", ""),
+            "data": base.get("data", {}),
+            "children": base.get("children", [])
         })
     }
     return items

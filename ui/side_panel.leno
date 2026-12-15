@@ -10,6 +10,7 @@ import "../app/settings.leno" as settings
 import "../data/widget_tree.leno" as wt
 import "../data/index.leno" as idxmod
 import "theme.leno" as th
+import dirs
 
 // ---- .ui 设计标签：属性页交给 designer 接管（窗口属性 / 控件属性）----
 // 为什么要绕一道：designer 已经 import 了本文件（要用属性表单和控件树），
@@ -319,52 +320,89 @@ export func refresh_widget_tree(IdeApp app) {
     app.sideTree.set_items(items)
 }
 
-// 大纲树重建时保住用户现场（★ 2026-12-09）：
-//   点符号 → open_path → on_tab_changed → refresh_outline。原来只按 activePath 展开
-//   当前文件，结果其它已经展开的文件全被收起（用户实测）✗
-//   build_items 给文件节点 data.path 存了稳定标识，这里按它恢复展开/选中/滚动。
-func _outline_expanded_paths(IdeApp app): Array[string] {
-    Array[string] out = []
-    int id = 1
-    while id <= 5000 {
-        var n = app.outlineTree.get_node(id)
-        if n.id < 0 { break }
-        if n.expanded and n.hasChildren {
-            string p = _str(n.data.get("path", ""))
-            if p != "" { out.add(p) }
-        }
-        id = id + 1
+// 大纲树重建时保住用户现场（★ 2026-12-09；★ 2026-12-15 改为缓存展开态/选中态）。
+//   原来每次切标签都用 get_node(id) 从 1 扫到 5000 收集 expanded、重建后又扫一遍找选中节点；
+//   框架 get_node 每次返回整棵子树的独立快照（find + 递归复制），700 个节点两轮扫描实测
+//   400ms+，开/关一个文件要半秒多。现在：
+//   · 展开的文件路径记在 g_outlineOpened（on_toggle 增量维护）
+//   · 选中项用 get_selected_id + get_data（不复制节点），重建后按先序编号直接算新 id
+//   · 符号扫描走 idxmod 缓存：切标签 rescan=false，不重复扫全工程
+Array[string] g_outlineOpened = []
+
+func _outline_norm(string p): string {
+    return dirs.abspath(p).replace("\\", "/").to_lower()
+}
+
+func _outline_note_opened(string p) {
+    string np = _outline_norm(p)
+    for g_outlineOpened to op {
+        if op == np { return }
     }
-    return out
+    g_outlineOpened.add(np)
+}
+
+func _outline_drop_opened(string p) {
+    string np = _outline_norm(p)
+    int i = g_outlineOpened.len() - 1
+    while i >= 0 {
+        if i < g_outlineOpened.len() and g_outlineOpened[i] == np { g_outlineOpened.remove(i) }
+        i = i - 1
+    }
+}
+
+// 按 build_items 的先序编号（根文件 id 起，每个节点 +1）找选中符号的新 id
+func _outline_find_sym_id(Array[Dict] items, string selPath, int selLine): int {
+    string want = _outline_norm(selPath)
+    int nid = 1
+    for items.len() to i {
+        nid = nid + 1          // 文件节点自身占一个 id
+        var ch = items[i].get("children", null)
+        if ch is Array[Dict] => kids {
+            for kids.len() to k {
+                var dv = kids[k].get("data", null)
+                if dv is Dict => dd {
+                    if _outline_norm(_str(dd.get("path", ""))) == want
+                       and _int(dd.get("line", -1)) == selLine {
+                        return nid
+                    }
+                }
+                nid = nid + 1
+            }
+        }
+    }
+    return -1
 }
 
 // 重建全工程符号大纲；activePath 只是"额外展开当前文件"，不覆盖已有展开状态
-export func refresh_outline(IdeApp app, string root, string activePath) {
+// rescan=true（默认）：重扫磁盘（打开工程 / 保存 / 文件树刷新 / 手动刷新）；
+// rescan=false：复用索引缓存（切标签 / 开关文件）
+export func refresh_outline(IdeApp app, string root, string activePath, bool rescan = true) {
+    bool rootChanged = root != g_outlineRoot
+    if rootChanged { g_outlineOpened = [] }
     g_outlineRoot = root
     g_outlineActive = activePath
     if app.outlineTree == null { return }
-    Array[string] opened = _outline_expanded_paths(app)
-    var sel = app.outlineTree.get_selected_node()
+    if activePath != "" { _outline_note_opened(activePath) }
+
+    // 记下选中符号（path + line），重建后按新树先序编号找回
     string selPath = ""
     int selLine = -1
-    if sel.id >= 0 {
-        selPath = _str(sel.data.get("path", ""))
-        selLine = _int(sel.data.get("line", -1))
+    if not rootChanged {
+        int oldSel = app.outlineTree.get_selected_id()
+        if oldSel >= 0 {
+            Dict sd = app.outlineTree.get_data(oldSel)
+            if _str(sd.get("kind", "")) == "sym" {
+                selPath = _str(sd.get("path", ""))
+                selLine = _int(sd.get("line", -1))
+            }
+        }
     }
     float scroll = app.outlineTree.get_scroll()
-    app.outlineTree.set_items(idxmod.build_items(root, activePath, opened))
+    Array[Dict] items = idxmod.build_items(root, activePath, g_outlineOpened, rescan)
+    app.outlineTree.set_items(items)
     if selPath != "" and selLine >= 0 {
-        int id = 1
-        while id <= 5000 {
-            var n = app.outlineTree.get_node(id)
-            if n.id < 0 { break }
-            if _str(n.data.get("path", "")) == selPath
-               and _int(n.data.get("line", -1)) == selLine {
-                app.outlineTree.select(id)
-                break
-            }
-            id = id + 1
-        }
+        int sid = _outline_find_sym_id(items, selPath, selLine)
+        if sid >= 0 { app.outlineTree.select(sid) }
     }
     app.outlineTree.set_scroll(scroll)   // select 会 ensure_visible，最后还原滚动位置
 }
@@ -494,6 +532,14 @@ export func build_side(IdeApp app): TabControl {
     app.outlineTree.on_click(func(int id) {
         var d = app.outlineTree.get_data(id)
         if d.len() > 0 { g_outlineClick(app, d) }
+    })
+    // ★ 2026-12-15：展开态增量维护（替代切标签时 get_node 全树扫描）
+    app.outlineTree.on_toggle(func(int id, bool e) {
+        var d = app.outlineTree.get_data(id)
+        if _str(d.get("kind", "")) != "file" { return }
+        string p = _str(d.get("path", ""))
+        if p == "" { return }
+        if e { _outline_note_opened(p) } else { _outline_drop_opened(p) }
     })
     outlinePage.add(app.outlineTree, {grow: 1, shrink: 1, align: 3})
     tabs.setPageLayout(2, outlinePage)

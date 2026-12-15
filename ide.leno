@@ -87,6 +87,10 @@ main() {
     app.win.addShortcut("F8", func() { bookmarks.next(app) })
     app.win.addShortcut("Shift+F8", func() { bookmarks.prev(app) })
     app.win.addShortcut("Ctrl+Alt+W", func() { act.menu(app, "文件", "close_other_tabs") })
+    // ★ 2026-12-15：编辑区左右分屏 —— Ctrl+1/2 切左/右栏，Ctrl+Shift+\ 开关分屏
+    app.win.addShortcut("Ctrl+1", func() { act.editor_goto_group(app, 0) })
+    app.win.addShortcut("Ctrl+2", func() { act.editor_goto_group(app, 1) })
+    app.win.addShortcut("Ctrl+Shift+Backslash", func() { act.toggle_split(app) })
 
     // ★ 2026-12-06：命令行参数可以带工程 —— `leno ide.leno Win1.lenoide` 或目录
     //   （以后做文件关联后，双击 .lenoide 就是走这条路）

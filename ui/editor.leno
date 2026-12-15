@@ -5,7 +5,7 @@
 // ★ 2026-12-06：启动时**不带任何演示标签**（以前预加载 ide.leno/app_ctx.leno/README.md
 //   这套假工程）—— 没有工程就没有标签，由「新建工程 / 打开工程」装载真实文件。
 import "SDL3" as SDL3
-use SDL3.(TabControl, VBox, Edit, Label, MenuBar)
+use SDL3.(TabControl, VBox, Edit, Label, MenuBar, Button)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/settings.leno" as settings
@@ -40,11 +40,103 @@ var g_onGutter = func(IdeApp app, int line) { }
 
 export func on_gutter(func(IdeApp, int):void cb) { g_onGutter = cb }
 
+// 面包屑条右上角小按钮（目前是左右分屏；以后 diff 上/下按钮也放这一排）的动作回调。
+//   由应用注入（本模块不 import app_actions，避免成环）；id 原样回给应用。
+var g_onCrumbAction = func(IdeApp app, string id) { }
+
+export func on_crumb_action(func(IdeApp, string):void cb) { g_onCrumbAction = cb }
+
+// 分屏按钮引用（左右两组各一个）；set_split 同步图标着色（开启=主色）
+Array[Button] g_crumbSplitBtns = []
+
+// ==================== 双编辑组（左右分屏）★ 2026-12-15 ====================
+// 为什么这样做：app_actions 有 120+ 行硬编码 app.tabs/app.editor/app.editors/... 单组引用。
+// 保持 app.* 始终是「当前活动组」的投影，app_actions 一行都不用改；切组时把标量写回旧组、
+// 再从新组灌回来。数组是**引用语义**（实测：b=a 后 b.add 会改 a）⇒ 数组字段只要换指针，
+// open_file/close_tab 对 app.editors 的增删自动落到对应组，无需逐处改。
+export struct EditorGroup {
+    VBox wrap                       // 该组的外壳：面包屑条 + TabControl（挂进分屏 Splitter）
+    TabControl tabs
+    Edit editor
+    Label crumbs
+    Array[Edit] editors
+    Array[string] tabNames
+    Array[string] tabPaths
+    Array[bool] tabDirty
+    Array[bool] tabText
+    Array[bool] tabCrlf
+    Array[string] savedText         // 与 editors 平行：打开/保存时的文本快照（撤销对账用）
+    int activeTab = 0
+    string activeFile = ""
+}
+
+Array[EditorGroup] g_groups = []
+int g_active = 0
+bool g_split = false
+
+export func is_split(): bool { return g_split }
+export func active_group(): int { return g_active }
+export func set_split(bool v) {
+    g_split = v
+    for g_crumbSplitBtns to b {
+        b.set_image_tint(if v then th.ACCENT_SOLID else th.ICON_FG)
+    }
+    if g_crumbSplitBtns.len() > 0 { SDL3.requestRedraw() }
+}
+
+// 把 app 的标量投影写回第 i 组（数组是引用，不必写回）
+func _save_scalars(IdeApp app, int i) {
+    if i < 0 or i >= g_groups.len() { return }
+    g_groups[i].tabs = app.tabs
+    g_groups[i].editor = app.editor
+    if app.crumbs is Label => lbl { g_groups[i].crumbs = lbl }
+    g_groups[i].activeTab = app.activeTab
+    g_groups[i].activeFile = app.activeFile
+    // 数组是引用：app.editors = grp.editors 后两边共享同一个数组对象，无需写回
+}
+
+// 把第 i 组灌进 app 的投影（含 g_savedText 别名）
+func _load_scalars(IdeApp app, int i) {
+    if i < 0 or i >= g_groups.len() { return }
+    var grp = g_groups[i]
+    app.tabs = grp.tabs
+    app.editor = grp.editor
+    app.crumbs = grp.crumbs
+    app.editors = grp.editors
+    app.tabNames = grp.tabNames
+    app.tabPaths = grp.tabPaths
+    app.tabDirty = grp.tabDirty
+    app.tabText = grp.tabText
+    app.tabCrlf = grp.tabCrlf
+    g_savedText = grp.savedText
+    app.activeTab = grp.activeTab
+    app.activeFile = grp.activeFile
+    sync_crumb_cache()
+}
+
+// 切换活动组。切完给目标组 editor 焦点（用户点/键触发时本来就在那，这里兜底）。
+export func switch_group(IdeApp app, int i) {
+    if i < 0 or i >= g_groups.len() or i == g_active { return }
+    _save_scalars(app, g_active)
+    g_active = i
+    _load_scalars(app, i)
+    refresh_crumbs(app)
+    if i < g_groups.len() and g_groups[i].activeTab >= 0 and g_groups[i].activeTab < g_groups[i].editors.len() {
+        app.win.focus_widget(g_groups[i].editors[g_groups[i].activeTab])
+    }
+}
+
+// 请求在某组打开路径：先切到那组，再走 app_actions.open_path（避免成环，这里只切组）
+export func open_in_group(IdeApp app, int i) { switch_group(app, i) }
+
 // ==================== 面包屑（文件 › 结构 › 函数）★ 2026-12-11 ====================
 // 符号来自轻量的 data/index（只看顶层 func/struct/…，不打扰 LSP）；按"光标所在行"取
 // 最近的外层 struct + 最近的 func。缓存 key = 路径 + 文本长度（文本变了才重扫）。
 string g_crumbKey = ""
 Array[idxpg.IndexSymbol] g_crumbSyms = []
+
+// 切组后强制重算面包屑（两组可能打开同一路径但光标/文本不同）
+func sync_crumb_cache() { g_crumbKey = ""; g_crumbSyms = [] }
 
 export func refresh_crumbs(IdeApp app) {
     var lbl = app.crumbs
@@ -111,37 +203,56 @@ export func zoom_code_font(IdeApp app, float dy, int mod): bool {
     return true
 }
 
-export func build_editor(IdeApp app): TabControl {
+// 建第 gi 个编辑组（返回它的外壳 VBox：面包屑条 + 标签栏 + 页面）。
+// ★ 分屏关闭时只有 gi=0；开启时 gi=0/1 各一组，回调闭包捕获 gi 实现"事件来自哪组就切到哪组"。
+export func build_group(IdeApp app, int gi): VBox {
     // settings.load() 在 ide.leno 的 layout.build() 之前已跑完，这里恢复上次字号
     g_codeFontSize = settings.get().fontSize
-    app.tabs = SDL3.createTabControl({
-        tabs: [],
-        active: 0,
-        font_size: 14.0,
-        tab_h: 32,
-        bg_color: th.BG_TAB_OFF,
-        bar_color: th.BG_PANEL,
-        tab_color: th.BG_TAB_OFF,
-        active_color: th.BG_TAB_ON,
-        text_color: th.MUTED,
-        active_text_color: th.TEXT_BRIGHT,
-        accent_color: th.ACCENT_SOLID,
-        border: false,
-        underline: true,         // 滚动条已经移到标签栏顶边，底边这条下划线可以回来了
-        tab_radius: 0,
-        closable: true,
-        close_color: th.MUTED,
-        close_hover_color: th.RED
+    var wrap = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var bar = SDL3.createHBox({h: 22, pad_x: 12, pad_y: 2, spacing: 6,
+                               bg_color: th.BG_PANEL})
+    var crumbsLbl = SDL3.createLabel({text: "", font_size: 11.5, text_color: th.MUTED,
+                                      max_w: 900, truncate: 1})
+    bar.add(crumbsLbl, {grow: 1, shrink: 1, align: 1})
+    // ★ 2026-12-15：面包屑条右上角工具按钮 —— 左右分屏（以后 diff 上/下按钮也走 on_crumb_action）
+    var splitBtn = SDL3.createButton({
+        text: "", w: 26, h: 18, image_path: th.icon_path("layout"), image_size: 14,
+        image_tint: if g_split then th.ACCENT_SOLID else th.ICON_FG,
+        bg_color: th.BG_PANEL, hover_color: th.ACCENT_SOFT,
+        border: false, shadow: false, radius: 4, tip: "左右分屏（Ctrl+Shift+\\）"
+    })
+    splitBtn.on_click(func() { g_onCrumbAction(app, "split") })
+    g_crumbSplitBtns.add(splitBtn)
+    bar.add(splitBtn, {basis: 26, shrink: 0, align: 1})
+    wrap.add(bar, {basis: 22, shrink: 0, align: 3})
+
+    // 每组自建一套独立的控件与数组（TabControl 是纯实例状态，多实例互不干扰）
+    var tc = SDL3.createTabControl({
+        tabs: [], active: 0, font_size: 14.0, tab_h: 32,
+        bg_color: th.BG_TAB_OFF, bar_color: th.BG_PANEL,
+        tab_color: th.BG_TAB_OFF, active_color: th.BG_TAB_ON,
+        text_color: th.MUTED, active_text_color: th.TEXT_BRIGHT,
+        accent_color: th.ACCENT_SOLID, border: false, underline: true,
+        tab_radius: 0, closable: true, close_color: th.MUTED, close_hover_color: th.RED
     })
 
-    app.editors = []
-    app.tabNames = []
-    app.tabDirty = []
-    app.tabText = []
-    app.tabCrlf = []
-    g_savedText = []
+    var grp = new EditorGroup()
+    grp.wrap = wrap
+    grp.tabs = tc
+    grp.crumbs = crumbsLbl
+    grp.editors = []
+    grp.tabNames = []
+    grp.tabPaths = []
+    grp.tabDirty = []
+    grp.tabText = []
+    grp.tabCrlf = []
+    grp.savedText = []
+    grp.activeTab = 0
+    grp.activeFile = ""
 
-    app.tabs.on_change(func(int idx) {
+    // 回调捕获 gi：事件来自哪组，就先把 app 投影切到哪组，再走原有逻辑（app_actions 零改动）
+    tc.on_change(func(int idx) {
+        if g_active != gi { switch_group(app, gi) }
         app.activeTab = idx
         if idx >= 0 and idx < app.tabNames.len() {
             app.activeFile = app.tabNames[idx]
@@ -150,10 +261,30 @@ export func build_editor(IdeApp app): TabControl {
             g_onTabChanged(app, idx)
         }
     })
-    app.tabs.on_close(func(int idx) { close_tab(app, idx) })
-    // ★ 2026-12-11：标签拖拽重排 —— 框架已经把页自己搬好了，这里把并行数组一起搬
-    app.tabs.on_reorder(func(int src, int dst) { move_tab_data(app, src, dst) })
-    return app.tabs
+    tc.on_close(func(int idx) {
+        if g_active != gi { switch_group(app, gi) }
+        close_tab(app, idx)
+    })
+    tc.on_reorder(func(int src, int dst) {
+        if g_active != gi { switch_group(app, gi) }
+        move_tab_data(app, src, dst)
+    })
+
+    if gi >= g_groups.len() { g_groups.add(grp) }
+    else { g_groups[gi] = grp }
+
+    // 建组时就是活动组 ⇒ 把它设成 app 投影（app_layout 后续要给 app.editor 挂回调）
+    if gi == g_active { _load_scalars(app, gi) }
+
+    // 把这组装进外壳（标签栏撑满，页面由 TabControl 自己画）
+    wrap.add(tc, {grow: 1, shrink: 1, align: 3})
+    return wrap
+}
+
+// 兼容原调用点（app_layout 仍可只建第 0 组）
+export func build_editor(IdeApp app): TabControl {
+    build_group(app, 0)
+    return g_groups[0].tabs
 }
 
 // 标签拖拽重排后同步"平行数组"（tabNames/路径/脏标记…与 TabControl 的页一一对应）
@@ -298,6 +429,16 @@ export func close_all(IdeApp app) {
     }
 }
 
+// ★ 2026-12-15：关闭**所有组**的标签（切换工程用）——否则第二组会残留旧工程文件。
+export func close_all_groups(IdeApp app) {
+    int orig = g_active
+    for g_groups.len() to gi {
+        if g_active != gi { switch_group(app, gi) }
+        close_all(app)
+    }
+    if g_active != orig { switch_group(app, orig) }
+}
+
 // 当前标签对应的磁盘路径（没有标签 / 是虚拟标签时返回 ""）
 export func active_path(IdeApp app): string {
     if app.activeTab >= 0 and app.activeTab < app.tabPaths.len() {
@@ -433,6 +574,10 @@ export func open_file(IdeApp app, string path, string title) {
     app.tabText.add(true)
     app.tabCrlf.add(crlf)
     g_savedText.add(content)    // 打开时的快照；撤销回这个文本就自动清脏
+    // ★ 2026-12-15：点击这个 Edit ⇒ 切到它所属的组（让 app.* 投影对准）。
+    //   捕获打开时的 g_active：此刻 e 正被加进该组，之后点击就用它切回。
+    int myGroup = g_active
+    e.on_click(func() { if g_active != myGroup { switch_group(app, myGroup) } })
     // 编辑后打脏标记（标签标题带 •，关闭时确认）
     e.on_change(func() { mark_dirty(app, e) })
     // Alt+滚轮缩放：所有已打开代码标签同步换字号，普通滚轮继续滚动
