@@ -108,10 +108,11 @@ export func build(IdeApp app) {
     scm.on_open(func(IdeApp a, string p) { act.open_path(a, p) })
     scm.on_stage(func(IdeApp a, string p, bool stage) { act.scm_stage(a, p, stage) })
     scm.on_commit(func(IdeApp a, string msg) { act.scm_commit(a, msg) })
-    // 编辑器右键菜单里的 LSP 动作
+    // 编辑器右键菜单里的自定义动作（LSP / 运行）
     editor.on_editor_ctx(func(IdeApp a, string id) {
         if id == "lsp_def" { act.goto_definition(a) }
         eif id == "lsp_refs" { act.find_references(a) }
+        eif id == "run_current" { act.run(a) }
     })
     // 面包屑条右上角按钮（分屏；以后 diff 上/下同排）
     editor.on_crumb_action(func(IdeApp a, string id) {

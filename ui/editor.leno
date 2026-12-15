@@ -590,14 +590,18 @@ export func open_file(IdeApp app, string path, string title) {
             app.set_status((if folded then "已折叠第 " else "已展开第 ") + _str(line + 1) + " 行")
         }
     })
-    // ★ 2026-12-06：编辑器右键菜单追加 LSP 动作（Edit 自带的菜单对象可扩展；
-    //   自定义 id 经 on_context_select 回给应用 —— 本模块不 import app_actions，避免循环）
+    // ★ 2026-12-15：编辑器右键菜单自定义项插到**最前**（框架 MenuBar.insertContextItem）：
+    //   跳转定义 / 查找引用 / 运行 → 分隔线 → 默认的撤销/重做/剪切/复制/粘贴/全选。
+    //   为什么不全盘接管右键菜单：默认项的状态（能否撤销/剪切/复制/粘贴）由框架 Edit 实时维护，
+    //   用 insert 保留它们，只调整顺序；自定义 id 经 on_context_select 回给应用。
     var cm = e.get_context_menu()
     if cm is MenuBar => mb {
         int ch = e.get_context_menu_handle()
-        mb.addContextSeparator(ch)
-        mb.addContextItem(ch, {label: "跳转定义", id: "lsp_def", shortcut: "F12"})
-        mb.addContextItem(ch, {label: "查找引用", id: "lsp_refs", shortcut: "Shift+F12"})
+        mb.insertContextItem(ch, 0, {label: "跳转定义", id: "lsp_def", shortcut: "F12"})
+        mb.insertContextItem(ch, 1, {label: "查找引用", id: "lsp_refs", shortcut: "Shift+F12"})
+        mb.insertContextSeparator(ch, 2)
+        mb.insertContextItem(ch, 3, {label: "运行", id: "run_current", shortcut: "F5"})
+        mb.insertContextSeparator(ch, 4)
     }
     e.on_context_select(func(string id) { g_onEditorCtx(app, id) })
     // ★ 2026-12-11：行号栏点击 = 切换书签（应用注入的回调）
