@@ -142,7 +142,8 @@ export func refresh_crumbs(IdeApp app) {
     var lbl = app.crumbs
     if lbl == null { return }
     if not is_text_tab(app) {
-        lbl.set_text("")
+        lbl.set_text(if app.activeTab >= 0 and app.activeTab < app.tabNames.len()
+                     then app.tabNames[app.activeTab] else "")
         return
     }
     string p = active_path(app)
@@ -214,7 +215,19 @@ export func build_group(IdeApp app, int gi): VBox {
     var crumbsLbl = SDL3.createLabel({text: "", font_size: 11.5, text_color: th.MUTED,
                                       max_w: 900, truncate: 1})
     bar.add(crumbsLbl, {grow: 1, shrink: 1, align: 1})
-    // ★ 2026-12-15：面包屑条右上角工具按钮 —— 左右分屏（以后 diff 上/下按钮也走 on_crumb_action）
+    // ★ 2026-12-15：面包屑条右上角工具按钮 —— diff 上/下跳改动块 + 左右分屏
+    var diffUp = SDL3.createButton({
+        text: "", w: 24, h: 18, image_path: th.icon_path("chevron_up"), image_size: 12,
+        image_tint: th.ICON_FG, bg_color: th.BG_PANEL, hover_color: th.ACCENT_SOFT,
+        border: false, shadow: false, radius: 4, tip: "上一处改动（diff）"
+    })
+    diffUp.on_click(func() { g_onCrumbAction(app, "diff_prev") })
+    var diffDown = SDL3.createButton({
+        text: "", w: 24, h: 18, image_path: th.icon_path("chevron_down"), image_size: 12,
+        image_tint: th.ICON_FG, bg_color: th.BG_PANEL, hover_color: th.ACCENT_SOFT,
+        border: false, shadow: false, radius: 4, tip: "下一处改动（diff）"
+    })
+    diffDown.on_click(func() { g_onCrumbAction(app, "diff_next") })
     var splitBtn = SDL3.createButton({
         text: "", w: 26, h: 18, image_path: th.icon_path("layout"), image_size: 14,
         image_tint: if g_split then th.ACCENT_SOLID else th.ICON_FG,
@@ -223,7 +236,11 @@ export func build_group(IdeApp app, int gi): VBox {
     })
     splitBtn.on_click(func() { g_onCrumbAction(app, "split") })
     g_crumbSplitBtns.add(splitBtn)
-    bar.add(splitBtn, {basis: 26, shrink: 0, align: 1})
+    var crumbTools = SDL3.createHBox({w: 78, h: 18, pad_x: 0, pad_y: 0, spacing: 2})
+    crumbTools.add(diffUp, {basis: 24, shrink: 0, align: 1})
+    crumbTools.add(diffDown, {basis: 24, shrink: 0, align: 1})
+    crumbTools.add(splitBtn, {basis: 26, shrink: 0, align: 1})
+    bar.add(crumbTools, {basis: 78, shrink: 0, align: 1})
     wrap.add(bar, {basis: 22, shrink: 0, align: 3})
 
     // 每组自建一套独立的控件与数组（TabControl 是纯实例状态，多实例互不干扰）

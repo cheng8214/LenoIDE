@@ -5,6 +5,7 @@ use SDL3.(HiSpan, Color, CompletionItem, MenuBar)
 import "FS" as fs
 use fs.Watcher
 import "Git" as git
+use git.GitResult
 import "../ui/scm_panel.leno" as scm
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
@@ -21,6 +22,7 @@ import "../data/tree.leno" as tree
 import "find.leno" as find
 import "../lsp/client.leno" as lsp
 import "../ui/designer.leno" as designer
+import "../ui/diff_view.leno" as diffview
 import "workspace.leno" as ws
 import "../ui/highlight.leno" as hl
 use SDL3.TipSpan
@@ -2522,6 +2524,59 @@ export func scm_commit(IdeApp app, string message) {
     scm.refresh(app)
 }
 
+// 点 SCM 树里的文件 ⇒ 在主编辑区打开该文件的 diff 标签（staged 区分暂存/工作区差异）
+export func scm_show_diff(IdeApp app, string path, bool staged, bool untracked) {
+    string root = project_root()
+    if root == "" { app.set_status("没有打开的工程"); return }
+    diffview.open_diff(app, root, path, staged, untracked)
+    app.set_status((if staged then "暂存区 diff: " else "工作区 diff: ") + path)
+}
+
+func _scm_done(IdeApp app, string okMsg, string failPrefix, GitResult r) {
+    if r.ok {
+        string tail = r.out.trim()
+        log_write(app, okMsg + (if tail != "" then "：" + tail else ""))
+        app.set_status(okMsg)
+    } else {
+        log_write(app, failPrefix + "：" + r.out.trim())
+        app.set_status(failPrefix + "（详见日志）")
+    }
+    scm.refresh(app)
+}
+
+// 第二排按钮：修订 / 暂存 / 弹出 / 推送 / 拉取（text 来自提交消息框）
+export func scm_extra(IdeApp app, string id, string text) {
+    string root = project_root()
+    if root == "" { app.set_status("没有打开的工程"); return }
+    if id == "amend" {
+        var r = git.amend(root, text)
+        _scm_done(app, "已修订上次提交", "修订提交失败", r)
+        return
+    }
+    if id == "stash" {
+        var r2 = git.stash_push(root, text)
+        _scm_done(app, "已压入 stash", "stash 失败", r2)
+        return
+    }
+    if id == "pop" {
+        var r3 = git.stash_pop(root)
+        _scm_done(app, "已弹出最近一条 stash", "stash pop 失败", r3)
+        return
+    }
+    if id == "push" {
+        app.set_status("正在 push…")
+        var r4 = git.push(root)
+        _scm_done(app, "push 完成", "push 失败", r4)
+        return
+    }
+    if id == "pull" {
+        app.set_status("正在 pull…")
+        var r5 = git.pull(root)
+        _scm_done(app, "pull 完成", "pull 失败", r5)
+        return
+    }
+}
+
 // ==================== LSP 语义重命名 / 代码修复 / 文档符号（2026-12-15）====================
 // 服务端早已实现这三项，客户端 lsp/client.leno 也接好了响应，这里做应用与 UI 入口。
 // ★ 为什么 LSP 重命名是"新增命令"而非替换 F2：服务端 rename 只索引「当前 + 已打开」文档，
@@ -2906,6 +2961,7 @@ export func finish_theme_restart() {
     search.reset_for_rebuild()
     palette.reset_for_rebuild()
     designer.reset_for_rebuild()
+    diffview.reset_for_rebuild()
     scm.reset_for_rebuild()
     bookmarks.reset_view_state()
     editor.reset_for_rebuild()
@@ -2936,6 +2992,8 @@ export func restore_after_theme(IdeApp app, Dict snap) {
                         string path = _str(td.get("path", ""))
                         string title = _str(td.get("title", ""))
                         if path == "" or not files.exists(path) { continue }
+                        // diff 视图是临时视图，不随主题重建恢复（源文件标签会照常恢复）
+                        if title.ends_with("（diff）") or title.ends_with("（暂存 diff）") { continue }
                         bool istxt = _bool(td.get("text", true))
                         if istxt {
                             if path.to_lower().ends_with(".ui") { open_ui_code(app, path) }

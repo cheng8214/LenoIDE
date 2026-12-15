@@ -21,6 +21,7 @@ import "../ui/editor.leno" as editor
 import "../ui/console.leno" as console
 import "../ui/side_panel.leno" as side
 import "../ui/scm_panel.leno" as scm
+import "../ui/diff_view.leno" as diffview
 import "../ui/status_bar.leno" as statusbar
 import "../ui/theme.leno" as th
 
@@ -108,15 +109,22 @@ export func build(IdeApp app) {
     scm.on_open(func(IdeApp a, string p) { act.open_path(a, p) })
     scm.on_stage(func(IdeApp a, string p, bool stage) { act.scm_stage(a, p, stage) })
     scm.on_commit(func(IdeApp a, string msg) { act.scm_commit(a, msg) })
+    scm.on_diff(func(IdeApp a, string p, bool staged, bool untracked) {
+        act.scm_show_diff(a, p, staged, untracked)
+    })
+    scm.on_extra(func(IdeApp a, string id, string text) { act.scm_extra(a, id, text) })
+    diffview.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
     // 编辑器右键菜单里的自定义动作（LSP / 运行）
     editor.on_editor_ctx(func(IdeApp a, string id) {
         if id == "lsp_def" { act.goto_definition(a) }
         eif id == "lsp_refs" { act.find_references(a) }
         eif id == "run_current" { act.run(a) }
     })
-    // 面包屑条右上角按钮（分屏；以后 diff 上/下同排）
+    // 面包屑条右上角按钮（diff 上/下跳改动 + 分屏）
     editor.on_crumb_action(func(IdeApp a, string id) {
         if id == "split" { act.toggle_split(a) }
+        eif id == "diff_prev" { diffview.goto_hunk(a, -1) }
+        eif id == "diff_next" { diffview.goto_hunk(a, 1) }
     })
 
     // 左栏内部：资源管理器（撑满）+ 控件工具箱（底部固定高度，内容刚好放下）

@@ -68,7 +68,8 @@
 ## P3 调试 / 协作
 
 - [ ] 调试 DAP：断点、单步、变量、调用栈
-- [x] Git 源代码管理（2026-12-15）：新建 LenoGit 模块（`status/diff/log/add/commit`，纯 Leno 调 git，零原生库）+ 左栏「源代码管理」页（分支 + 变更树 + 提交框）。未打开文件的 diff 查看、逐行 stage 待做
+- [x] Git 源代码管理（2026-12-15）：新建 LenoGit 模块（`status/diff/log/add/commit`，纯 Leno 调 git，零原生库）+ 左栏「源代码管理」页（分支 + 已暂存/更改分组 + 提交框）
+- [x] Git diff 体验（2026-12-15）：点 SCM 文件在主编辑区打开 unified diff 标签（增删行绿/红文字+淡底、hunk 头高亮；暂存/工作区差异分开）；面包屑右上角 ↑/↓ 按钮跳改动块；点 diff 行号逐行暂存/取消暂存（`hash-object` + `update-index --cacheinfo`，支持未跟踪文件部分暂存、保留 CRLF）；SCM 面板加修订提交 / stash push-pop / push / pull 按钮；LenoGit 新增 `diff_path/show_file/hash_object/index_mode/update_index/amend/stash_push/stash_pop/push/pull`
 
 ## 其他体验
 
@@ -91,9 +92,9 @@
 
 ### 2. Git 源代码管理
 
-- **diff 只做了 API 没做 UI**：`LenoGit.diff()` 模块层可用，IDE 的 SCM 面板没接"点文件看 diff"；逐行 stage / unstage 也未做（目前只有"暂存全部" + 主按钮提交）。
-- 提交消息走 stdin（`git commit -F -`）避开 cmd 引号问题；没有 amend / stash / push / pull。
-- 只认系统 PATH 里的 `git`，不在 PATH 时面板显示降级提示。
+- **逐行暂存用重建 blob 的方式，不做补丁解析**：`hash-object -w` + `update-index --cacheinfo` 基于 index/HEAD 原文按勾选行重放 hunk（支持部分暂存的未跟踪新文件）；复杂合并冲突行 / 无尾换行文件的行尾细节仍可能不完美。
+- 提交消息走 stdin（`git commit -F -`）避开 cmd 引号问题；amend/stash push-pop/push/pull 已接按钮；没有 stash 列表/apply/drop、没有逐 hunk 暂存（可逐行点）。
+- push/pull 同步执行会阻塞 UI（超时 120s）；只认系统 PATH 里的 `git`，不在 PATH 时面板显示降级提示。
 
 ### 3. LSP 三项能力
 

@@ -17,11 +17,15 @@ var g_openCb = func(IdeApp app, string path) { }
 var g_stageCb = func(IdeApp app, string path, bool stage) { }
 var g_commitCb = func(IdeApp app, string message) { }
 var g_rootCb = func(IdeApp app): string { return "" }
+var g_diffCb = func(IdeApp app, string path, bool staged, bool untracked) { }
+var g_extraCb = func(IdeApp app, string id, string text) { }
 
 export func on_open(func(IdeApp, string):void cb) { g_openCb = cb }
 export func on_stage(func(IdeApp, string, bool):void cb) { g_stageCb = cb }
 export func on_commit(func(IdeApp, string):void cb) { g_commitCb = cb }
 export func on_root(func(IdeApp):string cb) { g_rootCb = cb }
+export func on_diff(func(IdeApp, string, bool, bool):void cb) { g_diffCb = cb }
+export func on_extra(func(IdeApp, string, string):void cb) { g_extraCb = cb }
 
 SCM? g_panel = null
 
@@ -57,16 +61,44 @@ export func refresh(IdeApp app) {
             var st = git.status(root)
             if st.ok {
                 var changes = git.parse_status(st.out)
+                Array[Dict] stagedItems = []
+                Array[Dict] workItems = []
                 for changes to d {
                     string path = d["path"] as string
                     string xy = d["xy"] as string
                     string name = path
                     int slash = path.rfind("/")
                     if slash >= 0 { name = path.take(slash + 1, path.len() - slash - 1) }
+                    bool isStaged = xy.take(0, 1) != " " and xy.take(0, 1) != "?"
+                    bool isUntracked = xy == "??"
+                    bool isWork = isUntracked or xy.take(1, 1) != " " or (d["conflict"] as bool)
+                    if isStaged {
+                        stagedItems.add({
+                            text: name, image: th.file_icon(path),
+                            badge: xy, tip: path + "  ·  已暂存 " + xy,
+                            data: {"kind": "file", "path": path, "xy": xy, "staged": true, "untracked": false}
+                        })
+                    }
+                    if isWork {
+                        workItems.add({
+                            text: name, image: th.file_icon(path),
+                            badge: xy, tip: path + "  ·  未暂存 " + xy,
+                            data: {"kind": "file", "path": path, "xy": xy, "staged": false, "untracked": isUntracked}
+                        })
+                    }
+                }
+                if stagedItems.len() > 0 {
                     items.add({
-                        text: name, image: th.file_icon(path),
-                        badge: xy, tip: path + "  ·  " + xy,
-                        data: {"path": path, "xy": xy}
+                        text: "已暂存的更改 (" + _str(stagedItems.len()) + ")", image: "",
+                        expanded: true, badge: "", tip: "", data: {"kind": "group"},
+                        children: stagedItems
+                    })
+                }
+                if workItems.len() > 0 {
+                    items.add({
+                        text: "更改 (" + _str(workItems.len()) + ")", image: "",
+                        expanded: true, badge: "", tip: "", data: {"kind": "group"},
+                        children: workItems
                     })
                 }
                 string br = git.branch(root)
@@ -105,10 +137,13 @@ export func build_scm(IdeApp app): VBox {
         placeholder: "工作树干净"
     })
     tv.on_click(func(int id) {
-        var n = tv.get_node(id)
-        if n.id < 0 { return }
-        string path = _str(n.data.get("path", ""))
-        if path != "" { g_openCb(app, path) }
+        Dict d = tv.get_data(id)
+        if _str(d.get("kind", "")) != "file" { return }
+        string path = _str(d.get("path", ""))
+        if path == "" { return }
+        bool staged = _bool(d.get("staged", false))
+        bool untracked = _bool(d.get("untracked", false))
+        g_diffCb(app, path, staged, untracked)
     })
     vb.add(tv, {grow: 1, shrink: 1, align: 3})
 
@@ -119,16 +154,40 @@ export func build_scm(IdeApp app): VBox {
     })
     vb.add(msg, {basis: 54, shrink: 0, align: 3})
 
-    var actions = SDL3.createHBox({h: 32, pad_x: 10, pad_y: 3, spacing: 8})
-    var cm = btn("✓ 提交已暂存的更改", "提交", 168, 26, true, func() {
+    var actions = SDL3.createHBox({h: 32, pad_x: 10, pad_y: 3, spacing: 6})
+    var cm = btn("提交", "提交已暂存的更改（Ctrl+Enter）", 72, 26, true, func() {
         g_commitCb(app, msg.get_text())
     })
-    actions.add(cm, {basis: 168, shrink: 0, align: 1})
-    var sa = btn("+ 暂存全部", "git add -A", 100, 26, false, func() {
+    actions.add(cm, {basis: 72, shrink: 0, align: 1})
+    var sa = btn("+ 暂存全部", "git add -A", 92, 26, false, func() {
         g_stageCb(app, "", true)
     })
-    actions.add(sa, {basis: 100, shrink: 0, align: 1})
+    actions.add(sa, {basis: 92, shrink: 0, align: 1})
     vb.add(actions, {basis: 32, shrink: 0, align: 3})
+
+    // ★ 2026-12-15：amend / stash / pop / push / pull 第二排小按钮（2 字标签保证左栏窄也能放下）
+    var row2 = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 4})
+    var bA = btn("修订", "修订上次提交（消息框有内容则改提交信息，空则沿用原信息）", 44, 24, false, func() {
+        g_extraCb(app, "amend", msg.get_text())
+    })
+    var bS = btn("暂存", "git stash push -u（消息框非空则作为说明）", 44, 24, false, func() {
+        g_extraCb(app, "stash", msg.get_text())
+    })
+    var bP = btn("弹出", "git stash pop", 44, 24, false, func() {
+        g_extraCb(app, "pop", "")
+    })
+    var bUp = btn("推送", "git push", 44, 24, false, func() {
+        g_extraCb(app, "push", "")
+    })
+    var bDn = btn("拉取", "git pull --no-edit", 44, 24, false, func() {
+        g_extraCb(app, "pull", "")
+    })
+    row2.add(bA, {grow: 1, shrink: 1, align: 1})
+    row2.add(bS, {grow: 1, shrink: 1, align: 1})
+    row2.add(bP, {grow: 1, shrink: 1, align: 1})
+    row2.add(bUp, {grow: 1, shrink: 1, align: 1})
+    row2.add(bDn, {grow: 1, shrink: 1, align: 1})
+    vb.add(row2, {basis: 28, shrink: 0, align: 3})
 
     var p = new SCM()
     p.tree = tv
