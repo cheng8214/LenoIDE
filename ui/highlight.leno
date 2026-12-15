@@ -27,6 +27,48 @@ Color cFunc     = #795E26FF
 Color cModule   = #267F99FF
 
 var g_loaded = false
+// ★ 2026-12-15：深色主题代码配色（VSCode Dark+）；浅色值从 JSON 读进 c*L，
+//   切换主题时由 set_dark() 重算当前生效的 c*（编辑器 highlighter 回调每次现读全局）。
+bool g_dark = false
+Color cDefaultL = #242A36FF
+Color cCommentL = #008000FF
+Color cStringL  = #A31515FF
+Color cNumberL  = #098658FF
+Color cKeywordL = #0000FFFF
+Color cConstL   = #0000FFFF
+Color cTypeL    = #267F99FF
+Color cFuncL    = #795E26FF
+Color cModuleL  = #267F99FF
+
+func apply_palette() {
+    if g_dark {
+        cDefault = #D4D4D4FF
+        cComment = #6A9955FF
+        cString = #CE9178FF
+        cNumber = #B5CEA8FF
+        cKeyword = #569CD6FF
+        cConst = #4FC1FFFF
+        cType = #4EC9B0FF
+        cFunc = #DCDCAAFF
+        cModule = #4EC9B0FF
+    } else {
+        cDefault = cDefaultL
+        cComment = cCommentL
+        cString = cStringL
+        cNumber = cNumberL
+        cKeyword = cKeywordL
+        cConst = cConstL
+        cType = cTypeL
+        cFunc = cFuncL
+        cModule = cModuleL
+    }
+}
+
+export func set_dark(bool d) {
+    g_dark = d
+    apply_palette()
+    SDL3.requestRedraw()
+}
 Array[string] g_exts = []
 Array[string] g_comments = ["//"]
 Array[string] g_quotes = ["\""]
@@ -132,16 +174,17 @@ func ensure() {
     var cm = cfg.get("colors", null)
     if cm is Dict {
         Dict c = cm as Dict
-        cDefault = take_color(c, "default", cDefault)
-        cComment = take_color(c, "comment", cComment)
-        cString  = take_color(c, "string", cString)
-        cNumber  = take_color(c, "number", cNumber)
-        cKeyword = take_color(c, "keyword", cKeyword)
-        cConst   = take_color(c, "constant", cConst)
-        cType    = take_color(c, "type", cType)
-        cFunc    = take_color(c, "function", cFunc)
-        cModule  = take_color(c, "module", cModule)
+        cDefaultL = take_color(c, "default", cDefaultL)
+        cCommentL = take_color(c, "comment", cCommentL)
+        cStringL  = take_color(c, "string", cStringL)
+        cNumberL  = take_color(c, "number", cNumberL)
+        cKeywordL = take_color(c, "keyword", cKeywordL)
+        cConstL   = take_color(c, "constant", cConstL)
+        cTypeL    = take_color(c, "type", cTypeL)
+        cFuncL    = take_color(c, "function", cFuncL)
+        cModuleL  = take_color(c, "module", cModuleL)
     }
+    apply_palette()
     if g_quotes.len() == 0 { g_quotes.add("\"") }
 }
 

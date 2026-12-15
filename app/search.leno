@@ -37,6 +37,8 @@ export struct SearchDialog {
 
 export SearchDialog? g_search = null
 
+export func reset_for_rebuild() { g_search = null }
+
 func _ext_ok(string name): bool {
     string low = name.to_lower()
     for [".leno", ".md", ".toml", ".json", ".txt", ".yml", ".yaml"] to e {

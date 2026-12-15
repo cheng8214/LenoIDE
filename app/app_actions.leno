@@ -16,6 +16,7 @@ import "project_props.leno" as props
 import "../ui/editor.leno" as editor
 import "refactor.leno" as refactor
 import "input_box.leno" as inputbox
+import "new_ui.leno" as newui
 import "../data/tree.leno" as tree
 import "find.leno" as find
 import "../lsp/client.leno" as lsp
@@ -181,7 +182,7 @@ func close_project_now(IdeApp app) {
 }
 
 // 载入工程：关掉旧标签，刷资源树 + 工程名/标题，有入口文件就顺手打开
-export func open_project_dir(IdeApp app, string dir) {
+export func open_project_dir(IdeApp app, string dir, bool openEntry = true) {
     if dir == "" or not dirs.is_dir(dir) {
         app.set_status("打开工程失败: " + dir)
         return
@@ -215,7 +216,7 @@ export func open_project_dir(IdeApp app, string dir) {
     string entryAbs = proj.entry_path(info)
     // ★ 2026-12-09：workspace 文件写完之后再启动监控，避免自己写文件触发一次假刷新。
     bool watching = tree_watch_start(app)
-    if entryAbs != "" and files.exists(entryAbs) { open_path(app, entryAbs) }
+    if openEntry and entryAbs != "" and files.exists(entryAbs) { open_path(app, entryAbs) }
     string tail = if watching then " · 目录自动刷新已开启" else " · 目录监控启动失败"
     if entryAbs != "" {
         app.set_status("已打开工程: " + root + "（入口 " + info.entry + "）" + tail)
@@ -426,6 +427,7 @@ export func sync_menu_checks(IdeApp app) {
     app.menu.setItemChecked(vi, "toggle_curline", app.curLine)
     app.menu.setItemChecked(vi, "toggle_colors", app.colorSwatches)
     app.menu.setItemChecked(vi, "toggle_split", editor.is_split())
+    app.menu.setItemChecked(vi, "toggle_theme", settings.is_dark_theme())
 }
 
 // 重建「文件 → 最近工程」子菜单（settings.recent 是唯一数据源）
@@ -579,6 +581,7 @@ export func menu(IdeApp app, string menuName, string id) {
         return
     }
     if id == "toggle_split" { toggle_split(app); sync_menu_checks(app); return }
+    if id == "toggle_theme" { toggle_theme(app); return }
     if id == "open_other_group" { open_in_other_group(app); return }
     if id == "toggle_colors" {
         app.colorSwatches = not app.colorSwatches
@@ -810,7 +813,9 @@ export func hover_pos(IdeApp app, string path, int line, int col, float mx, floa
             }
             // 异步响应回来时不一定有 mouse motion ⇒ 显式指定窗口，否则气泡不绘制
             SDL3.tipSetWindow(app.win.getID())
-            SDL3.tipReportSpans(HOVER_OWNER, tip, spans, g_hoverX, g_hoverY)
+            // ★ 2026-12-15：气泡锚点往里收一点（tooltip 自身还会在锚点右下 +14/+20）——
+            //   原来离鼠标悬停的 requestClose 偏远（用户截图反馈），净偏移改到 +10/+12
+            SDL3.tipReportSpans(HOVER_OWNER, tip, spans, g_hoverX - 4.0, g_hoverY - 8.0)
         })
     })
 }
@@ -2850,4 +2855,132 @@ export func open_in_other_group(IdeApp app) {
     editor.switch_group(app, other)
     open_path(app, path)
     app.set_status("已在" + (if other == 0 then "左" else "右") + "编辑区打开 " + dirs.basename(path))
+}
+
+// ==================== 深色主题切换（2026-12-15）====================
+// 颜色在控件创建时就拷进控件里 ⇒ 切主题 = 重建整套 UI：
+// ide.leno 主循环看到 theme_restart_requested 后退出当前窗口、重新建窗；这里负责
+// 置标志 / 快照两组标签 / 重建后按快照还原（未保存文本与光标也不丢）。
+bool g_themeRestart = false
+Dict g_themeSnap = {}
+
+export func theme_restart_requested(): bool { return g_themeRestart }
+export func take_theme_restart(): bool {
+    bool v = g_themeRestart
+    g_themeRestart = false
+    return v
+}
+export func take_theme_snapshot(): Dict {
+    Dict d = g_themeSnap
+    g_themeSnap = {}
+    return d
+}
+
+export func toggle_theme(IdeApp app) {
+    if g_themeRestart { return }
+    // ★ run 循环一旦 onEvent 返回 false 就会 _destroyEntry（dispose 控件 + 销毁 SDL 窗口），
+    //   所以快照和 settings.save 必须在 requestClose **之前**（此刻控件还活着）。
+    if g_running { stop(app) }
+    tree_watch_stop()
+    g_themeSnap = {"root": g_projectRoot, "tabs": editor.snapshot_groups(app)}
+    bool nd = not settings.is_dark_theme()
+    settings.set_dark_theme(nd)
+    settings.save(app)         // splitter 比例 / 面板显隐 / 窗口尺寸先记到 g_s
+    g_themeRestart = true
+    app.set_status(if nd then "切换为深色主题…" else "切换为浅色主题…")
+    // 借一次窗口关闭事件立刻打断 run 循环（不像退出：主线会 take_theme_restart 判断重建）
+    app.win.requestClose()
+}
+
+// 旧窗口已被 run 循环销毁后：清各 UI 模块里指向旧控件的单例/缓存（随后新建窗口）
+export func finish_theme_restart() {
+    lsp.reset_for_rebuild()
+    g_newDialog = null
+    about.reset_for_rebuild()
+    confirm.reset_for_rebuild()
+    find.reset_for_rebuild()
+    inputbox.reset_for_rebuild()
+    newui.reset_for_rebuild()
+    options.reset_for_rebuild()
+    props.reset_for_rebuild()
+    search.reset_for_rebuild()
+    palette.reset_for_rebuild()
+    designer.reset_for_rebuild()
+    scm.reset_for_rebuild()
+    bookmarks.reset_view_state()
+    editor.reset_for_rebuild()
+}
+
+// 新窗口建好后按快照恢复工程 + 两组标签 + 终端历史（未保存文本原样放回并保持脏标记）
+export func restore_after_theme(IdeApp app, Dict snap) {
+    string root = _str(snap.get("root", ""))
+    g_restoringSession = true
+    if root != "" and dirs.is_dir(root) {
+        open_project_dir(app, root, false)
+    }
+    var tabsV = snap.get("tabs", null)
+    if tabsV is Dict => tdict {
+        var groupsV = tdict.get("groups", null)
+        if groupsV is Array {
+            for groupsV.len() to gi {
+                if gi > 1 { continue }
+                var gv = groupsV[gi]
+                if not (gv is Dict) { continue }
+                Dict gd = gv as Dict
+                editor.switch_group(app, gi)
+                var listV = gd.get("tabs", null)
+                if listV is Array {
+                    for listV to tv {
+                        if not (tv is Dict) { continue }
+                        Dict td = tv as Dict
+                        string path = _str(td.get("path", ""))
+                        string title = _str(td.get("title", ""))
+                        if path == "" or not files.exists(path) { continue }
+                        bool istxt = _bool(td.get("text", true))
+                        if istxt {
+                            if path.to_lower().ends_with(".ui") { open_ui_code(app, path) }
+                            else { open_path(app, path) }
+                            if app.tabPaths.len() > 0 {
+                                string content = _str(td.get("content", ""))
+                                if app.editor.get_text() != content {
+                                    app.editor.set_text(content)
+                                    editor.mark_dirty(app, app.editor)
+                                }
+                                int ln = _int(td.get("line", 0))
+                                int col = _int(td.get("col", 0))
+                                app.editor.set_cursor(ln, col)
+                                app.editor.scroll_to_line(ln)
+                            }
+                        } else {
+                            if title.ends_with("（设计）") and path.to_lower().ends_with(".ui") { open_ui_design(app, path) }
+                            else { open_path(app, path) }
+                        }
+                    }
+                }
+                int at = _int(gd.get("active", 0))
+                if at >= 0 and at < app.tabNames.len() {
+                    app.tabs.set_active(at)
+                    app.activeTab = at
+                    app.editor = app.editors[at]
+                    app.activeFile = app.tabNames[at]
+                }
+            }
+        }
+        int ag = _int(tdict.get("active", 0))
+        editor.switch_group(app, ag)
+    }
+    g_restoringSession = false
+    term_refresh(app)
+    if editor.is_text_tab(app) {
+        app.statusLeft.set_text(app.activeFile + "   行 " + _str(app.editor.get_cursor_line() + 1)
+                                + "，列 " + _str(app.editor.get_cursor_col() + 1))
+        string ap = editor.active_path(app)
+        if ap != "" and is_leno_file(ap) {
+            app.win.addTimerOnce(250, func() { lsp.check(app, ap) })
+        }
+    } eif app.activeFile != "" {
+        app.statusLeft.set_text(app.activeFile)
+    }
+    sync_menu_checks(app)
+    app.set_status(if settings.is_dark_theme() then "已切换为深色主题" else "已切换为浅色主题")
 }

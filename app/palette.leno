@@ -31,6 +31,8 @@ struct PaletteBox {
 }
 
 PaletteBox? g_pal = null
+
+export func reset_for_rebuild() { g_pal = null; g_shown = [] }
 Array[Dict] g_shown = []          // 当前列表对应的条目（下标与 ListBox 行一一对应）
 // 程序化 set_items/set_selected 也会触发 ListBox.on_change —— 不挡的话"一打开就自动执行第一行"
 //   （实测：命令面板一弹就把第一条命令「快速打开文件」跑了，形成递归）。
@@ -139,6 +141,7 @@ func build_cmds() {
     g_cmds.add({"label": "命令面板…", "key": "Ctrl+Shift+P", "menu": "视图", "id": "command_palette"})
     g_cmds.add({"label": "工程资源管理器（显示/隐藏）", "key": "", "menu": "视图", "id": "panel_explorer"})
     g_cmds.add({"label": "属性面板（显示/隐藏）", "key": "", "menu": "视图", "id": "panel_inspector"})
+    g_cmds.add({"label": "深色主题（开/关）", "key": "", "menu": "视图", "id": "toggle_theme"})
     g_cmds.add({"label": "自动换行（开/关）", "key": "", "menu": "视图", "id": "toggle_wrap"})
     g_cmds.add({"label": "缩进参考线（开/关）", "key": "", "menu": "视图", "id": "toggle_guides"})
     g_cmds.add({"label": "当前行高亮（开/关）", "key": "", "menu": "视图", "id": "toggle_curline"})

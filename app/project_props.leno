@@ -26,6 +26,8 @@ export struct ProjectPropsDialog {
 
 export ProjectPropsDialog? g_props = null   // 模块级单例（与新建工程/关于同款）
 
+export func reset_for_rebuild() { g_props = null }
+
 func put_edit_row(VBox vb, string caption, Edit ed) {
     vb.add(SDL3.createLabel({text: caption, font_size: 12.0,
                              text_color: th.MUTED}), {basis: 18, shrink: 0, align: 0})

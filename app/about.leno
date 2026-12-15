@@ -10,6 +10,8 @@ import dirs
 
 export OverlayDialog? g_about = null   // 模块级单例（与新建工程对话框同一写法）
 
+export func reset_for_rebuild() { g_about = null }
+
 export func show_about(IdeApp app) {
     if g_about == null {
         var d = SDL3.createOverlayDialog({

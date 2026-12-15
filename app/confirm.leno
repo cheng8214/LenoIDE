@@ -16,6 +16,8 @@ export struct ConfirmDialog {
 
 export ConfirmDialog? g_confirm = null
 
+export func reset_for_rebuild() { g_confirm = null }
+
 // 打开确认框；用户点「确认」才执行 onOk（「取消」/✕/遮罩都不回调）
 export func ask(IdeApp app, string msg, func():void onOk) {
     if g_confirm == null {

@@ -21,6 +21,8 @@ export struct OptionsDialog {
 
 export OptionsDialog? g_opt = null
 
+export func reset_for_rebuild() { g_opt = null }
+
 func opt_row(VBox vb, string caption, Toggle tg) {
     var h = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
     h.add(SDL3.createLabel({text: caption, font_size: 13.0, text_color: th.TEXT}),

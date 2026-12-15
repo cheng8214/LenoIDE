@@ -26,6 +26,8 @@ export struct NewUiDialog {
 
 export NewUiDialog? g_newUi = null
 
+export func reset_for_rebuild() { g_newUi = null }
+
 export func ask(IdeApp app, string initial, func(string, int):void onOk) {
     if g_newUi == null {
         var d = SDL3.createOverlayDialog({

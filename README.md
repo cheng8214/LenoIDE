@@ -383,6 +383,10 @@ LenoIDE 不是通用编辑器，"打开文件夹"太松：工程该带的信息�
   所有已打开标签都会同步给语言服务（多文档 didOpen）⇒ 引用可跨已打开文件；
   未打开的文件不参与索引（全工程索引待做）。
 - `运行 → 检查代码（LSP）` 可手动触发，并自动切到「问题」页
+- **`.ui on` ↔ `w.bind` 静态对账（2026-12-15）**：每次诊断落地时 `app/ui_bind_check.leno` 会扫
+  当前 `.leno` 里 `load_ui / load_ui_overlay / load_ui_dialog("x.ui")` 的接收变量、该变量
+  `.bind({...})` 的顶层 key，以及 `.ui` JSON 里所有 `on` 值做双向核对：缺 bind 回调报**错误**
+  `UI_BIND_MISSING`，bind 里多出未被引用的回调报**警告** `UI_BIND_UNUSED`，直接进问题面板与波浪线
 - **选项会持久化**（`~/.lenoide/settings.json`）：三根分隔条比例、面板显隐、自动换行 /
   缩进参考线 / 当前行高亮 / 颜色色块 / 自动保存、底部页签、窗口尺寸、最近工程、
   会话（打开的标签 / 活动文件 / 光标）—— 重启后保持上次的选择，
@@ -483,11 +487,21 @@ LenoIDE 不是通用编辑器，"打开文件夹"太松：工程该带的信息�
 - `文件 → 清理缓存`：删掉工程下 `.lenocache` / `.lenocache_lsp`
 - `文件 → 工程属性`：工程名 / 工程路径 / 运行环境
 
+## 主题（2026-12-15）
+
+- `视图 → 深色主题`（或命令面板搜「深色主题」）在浅色 / 深色之间切换，状态持久化到 settings.json
+- `ui/theme.leno` 的颜色改为 `export var` + `set_dark()`；控件创建时已拷贝颜色 ⇒
+  `ide.leno` 用**重建窗口循环**切换主题：先快照两组标签（含未保存文本/光标）、工程与终端历史，
+  `run` 返回后销毁旧窗口，用新调色板重建并 `restore_after_theme` 原样恢复
+  （主题切换不影响未保存修改）
+- 深色图标用 `assets/icons/dark/`（浅色线稿变体，`th.icon_path` 按主题切换）；
+  代码高亮在 `ui/highlight.leno` 内置 VSCode Dark+ 配色（`set_dark`）
+
 ## 代码高亮
 
 词表和**配色**都在 `assets/syntax/leno.json`，改配置不用改代码（重启 IDE 生效）。
 词表直接对齐 `D:\CLeno\vscode-leno` 的 tmLanguage（关键字 / 类型 / 内置函数 / 内置模块），
-颜色按 VSCode Light+ 取值：
+颜色默认按 VSCode Light+ 取值（深色主题切到内置 Dark+ 配色）：
 
 - `extensions`：**哪些文件启用高亮**，目前只有 `[".leno"]`（`.md` / `.txt` 等纯文本）
 - `keywords` / `constants` / `types` / `functions` / `modules`：各类着色词表

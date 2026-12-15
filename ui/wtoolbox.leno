@@ -142,6 +142,8 @@ func _has_group(Array[string] gs, string g): bool {
 // （拖分割条 / 缩放窗口都会立刻跟着变，平时只是比一个 int，零开销）。
 ScrollView? g_sv = null
 VBox? g_body = null
+
+export func reset_for_rebuild() { g_sv = null; g_body = null; g_items = []; g_cols = 0 }
 Array[Dict] g_items = []
 int g_cols = 0
 

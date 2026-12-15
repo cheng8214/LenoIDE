@@ -439,6 +439,46 @@ export func close_all_groups(IdeApp app) {
     if g_active != orig { switch_group(app, orig) }
 }
 
+// ★ 2026-12-15：theme 切换要重建整套控件（颜色在创建时写死），先清掉编辑组模块级状态：
+//   旧按钮引用（g_crumbSplitBtns）还指着已 dispose 的控件，下一次 set_split 会写到死对象。
+export func reset_for_rebuild() {
+    g_groups = []
+    g_active = 0
+    g_split = false
+    g_crumbSplitBtns = []
+    g_crumbKey = ""
+    g_crumbSyms = []
+    g_savedText = []
+}
+
+// 主题重建前快照两组标签（path/内容/脏标记/光标），重建后由 app_actions.restore_after_theme 还原
+export func snapshot_groups(IdeApp app): Dict {
+    Array[Dict] gs = []
+    for g_groups.len() to gi {
+        var grp = g_groups[gi]
+        int at = if gi == g_active then app.activeTab else grp.activeTab
+        Array[Dict] tabs = []
+        for grp.tabNames.len() to ti {
+            bool istxt = ti < grp.tabText.len() and grp.tabText[ti]
+            Dict td = {
+                "title": grp.tabNames[ti],
+                "path": if ti < grp.tabPaths.len() then grp.tabPaths[ti] else "",
+                "text": istxt,
+                "dirty": if ti < grp.tabDirty.len() then grp.tabDirty[ti] else false
+            }
+            if istxt and ti < grp.editors.len() {
+                var ed = grp.editors[ti]
+                td["content"] = ed.get_text()
+                td["line"] = ed.get_cursor_line()
+                td["col"] = ed.get_cursor_col()
+            }
+            tabs.add(td)
+        }
+        gs.add({"active": at, "tabs": tabs})
+    }
+    return {"active": g_active, "groups": gs}
+}
+
 // 当前标签对应的磁盘路径（没有标签 / 是虚拟标签时返回 ""）
 export func active_path(IdeApp app): string {
     if app.activeTab >= 0 and app.activeTab < app.tabPaths.len() {
@@ -557,7 +597,8 @@ export func open_file(IdeApp app, string path, string title) {
         current_line: app.curLine, indent_guides: app.indentGuides,
         wordWrap: app.wordWrap,
         fold_arrows: true,         // 行号栏 ∨/›（点一下折叠/展开）
-        bracket_color: true        // 括号按深度着色 + 光标所在括号对的引导线
+        bracket_color: true,       // 括号按深度着色 + 光标所在括号对的引导线
+        hover_word_highlight: true // 鼠标悬停标识符淡底高亮（VSCode 同款）
     })
     e.set_text(content)
     // 只给配置里列出的扩展名开高亮（assets/syntax/leno.json → extensions = [".leno"]）

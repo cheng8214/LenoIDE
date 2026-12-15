@@ -25,6 +25,8 @@ export func on_root(func(IdeApp):string cb) { g_rootCb = cb }
 
 SCM? g_panel = null
 
+export func reset_for_rebuild() { g_panel = null }
+
 export struct SCM {
     TreeView tree
     Edit msg

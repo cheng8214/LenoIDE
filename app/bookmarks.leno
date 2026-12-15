@@ -19,6 +19,8 @@ Dict[string, Array[int]] g_bm = {}
 string g_lastKey = ""
 int g_lastLen = -1
 
+export func reset_view_state() { g_lastKey = ""; g_lastLen = -1 }
+
 func _key(IdeApp app): string {
     string p = editor.active_path(app)
     if p != "" { return dirs.abspath(p).replace("\\", "/").to_lower() }

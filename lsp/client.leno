@@ -19,6 +19,7 @@ import "SDL3" as SDL3
 use SDL3.(Edit, EditDecoration)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
+import "../app/ui_bind_check.leno" as uibind
 import "../ui/theme.leno" as th
 
 // ★ 2026-12-08：LSP 只认 .leno。toml / .ui / README 都是纯文本标签，不该送诊断。
@@ -160,6 +161,22 @@ func apply(IdeApp app, string path) {
         }
         problems_show(app, dirs.basename(path), path, [], 0, 0)
         return
+    }
+    // ★ 2026-12-15：把 .ui on ↔ w.bind 静态对账结果并进本次诊断（在渲染/计数之前）
+    string uiText = text_of(app, path)
+    if uiText != "" {
+        var uiIss = uibind.ui_bind_issues(path, uiText, g_root)
+        for uiIss to ui {
+            var ud = new LspDiag()
+            ud.line = _int(ui.get("line", 0))
+            ud.col = _int(ui.get("col", 0))
+            ud.endLine = ud.line
+            ud.endCol = ud.col + 1
+            ud.severity = _int(ui.get("severity", 2))
+            ud.message = _str(ui.get("message", ""))
+            ud.code = _str(ui.get("code", ""))
+            g_diags.add(ud)
+        }
     }
     if g_chkEd is Edit => ed {
         if app.editor == ed {
@@ -1086,4 +1103,12 @@ export func cancel() {
     g_sched = false
     g_schedPath = ""
     stop_session()
+}
+
+// ★ 2026-12-15：主题重建窗口时清 LSP 模块里指向旧 Edit/旧诊断的状态
+export func reset_for_rebuild() {
+    cancel()
+    g_chkEd = null
+    g_diags = []
+    g_docPath = ""
 }

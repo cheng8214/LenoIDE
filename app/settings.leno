@@ -40,6 +40,7 @@ export struct Settings {
     int bottomTab = 0            // 底部页签：0 终端 / 1 日志 / 2 问题 / 3 设计器
     int winW = 1440
     int winH = 880
+    bool darkTheme = false       // ★ 2026-12-15：深色主题（视图 → 深色主题）
     Array[string] recent = []    // 最近打开的工程根目录（最新在前）
     // 会话：退出时记下工程根 + 打开的标签 + 活动文件，下次启动一起恢复
     Array[string] sessionFiles = []
@@ -114,6 +115,7 @@ export func load() {
     if ui is Dict {
         Dict q3 = ui as Dict
         g_s.bottomTab = _int(q3.get("bottomTab", g_s.bottomTab))
+        g_s.darkTheme = _bool(q3.get("darkTheme", g_s.darkTheme))
     }
     var rc = d.get("recent", null)
     if rc is Array {
@@ -252,7 +254,7 @@ export func write() {
                        "curline": g_s.curLine, "colors": g_s.colorSwatches,
                        "autosave": g_s.autoSave, "paramhint": g_s.paramHint,
                        "fontsize": g_s.fontSize},
-            "ui": {"bottomTab": g_s.bottomTab},
+            "ui": {"bottomTab": g_s.bottomTab, "darkTheme": g_s.darkTheme},
             "window": {"w": g_s.winW, "h": g_s.winH},
             "recent": g_s.recent,
             "session": {"root": g_s.sessionRoot, "files": g_s.sessionFiles,
@@ -266,9 +268,19 @@ export func write() {
     }
 }
 
+// 深色主题开关（持久化；真正的重建由 ide.leno 的主题重启循环做）
+export func is_dark_theme(): bool { return g_s.darkTheme }
+export func set_dark_theme(bool d) {
+    if g_s.darkTheme == d { return }
+    g_s.darkTheme = d
+    write()
+}
+
 // 恢复出厂（重置布局用）：默认值直接落到 g_s 与 app
 export func reset(IdeApp app) {
+    bool keepDark = g_s.darkTheme
     g_s = new Settings()
+    g_s.darkTheme = keepDark
     apply_to_app(app)
     write()
 }

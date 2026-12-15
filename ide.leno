@@ -16,6 +16,7 @@ import "app/settings.leno" as settings
 import "app/find.leno" as find
 import "app/palette.leno" as palette
 import "ui/theme.leno" as th
+import "ui/highlight.leno" as hl
 import "ui/designer.leno" as designer
 import "ui/wtoolbox.leno" as wtool
 import "ui/editor.leno" as editor
@@ -23,32 +24,7 @@ import "app/bookmarks.leno" as bookmarks
 import files
 import dirs
 
-main() {
-    _console(false)
-    SDL3.ttfInit()
-    // 浅色主题必须在建控件之前设：菜单 / 标题栏 / 输入框都在构造时读主题
-    SDL3.setTheme(SDL3.lightTheme())
-
-    // 持久化选项：**建窗口之前**读，窗口尺寸才能恢复
-    settings.load()
-    var st = settings.get()
-
-    var app = new IdeApp()
-    app.win = SDL3.createWindow({
-        title: "LenoIDE",
-        w: st.winW, h: st.winH,
-        flags: WindowFlag.RESIZABLE,
-        // 窗口/任务栏图标（打包成 exe 前只有这个途径能显示图标）
-        icon: dirs.join(dirs.res_dir(), "assets/lenoide.png")
-    })
-    if not app.win.ok {
-        print("创建窗口失败: " + SDL3.getError() + "\n")
-        SDL3.ttfQuit()
-        return
-    }
-    app.win.setMinSize(1000, 640)
-    layout.build(app)
-
+func setup_bindings(IdeApp app) {
     // ★ 2026-12-09：LenoFS.watch 是 poll 模型（无后台线程），必须主动收事件。
     //   窗口静止时 SDL 不重绘 ⇒ onRender 不一定跑，所以用 120ms 定时器把 poll 叫醒。
     //   真正重建前在 app_actions 里做了 250ms 防抖，保存文件连发多条事件也只刷一次。
@@ -91,77 +67,129 @@ main() {
     app.win.addShortcut("Ctrl+1", func() { act.editor_goto_group(app, 0) })
     app.win.addShortcut("Ctrl+2", func() { act.editor_goto_group(app, 1) })
     app.win.addShortcut("Ctrl+Shift+Backslash", func() { act.toggle_split(app) })
+}
 
-    // ★ 2026-12-06：命令行参数可以带工程 —— `leno ide.leno Win1.lenoide` 或目录
-    //   （以后做文件关联后，双击 .lenoide 就是走这条路）
-    bool openedByArg = false
-    var args = _args()
-    for args.len() to i {
-        string a = args[i]
-        if a.starts_with("-") { continue }
-        if files.exists(a) or dirs.exists(a) {
-            if a.to_lower().ends_with(".lenoide") { act.open_workspace(app, a) }
-            else if dirs.is_dir(a) { act.open_project_dir(app, a) }
-            else { continue }
-            openedByArg = true
+main() {
+    _console(false)
+    SDL3.ttfInit()
+
+    // 持久化选项：**建窗口之前**读，窗口尺寸才能恢复
+    settings.load()
+
+    var snapshot = null
+    bool firstRun = true
+    var app = new IdeApp()
+    // ★ 2026-12-15：主题切换 = 退出当前窗口重建（控件颜色在创建时已拷贝，不能原地改色）。
+    //   未保存的标签内容/光标/工程/终端历史由 snapshot + act.restore_after_theme 还原。
+    while true {
+        bool dark = settings.is_dark_theme()
+        th.set_dark(dark)
+        hl.set_dark(dark)
+        // 框架主题也同步（菜单/弹层/tooltip 等走框架 Theme 默认色的控件）
+        SDL3.setTheme(if dark then SDL3.darkTheme() else SDL3.lightTheme())
+        var st = settings.get()
+
+        app = new IdeApp()
+        app.win = SDL3.createWindow({
+            title: "LenoIDE",
+            w: st.winW, h: st.winH,
+            flags: WindowFlag.RESIZABLE,
+            // 窗口/任务栏图标（打包成 exe 前只有这个途径能显示图标）
+            icon: dirs.join(dirs.res_dir(), "assets/lenoide.png")
+        })
+        if not app.win.ok {
+            print("创建窗口失败: " + SDL3.getError() + "\n")
+            SDL3.ttfQuit()
+            return
+        }
+        app.win.setMinSize(1000, 640)
+        layout.build(app)
+        setup_bindings(app)
+
+        if firstRun {
+            // ★ 2026-12-06：命令行参数可以带工程 —— `leno ide.leno Win1.lenoide` 或目录
+            //   （以后做文件关联后，双击 .lenoide 就是走这条路）
+            bool openedByArg = false
+            var args = _args()
+            for args.len() to i {
+                string a = args[i]
+                if a.starts_with("-") { continue }
+                if files.exists(a) or dirs.exists(a) {
+                    if a.to_lower().ends_with(".lenoide") { act.open_workspace(app, a) }
+                    else if dirs.is_dir(a) { act.open_project_dir(app, a) }
+                    else { continue }
+                    openedByArg = true
+                    break
+                }
+            }
+            // 没有命令行工程才恢复上次会话（否则会被旧标签覆盖）
+            if not openedByArg { act.restore_session(app) }
+        } else {
+            act.restore_after_theme(app, snapshot)
+        }
+        // ★ 2026-12-06：恢复完标签后强制编辑器重建布局缓存。
+        //   实测首帧缩进参考线画错，用户点一下触发重绘才正常 ⇒ 这里提前把重绘/重排做掉。
+        for app.editors to ed { ed.invalidate_layout() }
+        var shot = _env("IDE_SHOT")
+        if shot == null { shot = "" }
+        int shotAt = 20
+        var sa = _env("IDE_SHOT_AT")
+        if sa != null { shotAt = _int(sa) }
+        int frames = 0
+
+        // 截图必须在叠加层：控件与弹层都画完之后、present 之前
+        app.win.setOverlay(func(Renderer r) {
+            frames = frames + 1
+            // 工具箱拖拽的幽灵：画在最上层（不受画布裁剪）
+            designer.draw_drag_ghost(r)
+            // 控件工具箱的列数自适应：宽度要等这一帧排完才知道 ⇒ 在这里比对一次
+            // （列数没变时只是一次 int 比较，不重建）
+            wtool.sync_columns(app)
+            if shot != "" and frames >= shotAt {
+                var sz = app.win.getSize()
+                var s = r.readPixelsAt(0, 0, sz.w, sz.h)
+                if s != null {
+                    bool ok = SDL3.saveImagePNG(s, shot)
+                    print("[ide] 截图 " + shot + " ok=" + _str(ok) + "\n")
+                } else {
+                    print("[ide] 读像素失败: " + SDL3.getError() + "\n")
+                }
+                _exit(0)
+            }
+            // 空工作台没有动画 ⇒ 空闲时一帧就停，overlay 跑不到 shotAt ⇒ 主动把帧跑满
+            if shot != "" { SDL3.requestRedraw() }
+        })
+
+        app.win.run(
+            func(Event e): bool {
+                if act.theme_restart_requested() { return false }
+                if app.wantQuit { return false }
+                if e.isQuit() or e.isWindowClose() { return false }
+                if app.title.is_close_requested() {
+                    app.title.clear_close_request()
+                    return false
+                }
+                // ★ 2026-12-06：**ESC 不再直接退出程序**。这个回调在控件派发**之前**执行，
+                //   原来 `ESC ⇒ return false` 会让浮层对话框永远收不到 ESC（刚按就整个程序关了），
+                //   颜色拾色器里的 ESC 取消也一样。ESC 的语义交给最上层控件（浮层自己 close）。
+                return true
+            },
+            func(Renderer r) { r.clearColor(th.BG) }
+        )
+
+        if not act.take_theme_restart() {
+            act.tree_watch_stop()             // 退出前关掉目录监控，释放 native watch 句柄
+            // 退出前落盘一次：捕捉拖动 splitter / 切页签 / 改窗口大小这些"没有回调"的变化
+            settings.capture_session(app, act.project_root())
+            settings.save(app)
             break
         }
+        // 主题切换：旧窗口/旧控件已被 run 循环销毁（toggle_theme 里已抓过快照并落盘）
+        // 这里只清模块级旧控件引用，下一轮用新调色板重建窗口
+        snapshot = act.take_theme_snapshot()
+        act.finish_theme_restart()
+        firstRun = false
     }
-    // 没有命令行工程才恢复上次会话（否则会被旧标签覆盖）
-    if not openedByArg { act.restore_session(app) }
-    // ★ 2026-12-06：恢复完标签后强制编辑器重建布局缓存。
-    //   实测首帧缩进参考线画错，用户点一下触发重绘才正常 ⇒ 这里提前把重绘/重排做掉。
-    for app.editors to ed { ed.invalidate_layout() }
-    var shot = _env("IDE_SHOT")
-    if shot == null { shot = "" }
-    int shotAt = 20
-    var sa = _env("IDE_SHOT_AT")
-    if sa != null { shotAt = _int(sa) }
-    int frames = 0
-
-    // 截图必须在叠加层：控件与弹层都画完之后、present 之前
-    app.win.setOverlay(func(Renderer r) {
-        frames = frames + 1
-        // 工具箱拖拽的幽灵：画在最上层（不受画布裁剪）
-        designer.draw_drag_ghost(r)
-        // 控件工具箱的列数自适应：宽度要等这一帧排完才知道 ⇒ 在这里比对一次
-        // （列数没变时只是一次 int 比较，不重建）
-        wtool.sync_columns(app)
-        if shot != "" and frames >= shotAt {
-            var sz = app.win.getSize()
-            var s = r.readPixelsAt(0, 0, sz.w, sz.h)
-            if s != null {
-                bool ok = SDL3.saveImagePNG(s, shot)
-                print("[ide] 截图 " + shot + " ok=" + _str(ok) + "\n")
-            } else {
-                print("[ide] 读像素失败: " + SDL3.getError() + "\n")
-            }
-            _exit(0)
-        }
-        // 空工作台没有动画 ⇒ 空闲时一帧就停，overlay 跑不到 shotAt ⇒ 主动把帧跑满
-        if shot != "" { SDL3.requestRedraw() }
-    })
-
-    app.win.run(
-        func(Event e): bool {
-            if app.wantQuit { return false }
-            if e.isQuit() or e.isWindowClose() { return false }
-            if app.title.is_close_requested() {
-                app.title.clear_close_request()
-                return false
-            }
-            // ★ 2026-12-06：**ESC 不再直接退出程序**。这个回调在控件派发**之前**执行，
-            //   原来 `ESC ⇒ return false` 会让浮层对话框永远收不到 ESC（刚按就整个程序关了），
-            //   颜色拾色器里的 ESC 取消也一样。ESC 的语义交给最上层控件（浮层自己 close）。
-            return true
-        },
-        func(Renderer r) { r.clearColor(th.BG) }
-    )
-
-    act.tree_watch_stop()             // 退出前关掉目录监控，释放 native watch 句柄
-    // 退出前落盘一次：捕捉拖动 splitter / 切页签 / 改窗口大小这些"没有回调"的变化
-    settings.capture_session(app, act.project_root())
-    settings.save(app)
 
     SDL3.ttfQuit()
 }

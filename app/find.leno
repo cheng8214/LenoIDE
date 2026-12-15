@@ -30,6 +30,8 @@ export struct FindDialog {
 
 export FindDialog? g_find = null
 
+export func reset_for_rebuild() { g_find = null; g_goto = null }
+
 // 查找条上的纯图标按钮（26×26 浅底；缺图标时跑 tools/gen_icons.py 生成）
 func icon_btn(string ico, string tip, float isize = 18.0): Button {
     return SDL3.createButton({

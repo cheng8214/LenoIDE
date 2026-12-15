@@ -1,32 +1,33 @@
 import dirs
-// ui/theme.leno —— LenoIDE 浅色主题（唯一事实来源）
+// ui/theme.leno —— LenoIDE 主题调色板（浅色 / 深色，唯一事实来源）
 //
-// 白底 + 极浅灰侧栏 + 低对比边框 + 蓝色强调，走 VSCode Light 的现代观感，
-// 不是旧式 Win32 灰控件。图标复用 Aria 的 d_ 系列（深色 48x48 PNG）：
-// Button.image_path + image_tint / TreeView.image 直接用，不需要新控件。
-export const BG          = #FFFFFFFF      // 窗口底 / 编辑区
-export const BG_PANEL    = #F7F8FAFF      // 侧栏 / 面板
-export const BG_PANEL2   = #EFF1F5FF      // 按钮底 / hover
-export const BG_DESIGNER = #E4E8EFFF      // 设计器画布底（比窗口白底深一档，区分画布与窗口）
-export const BG_INPUT    = #FFFFFFFF      // 输入框 / 控制台
-export const BG_CODE     = #FFFFFFFF      // 代码区
-export const BG_TITLE    = #F5F6F8FF      // 标题栏
-export const BG_ACTIVITY = #F3F4F7FF      // 活动栏
-export const BG_TAB_OFF  = #ECEEF2FF      // 非活动 Tab
-export const BG_TAB_ON   = #FFFFFFFF      // 活动 Tab
-export const LINE        = #DEE2E9FF      // 分隔线
-export const TEXT        = #242A36FF      // 正文
-export const TEXT_BRIGHT = #111827FF      // 强调文字
-export const MUTED       = #6B7280FF      // 次要文字
-export const DIM         = #9CA3B0FF      // 行号 / 更弱文字
-export const ACCENT      = #2F6FEDFF      // 主色
-export const ACCENT_SOLID= #2F6FEDFF      // 实色主色（状态栏 / 主按钮）
-export const ACCENT_SOFT = #E8F0FEFF      // 主色淡底
-export const GREEN       = #16A34AFF
-export const AMBER       = #B45309FF
-export const RED         = #DC2626FF
-export const CYAN        = #0891B2FF
-export const PURPLE      = #7C3AEDFF
+// ★ 2026-12-15：颜色从 export const 改成 export var，加 set_dark()/is_dark()。
+//   为什么：控件在创建时把 Color 拷进自身，切主题必须**重建 UI**（ide.leno 重启窗口循环）
+//   —— 重建前先 set_dark()，所有新建控件就按新调色板取值，不用把 200+ 处 th.XXX 引用改成函数。
+//   浅色仍是原来的 VSCode Light 风格；深色对齐 VSCode Dark+。
+export var BG          = #FFFFFFFF      // 窗口底 / 编辑区
+export var BG_PANEL    = #F7F8FAFF      // 侧栏 / 面板
+export var BG_PANEL2   = #EFF1F5FF      // 按钮底 / hover
+export var BG_DESIGNER = #E4E8EFFF      // 设计器画布底（比窗口白底深一档，区分画布与窗口）
+export var BG_INPUT    = #FFFFFFFF      // 输入框 / 控制台
+export var BG_CODE     = #FFFFFFFF      // 代码区
+export var BG_TITLE    = #F5F6F8FF      // 标题栏
+export var BG_ACTIVITY = #F3F4F7FF      // 活动栏
+export var BG_TAB_OFF  = #ECEEF2FF      // 非活动 Tab
+export var BG_TAB_ON   = #FFFFFFFF      // 活动 Tab
+export var LINE        = #DEE2E9FF      // 分隔线
+export var TEXT        = #242A36FF      // 正文
+export var TEXT_BRIGHT = #111827FF      // 强调文字
+export var MUTED       = #6B7280FF      // 次要文字
+export var DIM         = #9CA3B0FF      // 行号 / 更弱文字
+export var ACCENT      = #2F6FEDFF      // 主色
+export var ACCENT_SOLID= #2F6FEDFF      // 实色主色（状态栏 / 主按钮）
+export var ACCENT_SOFT = #E8F0FEFF      // 主色淡底
+export var GREEN       = #16A34AFF
+export var AMBER       = #B45309FF
+export var RED         = #DC2626FF
+export var CYAN        = #0891B2FF
+export var PURPLE      = #7C3AEDFF
 
 export const FS          = 15.0
 export const FS_SMALL    = 13.5
@@ -41,7 +42,15 @@ export const CODE_FONT   = "C:\\Windows\\Fonts\\consola.ttf"
 
 // 图标资源：全部用 LenoIDE 自己的图标（tools/gen_icons.py 生成），不依赖任何其它工程
 const ICON_DIR = "D:\\CLeno\\LenoIDE\\assets\\icons\\"
-export func icon_path(string name): string { return ICON_DIR + name + ".png" }
+// 深色主题的浅色线稿图标（同一套文件名；由浅色图标把中性深色描边换成浅灰生成）
+const ICON_DIR_DARK = "D:\\CLeno\\LenoIDE\\assets\\icons\\dark\\"
+var g_dark = false
+
+export func is_dark(): bool { return g_dark }
+
+export func icon_path(string name): string {
+    return (if g_dark then ICON_DIR_DARK else ICON_DIR) + name + ".png"
+}
 
 // ★ 2026-12-06：assets/ 下的文件（应用图标这类），按入口脚本目录解析 ⇒ 打包后也对
 export func asset(string name): string { return dirs.join(dirs.res_dir(), "assets/" + name) }
@@ -54,13 +63,85 @@ export func file_icon(string path): string {
     return icon_path("file")
 }
 
-// 终端里的命令行着色（浅色主题，取 VSCode Light+ 对应色；只上文字色，不动背景）
-export const TERM_PROMPT  = #267F99FF     // `PS …>` 提示符（青）
-export const TERM_CMD     = #795E26FF     // 命令名（棕黄，和代码里的函数色一致）
-export const TERM_STR     = #A31515FF     // 带引号的参数（棕红）
-export const TERM_OPT     = #001080FF     // `-x` / `/x` 选项（深蓝）
+// 终端里的命令行着色（浅色取 VSCode Light+；深色取 Dark+）
+export var TERM_PROMPT  = #267F99FF     // `PS …>` 提示符（青）
+export var TERM_CMD     = #795E26FF     // 命令名（棕黄，和代码里的函数色一致）
+export var TERM_STR     = #A31515FF     // 带引号的参数（棕红）
+export var TERM_OPT     = #001080FF     // `-x` / `/x` 选项（深蓝）
 
-export const ICON_FG     = #4B5563FF      // 常规图标
-export const ICON_MUTED  = #9CA3AFFF      // 次要图标
-export const ICON_ACTIVE = #1F2937FF      // 选中图标
-export const ICON_ACCENT = #2F6FEDFF      // 强调图标
+export var ICON_FG     = #4B5563FF      // 常规图标
+export var ICON_MUTED  = #9CA3AFFF      // 次要图标
+export var ICON_ACTIVE = #1F2937FF      // 选中图标
+export var ICON_ACCENT = #2F6FEDFF      // 强调图标
+
+// 切换调色板（只改颜色变量；已有控件要重建后才生效 —— 由 ide.leno 的主题重启循环负责）
+export func set_dark(bool d) {
+    g_dark = d
+    if d {
+        // 深色：VSCode Dark+
+        BG = #1E1E1EFF
+        BG_PANEL = #252526FF
+        BG_PANEL2 = #2D2D30FF
+        BG_DESIGNER = #1B1B1EFF
+        BG_INPUT = #1E1E1EFF
+        BG_CODE = #1E1E1EFF
+        BG_TITLE = #3C3C3CFF
+        BG_ACTIVITY = #333333FF
+        BG_TAB_OFF = #2D2D2DFF
+        BG_TAB_ON = #1E1E1EFF
+        LINE = #3C3C3CFF
+        TEXT = #D4D4D4FF
+        TEXT_BRIGHT = #FFFFFFFF
+        MUTED = #9DA0A8FF
+        DIM = #6E6E6EFF
+        ACCENT = #3794FFFF
+        ACCENT_SOLID = #2F6FEDFF
+        ACCENT_SOFT = #264F78FF
+        GREEN = #3FB950FF
+        AMBER = #D29922FF
+        RED = #F85149FF
+        CYAN = #39C5CFFF
+        PURPLE = #BC8CFFFF
+        TERM_PROMPT = #4EC9B0FF
+        TERM_CMD = #DCDCAAFF
+        TERM_STR = #CE9178FF
+        TERM_OPT = #569CD6FF
+        ICON_FG = #C5C5C5FF
+        ICON_MUTED = #8A8A8AFF
+        ICON_ACTIVE = #FFFFFFFF
+        ICON_ACCENT = #4C9AFFFF
+    } else {
+        // 浅色：VSCode Light+
+        BG = #FFFFFFFF
+        BG_PANEL = #F7F8FAFF
+        BG_PANEL2 = #EFF1F5FF
+        BG_DESIGNER = #E4E8EFFF
+        BG_INPUT = #FFFFFFFF
+        BG_CODE = #FFFFFFFF
+        BG_TITLE = #F5F6F8FF
+        BG_ACTIVITY = #F3F4F7FF
+        BG_TAB_OFF = #ECEEF2FF
+        BG_TAB_ON = #FFFFFFFF
+        LINE = #DEE2E9FF
+        TEXT = #242A36FF
+        TEXT_BRIGHT = #111827FF
+        MUTED = #6B7280FF
+        DIM = #9CA3B0FF
+        ACCENT = #2F6FEDFF
+        ACCENT_SOLID = #2F6FEDFF
+        ACCENT_SOFT = #E8F0FEFF
+        GREEN = #16A34AFF
+        AMBER = #B45309FF
+        RED = #DC2626FF
+        CYAN = #0891B2FF
+        PURPLE = #7C3AEDFF
+        TERM_PROMPT = #267F99FF
+        TERM_CMD = #795E26FF
+        TERM_STR = #A31515FF
+        TERM_OPT = #001080FF
+        ICON_FG = #4B5563FF
+        ICON_MUTED = #9CA3AFFF
+        ICON_ACTIVE = #1F2937FF
+        ICON_ACCENT = #2F6FEDFF
+    }
+}

@@ -15,6 +15,8 @@ export struct InputBox {
 
 export InputBox? g_inputBox = null
 
+export func reset_for_rebuild() { g_inputBox = null }
+
 // 确定时把输入文本交给 onOk；取消 / ✕ / 遮罩都不回调
 export func ask(IdeApp app, string title, string initial, func(string):void onOk) {
     if g_inputBox == null {

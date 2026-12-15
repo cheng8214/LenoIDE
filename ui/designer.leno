@@ -4536,6 +4536,22 @@ func _ui_side_click(IdeApp app, Dict d): bool {
 }
 
 // 主区的 .ui 设计页：画布 + 底部工具箱条
+// ★ 2026-12-15：主题切换重建 UI 前清掉设计器持有的旧窗口控件引用（旧窗口销毁后都是死对象）
+export func reset_for_rebuild() {
+    g_bindDlg = null
+    g_rw = []
+    g_docs = []
+    g_nodes = []
+    g_sels = []
+    g_sel = -1
+    g_uiMode = false
+    g_uiPath = ""
+    g_uiDoc = {}
+    g_fs = []
+    g_ff = []
+    g_font = null
+}
+
 export func build_ui_page(IdeApp app, string path): VBox {
     ui_load(path)
     // 右栏改由本文件接管（窗口属性 / 控件属性）；side_panel 不反向 import，避免成环

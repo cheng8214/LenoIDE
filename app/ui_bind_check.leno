@@ -1,0 +1,326 @@
+// app/ui_bind_check.leno —— .ui on ↔ w.bind 静态对账（2026-12-15）
+//
+// 目标：.ui 里 on 声明的回调名 与 .leno 里 w.bind({...}) 的 key 双向对账，写错直接进问题面板。
+// 只扫轻量文本（不解析 Leno AST）：
+//   · 找 load_ui("x.ui") / load_ui_overlay(...) / load_ui_dialog(...) 接收变量（var w = ...）
+//   · 扫该变量的 w.bind({...}) 顶层 key（跳过注释/字符串/func 体的嵌套括号）
+//   · 递归读 .ui JSON 的所有 "on" 值
+//   · 缺 bind = 错误（severity 1）；bind 多出未引用 key = 警告（severity 2）
+import dirs
+import files
+import jsons
+import strings
+
+func _is_ident_char(string c): bool {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+           or (c >= "0" and c <= "9") or c == "_"
+}
+
+func _lc_at(string s, int pos): Array[int] {
+    int line = 0
+    int last = -1
+    int n = s.len()
+    if pos > n { pos = n }
+    for 0 : pos - 1 to i {
+        if s.slice(i, i) == "\n" { line = line + 1; last = i }
+    }
+    return [line, pos - last - 1]
+}
+
+func _skip_ws(string s, int i): int {
+    int n = s.len()
+    int out = i
+    while out < n {
+        string c = s.slice(out, out)
+        if c == " " or c == "\t" or c == "\r" or c == "\n" { out = out + 1; continue }
+        if c == "/" and out + 1 < n and s.slice(out + 1, out + 1) == "/" {
+            out = out + 2
+            while out < n and s.slice(out, out) != "\n" { out = out + 1 }
+            continue
+        }
+        if c == "/" and out + 1 < n and s.slice(out + 1, out + 1) == "*" {
+            out = out + 2
+            while out + 1 < n and not (s.slice(out, out) == "*" and s.slice(out + 1, out + 1) == "/") {
+                out = out + 1
+            }
+            out = out + 2
+            continue
+        }
+        break
+    }
+    return out
+}
+
+func _extract_var(string s, int pos): string {
+    int eq = -1
+    int i = pos - 1
+    while i >= 0 {
+        string c = s.slice(i, i)
+        if c == "\n" or c == ";" { break }
+        if c == "=" {
+            bool compound = false
+            if i > 0 {
+                string p = s.slice(i - 1, i - 1)
+                if p == "=" or p == "!" or p == "<" or p == ">" or p == "+" or p == "-" or p == "*" or p == "/" {
+                    compound = true
+                }
+            }
+            if i + 1 < s.len() and s.slice(i + 1, i + 1) == "=" { compound = true }
+            if not compound { eq = i; break }
+        }
+        i = i - 1
+    }
+    if eq < 0 { return "" }
+    int j = eq - 1
+    while j >= 0 and (s.slice(j, j) == " " or s.slice(j, j) == "\t") { j = j - 1 }
+    if j < 0 { return "" }
+    int endj = j
+    while j >= 0 and _is_ident_char(s.slice(j, j)) { j = j - 1 }
+    int st = j + 1
+    if st > endj { return "" }
+    return s.slice(st, endj)
+}
+
+func _scan_loads(string s): Array[Dict] {
+    Array[Dict] out = []
+    int pos = 0
+    while true {
+        int f = strings.find(s, "load_ui", pos)
+        if f < 0 { break }
+        // 行注释里的示例不算
+        int ls = f
+        while ls > 0 and s.slice(ls - 1, ls - 1) != "\n" { ls = ls - 1 }
+        if f > ls and strings.trim(s.slice(ls, f - 1)).starts_with("//") {
+            pos = f + 7
+            continue
+        }
+        int after = f + 7
+        if after < s.len() and s.slice(after, after) == "_" {
+            while after < s.len() and _is_ident_char(s.slice(after, after)) { after = after + 1 }
+        }
+        int i = after
+        while i < s.len() and (s.slice(i, i) == " " or s.slice(i, i) == "\t") { i = i + 1 }
+        if i < s.len() and s.slice(i, i) == "(" {
+            int q = i + 1
+            string pathStr = ""
+            while q < s.len() {
+                string c = s.slice(q, q)
+                if c == "\"" or c == "'" {
+                    string quote = c
+                    int e = q + 1
+                    string val = ""
+                    while e < s.len() {
+                        string ch = s.slice(e, e)
+                        if ch == "\\" and e + 1 < s.len() {
+                            val = val + s.slice(e + 1, e + 1)
+                            e = e + 2
+                            continue
+                        }
+                        if ch == quote { break }
+                        val = val + ch
+                        e = e + 1
+                    }
+                    pathStr = val
+                    break
+                }
+                if c == ")" or c == "\n" { break }
+                q = q + 1
+            }
+            if pathStr.to_lower().ends_with(".ui") {
+                var lc = _lc_at(s, f)
+                out.add({"var": _extract_var(s, f), "rel": pathStr,
+                         "line": lc[0], "col": lc[1]})
+            }
+        }
+        pos = f + 7
+    }
+    return out
+}
+
+// 从 bind 的 { 开始扫，收集顶层 dict key（depth==1 且后面紧跟 ':' 的字符串）
+func _scan_dict_keys(string s, int openPos): Array[Dict] {
+    Array[Dict] keys = []
+    int n = s.len()
+    int i = openPos + 1
+    int depth = 1
+    while i < n and depth > 0 {
+        string c = s.slice(i, i)
+        if c == "/" and i + 1 < n and s.slice(i + 1, i + 1) == "/" {
+            i = i + 2
+            while i < n and s.slice(i, i) != "\n" { i = i + 1 }
+            continue
+        }
+        if c == "/" and i + 1 < n and s.slice(i + 1, i + 1) == "*" {
+            i = i + 2
+            while i + 1 < n and not (s.slice(i, i) == "*" and s.slice(i + 1, i + 1) == "/") { i = i + 1 }
+            i = i + 2
+            continue
+        }
+        if c == "\"" or c == "'" {
+            string q = c
+            int s0 = i
+            i = i + 1
+            string val = ""
+            while i < n {
+                string ch = s.slice(i, i)
+                if ch == "\\" and i + 1 < n {
+                    val = val + s.slice(i + 1, i + 1)
+                    i = i + 2
+                    continue
+                }
+                if ch == q { break }
+                val = val + ch
+                i = i + 1
+            }
+            if i < n { i = i + 1 }
+            if depth == 1 {
+                int j = _skip_ws(s, i)
+                if j < n and s.slice(j, j) == ":" {
+                    var lc = _lc_at(s, s0)
+                    keys.add({"name": val, "line": lc[0], "col": lc[1]})
+                }
+            }
+            continue
+        }
+        if c == "{" or c == "(" or c == "[" { depth = depth + 1; i = i + 1; continue }
+        if c == "}" or c == ")" or c == "]" {
+            depth = depth - 1
+            i = i + 1
+            continue
+        }
+        i = i + 1
+    }
+    return keys
+}
+
+func _scan_bind_keys(string s, string varName): Array[Dict] {
+    Array[Dict] keys = []
+    if varName == "" { return keys }
+    string needle = varName + ".bind("
+    int pos = 0
+    while true {
+        int f = strings.find(s, needle, pos)
+        if f < 0 { break }
+        bool ok = true
+        if f > 0 and _is_ident_char(s.slice(f - 1, f - 1)) { ok = false }
+        if ok {
+            int i = _skip_ws(s, f + needle.len())
+            if i < s.len() and s.slice(i, i) == "{" {
+                var got = _scan_dict_keys(s, i)
+                for got to k { keys.add(k) }
+            }
+        }
+        pos = f + needle.len()
+    }
+    return keys
+}
+
+func _collect_on(any node, Array[Dict] out, string oid, string otyp) {
+    if node is Dict => d {
+        string id = _str(d.get("id", oid))
+        string typ = _str(d.get("type", otyp))
+        var onv = d.get("on", null)
+        if onv is Dict => od {
+            var ks = od.keys()
+            for ks to k {
+                var hv = od.get(k, null)
+                if hv is string {
+                    string hs = hv as string
+                    if hs != "" {
+                        out.add({"name": hs, "id": id, "type": typ, "event": k})
+                    }
+                }
+            }
+        }
+        var ch = d.get("children", null)
+        if ch is Array => arr {
+            for arr to it { _collect_on(it, out, id, typ) }
+        }
+        var items = d.get("items", null)
+        if items is Array => arr2 {
+            for arr2 to it2 { _collect_on(it2, out, id, typ) }
+        }
+        var menus = d.get("menus", null)
+        if menus is Array => arr3 {
+            for arr3 to it3 { _collect_on(it3, out, id, typ) }
+        }
+    } eif node is Array => arr4 {
+        for arr4 to it4 { _collect_on(it4, out, oid, otyp) }
+    }
+}
+
+func _in_names(Array[string] names, string nm): bool {
+    for names to n { if n == nm { return true } }
+    return false
+}
+
+func _resolve_path(string lenoPath, string rel, string root): string {
+    string p1 = dirs.abspath(dirs.join(dirs.dirname(lenoPath), rel))
+    if files.exists(p1) { return p1 }
+    if root != "" {
+        string p2 = dirs.abspath(dirs.join(root, rel))
+        if files.exists(p2) { return p2 }
+    }
+    return ""
+}
+
+export func ui_bind_issues(string lenoPath, string content, string root): Array[Dict] {
+    Array[Dict] issues = []
+    if content == "" or not strings.has(content, "load_ui") { return issues }
+    var loads = _scan_loads(content)
+    for loads to ld {
+        string rel = _str(ld.get("rel", ""))
+        string varName = _str(ld.get("var", ""))
+        int loadLine = _int(ld.get("line", 0))
+        int loadCol = _int(ld.get("col", 0))
+        string uiPath = _resolve_path(lenoPath, rel, root)
+        if uiPath == "" { continue }
+        var j = null
+        try { j = jsons.decode(files.read(uiPath)) } catch e { continue }
+        Array[Dict] ons = []
+        _collect_on(j, ons, "", "")
+        var bkeys = _scan_bind_keys(content, varName)
+        Array[string] onNames = []
+        for ons to o {
+            string nm = _str(o.get("name", ""))
+            if nm != "" and not _in_names(onNames, nm) { onNames.add(nm) }
+        }
+        Array[string] bindNames = []
+        for bkeys to b {
+            string nm = _str(b.get("name", ""))
+            if nm != "" and not _in_names(bindNames, nm) { bindNames.add(nm) }
+        }
+        for ons to o2 {
+            string nm = _str(o2.get("name", ""))
+            if nm == "" { continue }
+            if not _in_names(bindNames, nm) {
+                string wid = _str(o2.get("id", ""))
+                string wtyp = _str(o2.get("type", ""))
+                string wev = _str(o2.get("event", ""))
+                string msg = "w.bind 缺少回调 \"" + nm + "\"："
+                if wid != "" or wtyp != "" {
+                    msg = msg + (if wtyp != "" then wtyp else "控件")
+                          + (if wid != "" then " #" + wid else "")
+                          + " 的 " + wev + " 事件引用了它"
+                } else {
+                    msg = msg + rel + " 的 on 引用了它"
+                }
+                if bkeys.len() == 0 {
+                    msg = msg + "（本文件未找到 " + varName + ".bind({...})）"
+                }
+                issues.add({"line": loadLine, "col": loadCol, "severity": 1,
+                            "code": "UI_BIND_MISSING", "message": msg})
+            }
+        }
+        for bkeys to bk2 {
+            string nm2 = _str(bk2.get("name", ""))
+            if nm2 == "" { continue }
+            if not _in_names(onNames, nm2) {
+                issues.add({"line": _int(bk2.get("line", 0)), "col": _int(bk2.get("col", 0)),
+                            "severity": 2, "code": "UI_BIND_UNUSED",
+                            "message": "bind 回调 \"" + nm2 + "\" 未被 " + rel + " 的任何 on 引用"})
+            }
+        }
+    }
+    return issues
+}
