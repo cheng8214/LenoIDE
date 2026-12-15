@@ -15,6 +15,7 @@ import "theme.leno" as th
 import "../lsp/client.leno" as lsp
 import "../data/index.leno" as idxpg
 import dirs
+import files
 import strings
 
 // 编辑后钩子（由应用注入；默认空实现 ⇒ 老行为不变）。
@@ -726,4 +727,44 @@ export func mark_saved(IdeApp app, int idx) {
     }
     app.tabDirty[idx] = false
     app.tabs.set_title(idx, app.tabNames[idx])
+}
+
+// ★ 2026-12-15：磁盘文件被其它视图改写后（典型：UI 设计器保存 .ui），把同路径的**文本标签**
+//   重新读盘刷新（两组都查）。有未保存修改的标签不覆盖（避免丢用户输入）。
+//   返回实际刷新/匹配的标签数。
+export func reload_open_text(string path): int {
+    if path == "" or not files.exists(path) { return 0 }
+    string raw = files.read(path)
+    string norm = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    bool crlf = strings.has(raw, "\r\n")
+    string want = dirs.abspath(path).replace("\\", "/").to_lower()
+    int n = 0
+    for g_groups.len() to gi {
+        var grp = g_groups[gi]
+        for grp.tabPaths.len() to i {
+            string tp = grp.tabPaths[i]
+            if tp == "" or i >= grp.tabNames.len() { continue }
+            if grp.tabNames[i].ends_with("（设计）") { continue }
+            if i >= grp.tabText.len() or not grp.tabText[i] { continue }
+            if i >= grp.editors.len() { continue }
+            if dirs.abspath(tp).replace("\\", "/").to_lower() != want { continue }
+            if i < grp.tabDirty.len() and grp.tabDirty[i] { continue }
+            var ed = grp.editors[i]
+            if ed.get_text() != norm {
+                int ln = ed.get_cursor_line()
+                int col = ed.get_cursor_col()
+                ed.set_text(norm)
+                int lc = ed.get_line_count()
+                if ln >= lc { ln = if lc > 0 then lc - 1 else 0 }
+                ed.set_cursor(ln, col)
+                ed.scroll_to_line(ln)
+            }
+            if i < grp.savedText.len() { grp.savedText[i] = norm }
+            if i < grp.tabCrlf.len() { grp.tabCrlf[i] = crlf }
+            if i < grp.tabDirty.len() { grp.tabDirty[i] = false }
+            grp.tabs.set_title(i, grp.tabNames[i])
+            n = n + 1
+        }
+    }
+    return n
 }

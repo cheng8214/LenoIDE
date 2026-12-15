@@ -297,6 +297,20 @@ export func open_ui_code(IdeApp app, string path) {
     _open_text(app, path, title)
 }
 
+// ★ 2026-12-15：设计器/文本保存 .ui（或设计器补写的 .leno）后统一通知：
+//   ① 同路径的文本标签重新读盘刷新（不然 main.ui 代码页还显示旧 on 名字）
+//   ② .ui 变化 ⇒ 让引用了它的 .leno 重新跑一次 .ui on ↔ w.bind 对账（force didChange）
+export func ui_file_saved(IdeApp app, string path) {
+    string low = path.to_lower()
+    int n = editor.reload_open_text(path)
+    if low.ends_with(".ui") {
+        lsp.refresh_ui_bind(app, path)
+        if n > 0 { app.set_status("已同步 " + dirs.basename(path) + " 代码标签；重新检查 w.bind") }
+    } eif low.ends_with(".leno") and n > 0 {
+        lsp.check(app, path, true)
+    }
+}
+
 export func open_ui_design(IdeApp app, string path) {
     if not files.exists(path) or dirs.is_dir(path) { return }
     string title = dirs.basename(path) + "（设计）"
@@ -979,6 +993,8 @@ export func install_hooks(IdeApp app) {
     app.editor.on_hover_pos(func(int l, int c, float x, float y) {
         hover_pos(app, editor.active_path(app), l, c, x, y)
     })
+    // ★ 2026-12-15：设计器保存 .ui / 补写 .leno 后同步代码标签 + 重跑对账
+    designer.on_ui_saved(func(IdeApp a, string p) { ui_file_saved(a, p) })
 }
 
 export func complete(IdeApp app) {
@@ -1692,6 +1708,12 @@ func save_tab_now(IdeApp app, int idx): bool {
     }
     files.write(path, body)
     editor.mark_saved(app, idx)
+    // ★ 2026-12-15：.ui 文本保存后：设计页若开着同一文件要重载；其它文本标签同步；并重跑 .ui 对账
+    if path.to_lower().ends_with(".ui") {
+        designer.reload_if_current(path)
+        editor.reload_open_text(path)
+        lsp.refresh_ui_bind(app, path)
+    }
     return true
 }
 
@@ -2544,6 +2566,75 @@ func _scm_done(IdeApp app, string okMsg, string failPrefix, GitResult r) {
     scm.refresh(app)
 }
 
+// ★ 2026-12-15：push / pull 走 _spawn_pipe 后台执行（不阻塞 UI）
+int g_scmAsyncHandle = -1
+string g_scmAsyncKind = ""
+string g_scmAsyncOut = ""
+float g_scmAsyncStart = 0.0
+
+func scm_async_poll(IdeApp app) {
+    if g_scmAsyncHandle <= 0 { return }
+    string chunk = _pipe_read(g_scmAsyncHandle, 65536)
+    if chunk != "" { g_scmAsyncOut = g_scmAsyncOut + chunk }
+    bool alive = _pipe_alive(g_scmAsyncHandle)
+    if alive {
+        if times.ms() - g_scmAsyncStart > 180000.0 {
+            _kill(g_scmAsyncHandle)
+            g_scmAsyncHandle = -1
+            log_write(app, g_scmAsyncKind + " 超时（>180s）已中止\n" + g_scmAsyncOut)
+            app.set_status(g_scmAsyncKind + " 超时（详见日志）")
+            scm.refresh(app)
+            return
+        }
+        app.win.addTimerOnce(60, func() { scm_async_poll(app) })
+        return
+    }
+    string tail = _pipe_read(g_scmAsyncHandle, 65536)
+    if tail != "" { g_scmAsyncOut = g_scmAsyncOut + tail }
+    _kill(g_scmAsyncHandle)
+    g_scmAsyncHandle = -1
+    string out = g_scmAsyncOut
+    bool ok = strings.has(out, "__LENOGIT_OK__")
+    string clean = out.replace("__LENOGIT_OK__", "").replace("__LENOGIT_FAIL__", "").trim()
+    string kind = g_scmAsyncKind
+    string okMsg = if kind == "push" then "push 完成" else "pull 完成"
+    string failMsg = if kind == "push" then "push 失败" else "pull 失败"
+    if ok {
+        log_write(app, okMsg + (if clean != "" then "：" + clean else ""))
+        app.set_status(okMsg)
+    } else {
+        log_write(app, failMsg + (if clean != "" then "：" + clean else ""))
+        app.set_status(failMsg + "（详见日志）")
+    }
+    scm.refresh(app)
+}
+
+func _scm_start_net(IdeApp app, string kind, string root) {
+    if g_scmAsyncHandle > 0 {
+        app.set_status("已有后台任务在执行（" + g_scmAsyncKind + "）")
+        return
+    }
+    string sub = if kind == "push" then "push" else "pull --no-edit"
+    int h = git.start_async(root, sub)
+    if h <= 0 {
+        // 兜底：极端情况无法起子进程时退回同步
+        if kind == "push" {
+            var r = git.push(root)
+            _scm_done(app, "push 完成", "push 失败", r)
+        } else {
+            var r2 = git.pull(root)
+            _scm_done(app, "pull 完成", "pull 失败", r2)
+        }
+        return
+    }
+    g_scmAsyncHandle = h
+    g_scmAsyncKind = kind
+    g_scmAsyncOut = ""
+    g_scmAsyncStart = times.ms()
+    app.set_status(if kind == "push" then "正在后台 push…" else "正在后台 pull…")
+    app.win.addTimerOnce(60, func() { scm_async_poll(app) })
+}
+
 // 第二排按钮：修订 / 暂存 / 弹出 / 推送 / 拉取（text 来自提交消息框）
 export func scm_extra(IdeApp app, string id, string text) {
     string root = project_root()
@@ -2563,16 +2654,8 @@ export func scm_extra(IdeApp app, string id, string text) {
         _scm_done(app, "已弹出最近一条 stash", "stash pop 失败", r3)
         return
     }
-    if id == "push" {
-        app.set_status("正在 push…")
-        var r4 = git.push(root)
-        _scm_done(app, "push 完成", "push 失败", r4)
-        return
-    }
-    if id == "pull" {
-        app.set_status("正在 pull…")
-        var r5 = git.pull(root)
-        _scm_done(app, "pull 完成", "pull 失败", r5)
+    if id == "push" or id == "pull" {
+        _scm_start_net(app, id, root)
         return
     }
 }
@@ -2949,6 +3032,12 @@ export func toggle_theme(IdeApp app) {
 
 // 旧窗口已被 run 循环销毁后：清各 UI 模块里指向旧控件的单例/缓存（随后新建窗口）
 export func finish_theme_restart() {
+    if g_scmAsyncHandle > 0 {
+        _kill(g_scmAsyncHandle)
+        g_scmAsyncHandle = -1
+        g_scmAsyncKind = ""
+        g_scmAsyncOut = ""
+    }
     lsp.reset_for_rebuild()
     g_newDialog = null
     about.reset_for_rebuild()

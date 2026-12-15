@@ -22,6 +22,7 @@ import "../ui/console.leno" as console
 import "../ui/side_panel.leno" as side
 import "../ui/scm_panel.leno" as scm
 import "../ui/diff_view.leno" as diffview
+import "../lsp/client.leno" as lsp
 import "../ui/status_bar.leno" as statusbar
 import "../ui/theme.leno" as th
 
@@ -97,6 +98,10 @@ export func build(IdeApp app) {
         //   app.editor 不够 —— 焦点还停在页签/上一个控件上 ⇒ Enter/字母/数字全没反应。
         //   显式把窗口焦点交给新标签的 Edit；设计页（非文本）不抢焦点。
         if editor.is_text_tab(a) {
+            // 切回 .leno 标签时把已缓存的诊断/波浪线重新挂上来（不重发 LSP 请求；
+            // 本地重算 .ui on↔bind 对账，设计器刚保存 .ui 后切回来立即是最新状态）
+            string ap = editor.active_path(a)
+            if ap != "" and ap.to_lower().ends_with(".leno") { lsp.apply_for_path(a, ap) }
             a.win.addTimerOnce(1, func() { a.win.focus_widget(a.editor) })
         }
     })
@@ -113,6 +118,7 @@ export func build(IdeApp app) {
         act.scm_show_diff(a, p, staged, untracked)
     })
     scm.on_extra(func(IdeApp a, string id, string text) { act.scm_extra(a, id, text) })
+    scm.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
     diffview.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
     // 编辑器右键菜单里的自定义动作（LSP / 运行）
     editor.on_editor_ctx(func(IdeApp a, string id) {

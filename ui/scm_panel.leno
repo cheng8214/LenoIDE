@@ -6,11 +6,12 @@
 // 为什么不反向 import app_actions：app_actions 已经 import 了一堆 UI，面板再 import 它就成环。
 // 按 side_panel 的做法，跳转/暂存这类动作由 app_layout 注入回调进来（on_open / on_stage）。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, TreeView, Label, Button, Edit)
+use SDL3.(VBox, HBox, TreeView, Label, Button, Edit, OverlayDialog, ListBox)
 import "Git" as git
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "theme.leno" as th
+import strings
 
 // 动作回调由 app_layout 注入（避免与 app_actions 成环）
 var g_openCb = func(IdeApp app, string path) { }
@@ -19,6 +20,7 @@ var g_commitCb = func(IdeApp app, string message) { }
 var g_rootCb = func(IdeApp app): string { return "" }
 var g_diffCb = func(IdeApp app, string path, bool staged, bool untracked) { }
 var g_extraCb = func(IdeApp app, string id, string text) { }
+var g_logCb = func(IdeApp app, string msg) { }
 
 export func on_open(func(IdeApp, string):void cb) { g_openCb = cb }
 export func on_stage(func(IdeApp, string, bool):void cb) { g_stageCb = cb }
@@ -26,10 +28,19 @@ export func on_commit(func(IdeApp, string):void cb) { g_commitCb = cb }
 export func on_root(func(IdeApp):string cb) { g_rootCb = cb }
 export func on_diff(func(IdeApp, string, bool, bool):void cb) { g_diffCb = cb }
 export func on_extra(func(IdeApp, string, string):void cb) { g_extraCb = cb }
+export func on_log(func(IdeApp, string):void cb) { g_logCb = cb }
 
 SCM? g_panel = null
+StashBox? g_stashBox = null
 
-export func reset_for_rebuild() { g_panel = null }
+export func reset_for_rebuild() { g_panel = null; g_stashBox = null }
+
+export struct StashBox {
+    OverlayDialog dlg
+    ListBox list
+    Label hint
+    Array[string] refs = []
+}
 
 export struct SCM {
     TreeView tree
@@ -69,9 +80,10 @@ export func refresh(IdeApp app) {
                     string name = path
                     int slash = path.rfind("/")
                     if slash >= 0 { name = path.take(slash + 1, path.len() - slash - 1) }
-                    bool isStaged = xy.take(0, 1) != " " and xy.take(0, 1) != "?"
+                    bool isConflict = d["conflict"] as bool
+                    bool isStaged = not isConflict and xy.take(0, 1) != " " and xy.take(0, 1) != "?"
                     bool isUntracked = xy == "??"
-                    bool isWork = isUntracked or xy.take(1, 1) != " " or (d["conflict"] as bool)
+                    bool isWork = isUntracked or xy.take(1, 1) != " " or isConflict
                     if isStaged {
                         stagedItems.add({
                             text: name, image: th.file_icon(path),
@@ -82,7 +94,7 @@ export func refresh(IdeApp app) {
                     if isWork {
                         workItems.add({
                             text: name, image: th.file_icon(path),
-                            badge: xy, tip: path + "  ·  未暂存 " + xy,
+                            badge: xy, tip: path + "  ·  " + (if isConflict then "冲突 " else "未暂存 ") + xy,
                             data: {"kind": "file", "path": path, "xy": xy, "staged": false, "untracked": isUntracked}
                         })
                     }
@@ -112,6 +124,124 @@ export func refresh(IdeApp app) {
         }
         p.tree.set_items(items)
     }
+}
+
+// ==================== Stash 列表浮层（应用 / 弹出 / 删除）====================
+func _stash_refresh(IdeApp app) {
+    if not (g_stashBox is StashBox) { return }
+    StashBox p = g_stashBox as StashBox
+    p.refs = []
+    Array[string] labels = []
+    string root = g_rootCb(app)
+    if root != "" {
+        var r = git.stash_list(root)
+        if r.ok {
+            var lines = strings.split(r.out.replace("\r", ""), "\n")
+            for lines to ln {
+                string t = strings.trim(ln)
+                if t == "" { continue }
+                int c = strings.find(t, ":", 0)
+                if c > 0 {
+                    string ref = t.take(0, c)
+                    if ref != "" {
+                        p.refs.add(ref)
+                        labels.add(t)
+                    }
+                }
+            }
+        }
+    }
+    p.list.set_items(labels)
+    if labels.len() > 0 {
+        p.list.set_selected(0)
+        p.hint.set_text("共 " + _str(labels.len()) + " 条 · 选中后点下方按钮")
+    } else {
+        p.hint.set_text("没有 stash")
+    }
+}
+
+func _stash_done(IdeApp app, string label, git.GitResult r) {
+    if r.ok {
+        g_logCb(app, "stash " + label + " 成功：" + r.out.trim())
+        app.set_status("stash " + label + " 完成")
+    } else {
+        g_logCb(app, "stash " + label + " 失败：" + r.out.trim())
+        app.set_status("stash " + label + " 失败（详见日志）")
+    }
+    _stash_refresh(app)
+    refresh(app)
+}
+
+func _stash_do(IdeApp app, string op) {
+    if not (g_stashBox is StashBox) { return }
+    StashBox p = g_stashBox as StashBox
+    int idx = p.list.get_selected_index()
+    if idx < 0 or idx >= p.refs.len() {
+        p.hint.set_text("请先选中一条 stash")
+        return
+    }
+    string root = g_rootCb(app)
+    if root == "" { return }
+    string ref = p.refs[idx]
+    if op == "apply" {
+        var r = git.stash_apply(root, ref)
+        _stash_done(app, "应用 " + ref, r)
+        return
+    }
+    if op == "pop" {
+        var r2 = git.stash_pop(root, ref)
+        _stash_done(app, "弹出 " + ref, r2)
+        return
+    }
+    if op == "drop" {
+        var r3 = git.stash_drop(root, ref)
+        _stash_done(app, "删除 " + ref, r3)
+        return
+    }
+}
+
+export func open_stash(IdeApp app) {
+    if not (g_stashBox is StashBox) {
+        var d = SDL3.createOverlayDialog({
+            w: 470, h: 346, title: "Stash 列表",
+            scrim: 90, dismiss_on_scrim: true,
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 14.0,
+            close_hover_color: th.RED
+        })
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 470, h: 306,
+                                  pad_x: 12, pad_y: 10, spacing: 8})
+        var list = SDL3.createListBox({
+            h: 206, w: 446, font_size: 12.5, item_h: 26,
+            bg_color: th.BG_INPUT, text_color: th.TEXT,
+            sel_color: th.ACCENT_SOFT, hover_color: th.BG_PANEL2,
+            border_color: th.LINE, bar_auto_hide: false
+        })
+        vb.add(list, {grow: 1, shrink: 1, align: 3})
+        var hint = SDL3.createLabel({text: "", font_size: 11.5, text_color: th.MUTED})
+        vb.add(hint, {basis: 20, shrink: 0, align: 0})
+
+        var row = SDL3.createHBox({h: 36, pad_x: 0, pad_y: 6, spacing: 8, justify: 1})
+        var bApply = btn("应用", "git stash apply <选中>（保留 stash）", 76, 26, true, func() { _stash_do(app, "apply") })
+        var bPop = btn("弹出", "git stash pop <选中>（应用后删除）", 76, 26, false, func() { _stash_do(app, "pop") })
+        var bDrop = btn("删除", "git stash drop <选中>", 76, 26, false, func() { _stash_do(app, "drop") })
+        var bClose = btn("关闭", "关闭", 76, 26, false, func() { d.hide() })
+        row.add(bApply, {basis: 76, shrink: 0, align: 1})
+        row.add(bPop, {basis: 76, shrink: 0, align: 1})
+        row.add(bDrop, {basis: 76, shrink: 0, align: 1})
+        row.add(bClose, {basis: 76, shrink: 0, align: 1})
+        vb.add(row, {basis: 36, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        var p = new StashBox()
+        p.dlg = d
+        p.list = list
+        p.hint = hint
+        g_stashBox = p
+        app.win.addOverlayDialog(d)
+    }
+    _stash_refresh(app)
+    if g_stashBox is StashBox => p2 { p2.dlg.show() }
 }
 
 // 构造左栏 SCM 页。控件引用放模块级单例（按仓库惯例：跨模块给 IdeApp 加字段易错位）。
@@ -165,29 +295,36 @@ export func build_scm(IdeApp app): VBox {
     actions.add(sa, {basis: 92, shrink: 0, align: 1})
     vb.add(actions, {basis: 32, shrink: 0, align: 3})
 
-    // ★ 2026-12-15：amend / stash / pop / push / pull 第二排小按钮（2 字标签保证左栏窄也能放下）
+    // ★ 2026-12-15：两排小按钮（2 字标签保证左栏窄也能放下）
     var row2 = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 4})
-    var bA = btn("修订", "修订上次提交（消息框有内容则改提交信息，空则沿用原信息）", 44, 24, false, func() {
+    var bA = btn("修订", "修订上次提交（消息框有内容则改提交信息，空则沿用原信息）", 60, 24, false, func() {
         g_extraCb(app, "amend", msg.get_text())
     })
-    var bS = btn("暂存", "git stash push -u（消息框非空则作为说明）", 44, 24, false, func() {
+    var bS = btn("暂存", "git stash push -u（消息框非空则作为说明）", 60, 24, false, func() {
         g_extraCb(app, "stash", msg.get_text())
     })
-    var bP = btn("弹出", "git stash pop", 44, 24, false, func() {
+    var bP = btn("弹出", "git stash pop（最近一条）", 60, 24, false, func() {
         g_extraCb(app, "pop", "")
-    })
-    var bUp = btn("推送", "git push", 44, 24, false, func() {
-        g_extraCb(app, "push", "")
-    })
-    var bDn = btn("拉取", "git pull --no-edit", 44, 24, false, func() {
-        g_extraCb(app, "pull", "")
     })
     row2.add(bA, {grow: 1, shrink: 1, align: 1})
     row2.add(bS, {grow: 1, shrink: 1, align: 1})
     row2.add(bP, {grow: 1, shrink: 1, align: 1})
-    row2.add(bUp, {grow: 1, shrink: 1, align: 1})
-    row2.add(bDn, {grow: 1, shrink: 1, align: 1})
     vb.add(row2, {basis: 28, shrink: 0, align: 3})
+
+    var row3 = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 4})
+    var bL = btn("列表", "Stash 列表（应用 / 弹出 / 删除）", 60, 24, false, func() {
+        open_stash(app)
+    })
+    var bUp = btn("推送", "git push（后台执行，不阻塞界面）", 60, 24, false, func() {
+        g_extraCb(app, "push", "")
+    })
+    var bDn = btn("拉取", "git pull --no-edit（后台执行，不阻塞界面）", 60, 24, false, func() {
+        g_extraCb(app, "pull", "")
+    })
+    row3.add(bL, {grow: 1, shrink: 1, align: 1})
+    row3.add(bUp, {grow: 1, shrink: 1, align: 1})
+    row3.add(bDn, {grow: 1, shrink: 1, align: 1})
+    vb.add(row3, {basis: 28, shrink: 0, align: 3})
 
     var p = new SCM()
     p.tree = tv

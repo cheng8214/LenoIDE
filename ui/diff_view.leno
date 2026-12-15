@@ -26,6 +26,7 @@ export struct DiffDoc {
     bool staged = false         // true = 暂存区 diff（HEAD→index）；false = 工作区 diff（index→worktree）
     bool untracked = false      // 未跟踪文件：diff 是合成的全 '+' 内容
     bool crlf = false           // 原文件是 CRLF 行尾（diff 显示用 LF，重建内容时补回 \r）
+    bool conflict = false       // 合并冲突文件（不解析 hunk、禁用逐行暂存，提示手动解决）
     Edit ed
     Label info
     Array[Dict] hunks = []      // {oldStart, oldCount, newStart, newCount, lines:[{kind,text,out}]}
@@ -113,7 +114,8 @@ func _parse_range(string tok, string prefix): Array[int] {
 }
 
 func _parse_hunk_header(string ln): Array[int] {
-    // @@ -a,b +c,d @@ ...（尾部可跟函数名）
+    // @@ -a,b +c,d @@ ...（尾部可跟函数名）；@@@ ... 是合并冲突的组合 diff，不按普通 hunk 解析
+    if ln.starts_with("@@@") { return [] }
     int p1 = strings.find(ln, "@@", 0)
     if p1 < 0 { return [] }
     int p2 = strings.find(ln, "@@", p1 + 2)
@@ -163,14 +165,24 @@ func _parse_diff(string diffText): Dict {
                 cur = []
                 hunks.add({"oldStart": r[0], "oldCount": r[1], "newStart": r[2], "newCount": r[3], "lines": []})
                 hunkLines.add(i)
+                lnHunk[i] = hi
+                lnIdx[i] = -1      // -1 = 整块 hunk（点 @@ 行号暂存/取消暂存整个改动块）
             }
             continue
         }
         if hi < 0 or ln == "" { continue }
+        if ln.starts_with("\\") {
+            // "\ No newline at end of file" 标记：作用于上一条 hunk 行
+            if cur.len() > 0 {
+                Dict lastd = cur[cur.len() - 1]
+                lastd.set("nl", false)
+            }
+            continue
+        }
         string kind = ln.take(0, 1)
         if kind == "+" or kind == "-" or kind == " " {
             string body = if ln.len() > 1 then ln.take(1, ln.len() - 1) else ""
-            cur.add({"kind": kind, "text": body, "out": i})
+            cur.add({"kind": kind, "text": body, "out": i, "nl": true})
             lnHunk[i] = hi
             lnIdx[i] = cur.len() - 1
             if kind == "+" or kind == "-" {
@@ -209,22 +221,33 @@ func _apply_doc_content(IdeApp app, DiffDoc doc, string diffText) {
         doc.ed.set_text(text)
         doc.ed.set_decorations(p.get("decos", []))
     }
+    if doc.conflict {
+        doc.info.set_text("合并冲突：请手动解决冲突后暂存（冲突文件不支持逐行暂存）")
+        return
+    }
     int nchg = doc.hunkLines.len()
     string head = if doc.staged then "暂存区差异"
                  eif doc.untracked then "未跟踪文件（全部为新增）"
                  else "工作区差异"
-    string act = if doc.staged then "点行号取消暂存该行" else "点行号暂存该行"
+    string act = if doc.staged then "点行号取消暂存（行/整块）" else "点行号暂存（行/整块）"
     if nchg == 0 {
         doc.info.set_text(head + " · 无改动")
     } else {
-        doc.info.set_text(head + " · " + _str(nchg) + " 处改动（右上角 ↑↓ 跳改动；" + act + "）")
+        doc.info.set_text(head + " · " + _str(nchg) + " 处改动（↑↓ 跳改动；" + act + "）")
     }
 }
 
 // 重新取该文件的 diff 并刷新视图
 func refresh_doc(IdeApp app, DiffDoc doc) {
     string diffText = ""
-    if doc.untracked and not doc.staged {
+    doc.conflict = git.is_conflict(doc.root, doc.path)
+    if doc.conflict {
+        // 合并冲突：git diff 输出组合 diff（@@@）；只读展示 + 禁止逐行暂存
+        var rc = git.diff_path(doc.root, doc.path, false)
+        string rawC = if rc.ok then rc.out else ""
+        doc.crlf = strings.has(rawC, "\r\n")
+        diffText = rawC
+    } eif doc.untracked and not doc.staged {
         // 未跟踪文件：按工作区内容合成全 '+' diff
         var raw = files.read(doc.absPath)
         doc.crlf = strings.has(raw, "\r\n")
@@ -304,8 +327,24 @@ export func open_diff(IdeApp app, string root, string relPath, bool staged, bool
     app.win.addTimerOnce(1, func() { app.win.focus_widget(ed) })
 }
 
+// 输出一行旧内容（来自 oldLines；最后一行是否有换行由原文件决定）
+func _add_old_out(Array[string] outT, Array[bool] outN, Array[string] oldLines, int idx, bool oldTrailingNl) {
+    if idx < 0 or idx >= oldLines.len() { return }
+    outT.add(oldLines[idx])
+    outN.add(idx < oldLines.len() - 1 or oldTrailingNl)
+}
+
+// 输出一行新内容（来自 diff 的 + 行；nl=false 表示该行末尾没有换行符 / 无尾换行标记）
+func _add_new_out(Array[string] outT, Array[bool] outN, string txt, bool nl, bool crlf) {
+    string t = txt
+    if crlf and nl and not strings.ends_with(t, "\r") { t = t + "\r" }
+    outT.add(t)
+    outN.add(nl)
+}
+
 // 从旧内容 + diff hunk 按选中行重建新内容（stageMode=true：把选中行应用到 index；
-// false：把选中行从暂存区撤回 HEAD 状态）。
+// false：把选中行从暂存区撤回 HEAD 状态）。targetL=-1 表示整块 hunk。
+// 每行单独带 nl 标志：文件末尾没有换行符（"\ No newline at end of file"）也能原样保留。
 func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, bool stageMode, bool crlf): string {
     Array[string] oldLines = []
     if oldText != "" {
@@ -315,8 +354,9 @@ func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, b
         }
         if body != "" { oldLines = strings.split(body, "\n") }
     }
-    bool trailingNl = oldText == "" or strings.ends_with(oldText, "\n")
-    Array[string] outLines = []
+    bool oldTrailingNl = oldText == "" or strings.ends_with(oldText, "\n")
+    Array[string] outT = []
+    Array[bool] outN = []
     int cursor = 0
     for hunks.len() to hi {
         var hk = hunks[hi]
@@ -324,7 +364,7 @@ func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, b
         int oldCount = _int(hk.get("oldCount", 0))
         int os = if oldStart <= 0 then 0 else oldStart - 1
         while cursor < os and cursor < oldLines.len() {
-            outLines.add(oldLines[cursor])
+            _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
             cursor = cursor + 1
         }
         var linesV = hk.get("lines", null)
@@ -335,24 +375,28 @@ func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, b
                 Dict lnd = iln as Dict
                 string kind = _str(lnd.get("kind", " "))
                 string txt = _str(lnd.get("text", ""))
-                bool sel = (hi == targetH and li == targetL)
+                bool lnl = _bool(lnd.get("nl", true))
+                bool sel = (hi == targetH and (targetL < 0 or li == targetL))
                 if kind == " " {
-                    if cursor < oldLines.len() { outLines.add(oldLines[cursor]) }
-                    else { outLines.add(txt) }
+                    if cursor < oldLines.len() {
+                        _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
+                    } else {
+                        _add_new_out(outT, outN, txt, lnl, crlf)
+                    }
                     cursor = cursor + 1
                 } eif kind == "-" {
                     bool keepOld = if stageMode then not sel else sel
                     if keepOld {
-                        if cursor < oldLines.len() { outLines.add(oldLines[cursor]) }
-                        else { outLines.add(txt) }
+                        if cursor < oldLines.len() {
+                            _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
+                        } else {
+                            _add_new_out(outT, outN, txt, lnl, crlf)
+                        }
                     }
                     cursor = cursor + 1
                 } eif kind == "+" {
                     bool keepNew = if stageMode then sel else not sel
-                    if keepNew {
-                        if crlf and not strings.ends_with(txt, "\r") { txt = txt + "\r" }
-                        outLines.add(txt)
-                    }
+                    if keepNew { _add_new_out(outT, outN, txt, lnl, crlf) }
                 }
             }
         }
@@ -360,16 +404,16 @@ func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, b
         if oldCount == 0 and cursor < os { cursor = os }
     }
     while cursor < oldLines.len() {
-        outLines.add(oldLines[cursor])
+        _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
         cursor = cursor + 1
     }
-    if outLines.len() == 0 { return "" }
+    if outT.len() == 0 { return "" }
     string res = ""
-    for outLines.len() to i {
+    for outT.len() to i {
         if i > 0 { res = res + "\n" }
-        res = res + outLines[i]
+        res = res + outT[i]
     }
-    if trailingNl { res = res + "\n" }
+    if outN[outN.len() - 1] { res = res + "\n" }
     return res
 }
 
@@ -377,13 +421,18 @@ export func toggle_line(IdeApp app, string title, int line) {
     var dv = _doc_by_title(title)
     if not (dv is DiffDoc) { return }
     DiffDoc doc = dv as DiffDoc
+    if doc.conflict {
+        app.set_status("合并冲突文件不支持逐行暂存，请先手动解决冲突并暂存")
+        return
+    }
     if line < 0 or line >= doc.lnHunk.len() { return }
     int hi = doc.lnHunk[line]
     int li = doc.lnIdx[line]
-    if hi < 0 or li < 0 {
-        app.set_status("这一行不是改动行（请在 + / - 行号上点击）")
+    if hi < 0 {
+        app.set_status("这一行不是改动行（请在 + / - 或 @@ 行号上点击）")
         return
     }
+    bool wholeHunk = li < 0
     // 取对比基准原文：staged 用 HEAD（old）但当前 index 另取；未暂存直接用 index
     string oldText = ""
     string curIndex = ""
@@ -398,7 +447,7 @@ export func toggle_line(IdeApp app, string title, int line) {
     bool stageMode = not doc.staged
     string newText = _build_after(oldText, doc.hunks, hi, li, stageMode, doc.crlf)
     if newText == curIndex {
-        app.set_status("该行没有产生变化")
+        app.set_status("这一处没有产生变化")
         return
     }
     var ho = git.hash_object(doc.root, newText)
@@ -416,8 +465,9 @@ export func toggle_line(IdeApp app, string title, int line) {
         return
     }
     string what = if stageMode then "已暂存" else "已取消暂存"
-    _log(app, what + " " + doc.path + " 的第 " + _str(line + 1) + " 行（diff 行）")
-    app.set_status(what + " " + dirs.basename(doc.path) + " 的一行")
+    string target = if wholeHunk then "整块改动" else ("第 " + _str(line + 1) + " 行（diff 行）")
+    _log(app, what + " " + doc.path + " 的" + target)
+    app.set_status(what + " " + dirs.basename(doc.path) + (if wholeHunk then " 的整块改动" else " 的一行"))
     if doc.untracked and stageMode {
         // 未跟踪文件一旦写入 index 就不再是"未跟踪"：后续 diff 走普通工作区 diff
         doc.untracked = false

@@ -55,6 +55,9 @@ Array[string] g_docTexts = []    // 对应最近一次发送的文本
 Array[int] g_docVers = []        // 对应 LSP version
 Edit? g_chkEd = null
 export Array[LspDiag] g_diags = []
+// ★ 2026-12-15：.ui on ↔ w.bind 本地静态对账产生、并入问题面板的额外诊断；
+//   独立存放避免 apply 多次调用时重复 add 到 g_diags。
+export Array[LspDiag] g_ui_diags = []
 
 // 编辑防抖（打字过程中不检查，停手才发 didChange）
 bool g_sched = false
@@ -154,6 +157,7 @@ func _editor_for(IdeApp app, string path): Edit? {
 
 // 把 path 的检查结果（诊断）挂到编辑器 + 问题面板
 func apply(IdeApp app, string path) {
+    g_ui_diags = []
     if not is_leno_doc(path) {
         // 非 .leno 不画波浪线、不进问题页（清掉上次残留，别把 toml 说成有语法错）
         if g_chkEd is Edit => ed {
@@ -175,44 +179,46 @@ func apply(IdeApp app, string path) {
             ud.severity = _int(ui.get("severity", 2))
             ud.message = _str(ui.get("message", ""))
             ud.code = _str(ui.get("code", ""))
-            g_diags.add(ud)
+            g_ui_diags.add(ud)
         }
     }
-    if g_chkEd is Edit => ed {
-        if app.editor == ed {
-            Array[EditDecoration] ds = []
-            for g_diags to d {
-                var dec = new EditDecoration()
-                dec.line = d.line
-                dec.endLine = d.endLine
-                // ★ 2026-12-06：从**诊断起点到行尾**（-1 = 行尾，见 EditDecoration 的说明）。
-                //   LSP 的 range 常常只有一个标识符宽 ⇒ 只画"开头一丢丢"下划线，几乎看不见；
-                //   现在从诊断列一直标到行尾，既明显又不丢"从哪一列开始"的信息。
-                //   ⚠ 不要改成整行（startCol = 0）：用户看过了，从诊断列起更好
-                dec.startCol = d.col
-                dec.endCol = -1
-                dec.kind = 3          // 波浪线（以前是 0 = 实线下划线）
+    Array[LspDiag] all = []
+    for g_diags to d0 { all.add(d0) }
+    for g_ui_diags to d1 { all.add(d1) }
+    var edNow = _editor_for(app, path)
+    if edNow is Edit => ed {
+        Array[EditDecoration] ds = []
+        for all to d {
+            var dec = new EditDecoration()
+            dec.line = d.line
+            dec.endLine = d.endLine
+            // ★ 2026-12-06：从**诊断起点到行尾**（-1 = 行尾，见 EditDecoration 的说明）。
+            //   LSP 的 range 常常只有一个标识符宽 ⇒ 只画"开头一丢丢"下划线，几乎看不见；
+            //   现在从诊断列一直标到行尾，既明显又不丢"从哪一列开始"的信息。
+            //   ⚠ 不要改成整行（startCol = 0）：用户看过了，从诊断列起更好
+            dec.startCol = d.col
+            dec.endCol = -1
+            dec.kind = 3          // 波浪线（以前是 0 = 实线下划线）
 
-                if d.severity == 1 { dec.color = #F14C4CFF }
-                else if d.severity == 2 { dec.color = #CCA700FF }
-                else { dec.color = #4FC1FFFF }
+            if d.severity == 1 { dec.color = #F14C4CFF }
+            else if d.severity == 2 { dec.color = #CCA700FF }
+            else { dec.color = #4FC1FFFF }
 
-                // ★ 2026-12-06：鼠标移到波浪线上弹出浮层说明这里的问题（VSCode 同款）。
-                //   内容 = 级别 + 消息（长消息手折）+ 文件:行:列
-                string sevTag = "错误"
-                if d.severity == 2 { sevTag = "警告" } else if d.severity >= 3 { sevTag = "信息" }
-                dec.hint = sevTag + "：" + wrap_hint(d.message, 42) + "\n"
-                         + dirs.basename(path) + ":" + _str(d.line + 1) + ":" + _str(d.col + 1)
-                ds.add(dec)
-            }
-            ed.set_decorations(ds)
+            // ★ 2026-12-06：鼠标移到波浪线上弹出浮层说明这里的问题（VSCode 同款）。
+            //   内容 = 级别 + 消息（长消息手折）+ 文件:行:列
+            string sevTag = "错误"
+            if d.severity == 2 { sevTag = "警告" } else if d.severity >= 3 { sevTag = "信息" }
+            dec.hint = sevTag + "：" + wrap_hint(d.message, 42) + "\n"
+                     + dirs.basename(path) + ":" + _str(d.line + 1) + ":" + _str(d.col + 1)
+            ds.add(dec)
         }
+        ed.set_decorations(ds)
     }
     // 问题面板（树）：按 severity 分图标、数出错误/警告，交给 problems_show 渲染
     int ne = 0
     int nw = 0
     Array[Dict] entries = []
-    for g_diags to d {
+    for all to d {
         if d.severity == 1 { ne = ne + 1 } else if d.severity == 2 { nw = nw + 1 }
         string img = "about"
         if d.severity == 1 { img = "error" } else if d.severity == 2 { img = "warning" }
@@ -228,6 +234,30 @@ func apply(IdeApp app, string path) {
     problems_show(app, dirs.basename(path), path, entries, ne, nw)
     // 「日志」页：每次诊断一条（文件 + 条数），便于确认 LSP 在干活
     logmsg("诊断 " + dirs.basename(path) + "：" + _str(ne) + " 错误 / " + _str(nw) + " 警告")
+}
+
+// 当前 path 已有诊断缓存 ⇒ 切回该标签时重新挂上（不重发 LSP 请求；本地重算 .ui 对账）
+export func apply_for_path(IdeApp app, string path) {
+    if path == "" or not is_leno_doc(path) { return }
+    if g_docPath == path { apply(app, path) }
+}
+
+// ★ 2026-12-15：.ui 被设计器/文本编辑保存后，让引用了它的已打开 .leno 重新检查：
+//   force=true ⇒ 即使 .leno 文本没变也会发 didChange，服务端 publishDiagnostics 回来时
+//   apply() 重新扫描 .ui 的 on 名字，把过期的 UI_BIND_MISSING / UI_BIND_UNUSED 更新掉。
+export func refresh_ui_bind(IdeApp app, string uiPath) {
+    if uiPath == "" { return }
+    string base = dirs.basename(uiPath).to_lower()
+    for app.tabPaths.len() to i {
+        if i >= app.tabText.len() or not app.tabText[i] { continue }
+        string p = app.tabPaths[i]
+        if p == "" or not is_leno_doc(p) { continue }
+        string txt = if i < app.editors.len() then app.editors[i].get_text() else ""
+        if not strings.has(txt, "load_ui") { continue }
+        if not strings.has(txt.to_lower(), base) { continue }
+        check(app, p, true)
+        break
+    }
 }
 
 // 把一组问题渲染进「问题」页（树）：汇总行（N 个错误，N 个警告）+ 按文件分组 + 每条诊断
@@ -1110,5 +1140,6 @@ export func reset_for_rebuild() {
     cancel()
     g_chkEd = null
     g_diags = []
+    g_ui_diags = []
     g_docPath = ""
 }

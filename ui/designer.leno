@@ -21,6 +21,18 @@ import files
 import jsons
 import dirs
 
+// ★ 2026-12-15：设计器写盘 .ui 后通知应用（重刷同路径 .ui 代码标签 + 重跑 .ui on↔bind 对账）
+var g_onUiSaved = func(IdeApp app, string path) { }
+export func on_ui_saved(func(IdeApp, string):void cb) { g_onUiSaved = cb }
+IdeApp? g_appRef = null
+
+func _notify_saved_path(string path) {
+    if path == "" { return }
+    if g_appRef is IdeApp => a { g_onUiSaved(a, path) }
+}
+
+func _notify_ui_saved() { _notify_saved_path(g_uiPath) }
+
 const float DESIGNER_WINDOW_W = 800.0
 const float DESIGNER_WINDOW_H = 600.0
 
@@ -111,6 +123,7 @@ func _snap() {
 func _ui_write() {
     _snap()
     files.write(g_uiPath, jsons.encode_pretty(g_uiDoc) + "\n")
+    _notify_ui_saved()
 }
 
 // 用快照内容覆盖文件并重载（不清撤销栈）
@@ -120,6 +133,7 @@ func _ui_restore(string text) {
     ui_load(g_uiPath)
     g_undoBusy = false
     g_texDirty = true
+    _notify_ui_saved()
     SDL3.requestRedraw()
 }
 
@@ -2169,6 +2183,7 @@ func _append_handler(IdeApp app, string path, string name, string ev, string id)
     }
     string converted = _text_with_bind(text, name, ev, id)
     files.write(path, converted)
+    _notify_saved_path(path)
     if strings.has(converted, "w.bind({\"" + name + "\": func() {")
        and strings.has(text, "w.on_click(\"" + id + "\"") {
         app.set_status("已把 " + id + " 的旧 on_click 转成 bind（只保留一套）")
@@ -2290,6 +2305,7 @@ func _append_handler_overlay(IdeApp app, string path, string name, string ev) {
         return
     }
     files.write(path, nt)
+    _notify_saved_path(path)
     app.set_status($"已写回 .ui，并在 {dirs.basename(path)} 补了 {name}")
 }
 
@@ -2601,6 +2617,7 @@ func _on_up(IdeApp app, Canvas cv, float cx, float cy, int btn) {
 // ==================== 界面 ====================
 
 export func build_designer(IdeApp app): VBox {
+    g_appRef = app
     var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     var bar = SDL3.createHBox({pad_x: 10, pad_y: 3, spacing: 6})
     bar.add(SDL3.createLabel({
@@ -4550,9 +4567,21 @@ export func reset_for_rebuild() {
     g_fs = []
     g_ff = []
     g_font = null
+    g_appRef = null
+}
+
+// 文本标签保存 .ui 后（不走设计器写盘）：若设计页正开着同一文件，重新读盘刷新画布
+export func reload_if_current(string path) {
+    if g_uiPath == "" or not g_uiMode { return }
+    if dirs.abspath(g_uiPath).replace("\\", "/").to_lower()
+       != dirs.abspath(path).replace("\\", "/").to_lower() { return }
+    ui_load(path)
+    g_texDirty = true
+    SDL3.requestRedraw()
 }
 
 export func build_ui_page(IdeApp app, string path): VBox {
+    g_appRef = app
     ui_load(path)
     // 右栏改由本文件接管（窗口属性 / 控件属性）；side_panel 不反向 import，避免成环
     side.on_ui_refresh(func(IdeApp a): bool { return _ui_side_refresh(a) })
