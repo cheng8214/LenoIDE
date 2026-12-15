@@ -90,9 +90,16 @@ export func build_console(IdeApp app): TabControl {
         image_size: 14,
         image_gap: 6,
         show_lines: true,
+        // ★ 2026-12-15：右键某条诊断 ⇒ 快速修复（LSP codeAction）
+        context_menu: true,
         placeholder: "没有检测到问题"
     })
     app.problemsTree.on_click(func(int id) { act.goto_problem(app, id) })
+    var pctx = app.problemsTree.get_context_menu()
+    if pctx is SDL3.MenuBar => pmb {
+        pmb.on_select(func(string menu, string id) { act.problem_context_action(app, id) })
+    }
+    app.problemsTree.on_context(func(int id, float mx, float my) { act.problem_context(app, id) })
     var prPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     prPage.add(app.problemsTree, {grow: 1, shrink: 1, align: 3})
     app.bottomTabs.setPageLayout(2, prPage)

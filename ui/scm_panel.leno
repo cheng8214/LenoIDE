@@ -1,0 +1,138 @@
+// ui/scm_panel.leno —— 源代码管理面板（左栏第 3 页，VSCode 风格）
+//
+// 2026-12-15：活动栏的「源代码管理」图标此前只 set_status 显示一句提示。这里接上真能力：
+// 分支名 + 变更文件树 + 提交框 + 提交/刷新按钮，底层走 LenoGit 门面（纯 Leno 调 git）。
+//
+// 为什么不反向 import app_actions：app_actions 已经 import 了一堆 UI，面板再 import 它就成环。
+// 按 side_panel 的做法，跳转/暂存这类动作由 app_layout 注入回调进来（on_open / on_stage）。
+import "SDL3" as SDL3
+use SDL3.(VBox, HBox, TreeView, Label, Button, Edit)
+import "Git" as git
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "theme.leno" as th
+
+// 动作回调由 app_layout 注入（避免与 app_actions 成环）
+var g_openCb = func(IdeApp app, string path) { }
+var g_stageCb = func(IdeApp app, string path, bool stage) { }
+var g_commitCb = func(IdeApp app, string message) { }
+var g_rootCb = func(IdeApp app): string { return "" }
+
+export func on_open(func(IdeApp, string):void cb) { g_openCb = cb }
+export func on_stage(func(IdeApp, string, bool):void cb) { g_stageCb = cb }
+export func on_commit(func(IdeApp, string):void cb) { g_commitCb = cb }
+export func on_root(func(IdeApp):string cb) { g_rootCb = cb }
+
+SCM? g_panel = null
+
+export struct SCM {
+    TreeView tree
+    Edit msg
+    Label branch
+    Label summary
+}
+
+func btn(string text, string tip, int w, int h, bool primary, func():void cb): Button {
+    var b = SDL3.createButton({
+        text: text, tip: tip, w: w, h: h, font_size: 12.5,
+        bg_color: if primary then th.ACCENT_SOLID else th.BG_PANEL2,
+        text_color: if primary then #FFFFFFFF else th.TEXT,
+        hover_color: th.BG_PANEL, border: false, radius: 4
+    })
+    b.on_click(cb)
+    return b
+}
+
+// 重新跑 git status 并铺树。每次进页/切工程/提交后都调，不用一次性缓存。
+export func refresh(IdeApp app) {
+    if g_panel is SCM => p {
+        string root = g_rootCb(app)
+        Array[Dict] items = []
+        if root == "" {
+            p.branch.set_text("源代码管理 · 未打开工程")
+            p.summary.set_text("用「文件 → 打开工程…」装载一个 git 仓库")
+        } else {
+            var st = git.status(root)
+            if st.ok {
+                var changes = git.parse_status(st.out)
+                for changes to d {
+                    string path = d["path"] as string
+                    string xy = d["xy"] as string
+                    string name = path
+                    int slash = path.rfind("/")
+                    if slash >= 0 { name = path.take(slash + 1, path.len() - slash - 1) }
+                    items.add({
+                        text: name, image: th.file_icon(path),
+                        badge: xy, tip: path + "  ·  " + xy,
+                        data: {"path": path, "xy": xy}
+                    })
+                }
+                string br = git.branch(root)
+                p.branch.set_text(if br == "" then "源代码管理" else br)
+                p.summary.set_text(if changes.len() == 0 then "工作树干净" else
+                                   (_str(changes.len()) + " 个改动"))
+            } else {
+                p.branch.set_text("源代码管理 · 非 git 仓库")
+                p.summary.set_text(st.out.trim())
+            }
+        }
+        p.tree.set_items(items)
+    }
+}
+
+// 构造左栏 SCM 页。控件引用放模块级单例（按仓库惯例：跨模块给 IdeApp 加字段易错位）。
+export func build_scm(IdeApp app): VBox {
+    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+
+    var head = SDL3.createHBox({h: 34, pad_x: 10, pad_y: 4, spacing: 8})
+    var br = SDL3.createLabel({text: "源代码管理", font_size: 12.5,
+                               text_color: th.TEXT_BRIGHT, max_w: 220, truncate: 1})
+    head.add(br, {grow: 1, shrink: 1, align: 1})
+    var rf = btn("↻", "刷新状态", 28, 26, false, func() { refresh(app) })
+    head.add(rf, {basis: 28, shrink: 0, align: 1})
+    vb.add(head, {basis: 34, shrink: 0, align: 3})
+
+    var sb = SDL3.createLabel({text: "", font_size: 11.5, text_color: th.MUTED,
+                               max_w: 300, truncate: 1})
+    vb.add(sb, {basis: 22, shrink: 0, align: 3})
+
+    var tv = SDL3.createTreeView({
+        font_size: 12.5, item_h: 26, indent: 12, image_size: 16, image_gap: 6,
+        show_lines: false, bg_color: th.BG_PANEL, text_color: th.TEXT,
+        sel_color: th.ACCENT_SOFT, hover_color: th.BG_PANEL2, arrow_color: th.MUTED,
+        placeholder: "工作树干净"
+    })
+    tv.on_click(func(int id) {
+        var n = tv.get_node(id)
+        if n.id < 0 { return }
+        string path = _str(n.data.get("path", ""))
+        if path != "" { g_openCb(app, path) }
+    })
+    vb.add(tv, {grow: 1, shrink: 1, align: 3})
+
+    var msg = SDL3.createEdit({
+        h: 54, multiline: true, font_size: 13.0, font_path: th.CODE_FONT,
+        bg_color: th.BG_INPUT, text_color: th.TEXT, border: true,
+        border_color: th.LINE, radius: 4, placeholder: "提交消息（Ctrl+Enter 提交）"
+    })
+    vb.add(msg, {basis: 54, shrink: 0, align: 3})
+
+    var actions = SDL3.createHBox({h: 32, pad_x: 10, pad_y: 3, spacing: 8})
+    var cm = btn("✓ 提交已暂存的更改", "提交", 168, 26, true, func() {
+        g_commitCb(app, msg.get_text())
+    })
+    actions.add(cm, {basis: 168, shrink: 0, align: 1})
+    var sa = btn("+ 暂存全部", "git add -A", 100, 26, false, func() {
+        g_stageCb(app, "", true)
+    })
+    actions.add(sa, {basis: 100, shrink: 0, align: 1})
+    vb.add(actions, {basis: 32, shrink: 0, align: 3})
+
+    var p = new SCM()
+    p.tree = tv
+    p.msg = msg
+    p.branch = br
+    p.summary = sb
+    g_panel = p
+    return vb
+}

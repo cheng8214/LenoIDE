@@ -14,6 +14,7 @@ import "../app/input_box.leno" as inputbox
 import "../app/new_ui.leno" as newui
 import "../app/confirm.leno" as confirm
 import "../app/workspace.leno" as ws
+import "scm_panel.leno" as scm
 import strings
 import jsons
 use SDL3.Splitter
@@ -673,7 +674,7 @@ export func build_ui_list(IdeApp app): VBox {
 // 左栏外壳：两个页签（资源管理器 / UI 设计器）
 export func build_left_tabs(IdeApp app): TabControl {
     var tc = SDL3.createTabControl({
-        tabs: ["资源管理器", "UI 设计器"], active: 0, font_size: 11.5,
+        tabs: ["资源管理器", "UI 设计器", "源代码管理"], active: 0, font_size: 11.5,
         tab_radius: 0          // 方形页签（默认 8 是胶囊形，贴在左栏顶上看着别扭）
     })
     tc.setPageLayout(0, build_explorer(app))
@@ -688,8 +689,14 @@ export func build_left_tabs(IdeApp app): TabControl {
     var wrap = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
     wrap.add(sp, {grow: 1, shrink: 1, align: 3})
     tc.setPageLayout(1, wrap)
-    // 切到「UI 设计器」页时重扫 .ui（app_actions 不能反向 import explorer，避免成环）
-    tc.on_change(func(int idx) { if idx == 1 { refresh_ui_list(app) } })
+    // 源代码管理页：分支 + 变更文件树 + 提交框（2026-12-15）
+    tc.setPageLayout(2, scm.build_scm(app))
+    // 切页时刷新：UI 设计器页重扫 .ui，源代码管理页重跑 git status
+    // （app_actions 不能反向 import explorer，避免成环）
+    tc.on_change(func(int idx) {
+        if idx == 1 { refresh_ui_list(app) }
+        eif idx == 2 { scm.refresh(app) }
+    })
     app.leftTabs = tc
     return tc
 }

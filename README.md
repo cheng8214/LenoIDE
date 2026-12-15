@@ -458,6 +458,11 @@ LenoIDE 不是通用编辑器，"打开文件夹"太松：工程该带的信息�
 - 点图片（png/jpg/gif/bmp/ico/webp）在标签里**预览**（小图按原始尺寸居中，不放大糊图）；
   其它二进制（exe/dll/zip/pdf/字体/音视频…）显示「二进制文件」说明页，不再把乱码塞进编辑器；
   这两类标签不能保存/运行
+- **终端 PTY + ANSI**（2026-12-15）：交互式进程优先用 `_pty_open`（框架层 ConPTY，Windows 动态加载
+  kernel32 API；无控制台环境/老系统返回 -1 自动降级到 `_spawn_pipe` 双向管道）。子进程看到真终端 ⇒
+  ANSI 颜色 / 全屏 TUI 正常。终端写文本前用 `strip_ansi` 剥掉 CSI/OSC 控制序列（`\x1b[31m` 之类不再
+  显示成乱码）；颜色本身暂不还原（Edit 的 HiSpan 不能隐藏字符，需专用终端控件，见 ROADMAP）。
+  `_pty_open` 在 `src/module/sys/sys.c`，读写/存活/杀进程完全复用 `_pipe_*` / `_kill`，自测 `LenoSys/test/test_pty.leno`
 - `Ctrl+N` / `Ctrl+O`：新建 / 打开工程（与菜单一致）
 - `文件 → 清理缓存`：删掉工程下 `.lenocache` / `.lenocache_lsp`
 - `文件 → 工程属性`：工程名 / 工程路径 / 运行环境
@@ -513,6 +518,12 @@ LenoIDE 不是通用编辑器，"打开文件夹"太松：工程该带的信息�
 - `TreeView.set_placeholder`：运行时改空态提示（控件树的空态 / 侧边预览都靠它）
 - `Edit(color_swatches: true)`：颜色字面量彩色底 + 点击弹 SV/色相拾色器，拖动写回十六进制
   （默认关；`set_color_swatches(bool)` 可运行时开关）
+- **列块 / 矩形选择**（2026-12-15，框架 `sdl_edit.leno`）：多行模式下 `Alt` + 左键拖动选一个矩形，
+  逐行按同一列区间高亮；输入字符 / 退格 / Delete / Ctrl+C 对该矩形内每一行同时生效（退格在零宽列块下
+  = 多光标退格，每行删光标左边一个字符）。编程式 API：`begin_block/update_block/finish_block/
+  clear_block/is_block_selecting/get_block_text/block_input/block_delete`。
+  为什么独立字段：原选区是全文单段绝对下标，表达不了"每行各自一段、列相同"，混用会让撤销/复制/渲染全错位；
+  做成独立 overlay 后 `blockSel=false` 时老代码逐字节不变（回归 `test_edit_enh/deco/hi_state` 全过）。
 - `TitleBar(title_align: "center")`：标题按**整个窗口**居中（有嵌入式菜单时不再偏右）
 - `TitleBar` 无边框窗口自动补 **DWM 阴影**（Windows；和系统里其它窗口一样有黑色投影）
 - Splitter 比例按当前尺寸夹取（修复被占位尺寸钳位的问题）

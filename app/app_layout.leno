@@ -20,6 +20,7 @@ import "../ui/toolbox.leno" as toolbox
 import "../ui/editor.leno" as editor
 import "../ui/console.leno" as console
 import "../ui/side_panel.leno" as side
+import "../ui/scm_panel.leno" as scm
 import "../ui/status_bar.leno" as statusbar
 import "../ui/theme.leno" as th
 
@@ -91,6 +92,11 @@ export func build(IdeApp app) {
     app.refsTree.on_click(func(int id) { act.open_ref(app, id) })
     // 大纲页点符号 ⇒ 打开文件并定位到行（side_panel 只负责显示）
     side.on_outline_click(func(IdeApp a, Dict d) { act.open_outline(a, d) })
+    // 源代码管理面板：根路径 / 点文件跳转 / 暂存 / 提交 都由 app_actions 提供（避免 scm 反向 import 成环）
+    scm.on_root(func(IdeApp a): string { return act.project_root() })
+    scm.on_open(func(IdeApp a, string p) { act.open_path(a, p) })
+    scm.on_stage(func(IdeApp a, string p, bool stage) { act.scm_stage(a, p, stage) })
+    scm.on_commit(func(IdeApp a, string msg) { act.scm_commit(a, msg) })
     // 编辑器右键菜单里的 LSP 动作
     editor.on_editor_ctx(func(IdeApp a, string id) {
         if id == "lsp_def" { act.goto_definition(a) }

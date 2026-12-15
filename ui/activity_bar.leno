@@ -3,10 +3,11 @@
 // 完全用框架已有能力：Button 的 image_path + image_tint 画图标，
 // select_bar_w 画左侧选中指示条；不需要任何新控件或自绘。
 import "SDL3" as SDL3
-use SDL3.(VBox, Button)
+use SDL3.(VBox, Button, TabControl)
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
+import "scm_panel.leno" as scm
 import "theme.leno" as th
 
 func abtn(string icon, string tip): Button {
@@ -43,6 +44,12 @@ export func build_activity(IdeApp app): VBox {
             for app.activity.len() to k { app.activity[k].set_selected(false) }
             b.set_selected(true)
             if idx == 1 { act.search_project(app) }   // 搜索：打开「在工程中查找」
+            eif idx == 2 {
+                // 源代码管理：切到左栏第 3 页并刷新 git 状态
+                if app.leftTabs is TabControl => lt { lt.set_active(2) }
+                app.outer.set_first_visible(true)
+                scm.refresh(app)
+            }
             else { app.set_status(tip) }
         })
         app.activity.add(b)

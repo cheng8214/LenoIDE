@@ -531,6 +531,77 @@ export func request_signature_help(IdeApp app, string path, int line, int col,
     send_json(m)
 }
 
+// ==================== 语义重命名 / 代码修复 / 文档符号（★ 2026-12-15）====================
+// 服务端 lsp_protocol.c 早已 advertise 这三项（renameProvider / codeActionProvider /
+// documentSymbolProvider），此前客户端一个都没接。三项都是"用户主动触发、低频"，
+// 沿用一请求一回调模式，不 mark_busy（不与补全/诊断抢队列）。
+//
+// ★ 关于 rename 的覆盖面：服务端 lsp_handle_rename 只查「当前 doc + 已打开 doc」
+//   （lsp_references.c），未打开的工程文件不在索引里 ⇒ LSP 版覆盖面**小于**文本版
+//   （app/refactor.leno 扫全工程）。所以 LSP 版做成独立命令，F2 仍走文本版，两者并存。
+int g_renameId = -1
+var g_renameCb = func(Dict changes) { }
+int g_caId = -1
+var g_caCb = func(Array[Dict] actions) { }
+int g_symId = -1
+var g_symCb = func(Array[Dict] symbols) { }
+
+// result = WorkspaceEdit{ changes: {uri: [TextEdit{range,newText}]} }
+export func request_rename(IdeApp app, string path, int line, int col, string newName,
+                           func(Dict):void cb) {
+    if path == "" or not is_leno_doc(path) or not available() { return }
+    if not ensure_session(app, path) { return }
+    sync_open_docs(app)              // 服务端按已打开文档建索引，不同步就只查得到当前文件
+    g_reqId = g_reqId + 1
+    g_renameId = g_reqId
+    g_renameCb = cb
+    Dict m = {
+        "jsonrpc": "2.0", "id": g_renameId, "method": "textDocument/rename",
+        "params": {
+            "textDocument": {"uri": to_uri(path)},
+            "position": {"line": line, "character": col},
+            "newName": newName
+        }
+    }
+    send_json(m)
+}
+
+// result = CodeAction[]，每项 {title, kind:"quickfix", edit:{changes:{uri:[TextEdit]}}}
+export func request_code_action(IdeApp app, string path, int line, int col,
+                                func(Array[Dict]):void cb) {
+    if path == "" or not is_leno_doc(path) or not available() { return }
+    if not ensure_session(app, path) { return }
+    ensure_doc(app, path, false)
+    g_reqId = g_reqId + 1
+    g_caId = g_reqId
+    g_caCb = cb
+    Dict m = {
+        "jsonrpc": "2.0", "id": g_caId, "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": {"uri": to_uri(path)},
+            "range": {"start": {"line": line, "character": col},
+                      "end": {"line": line, "character": col}},
+            "context": {"diagnostics": []}
+        }
+    }
+    send_json(m)
+}
+
+// result = DocumentSymbol[]（树形，含 children；跳转用 selectionRange.start）
+export func request_document_symbol(IdeApp app, string path, func(Array[Dict]):void cb) {
+    if path == "" or not is_leno_doc(path) or not available() { return }
+    if not ensure_session(app, path) { return }
+    ensure_doc(app, path, false)
+    g_reqId = g_reqId + 1
+    g_symId = g_reqId
+    g_symCb = cb
+    Dict m = {
+        "jsonrpc": "2.0", "id": g_symId, "method": "textDocument/documentSymbol",
+        "params": {"textDocument": {"uri": to_uri(path)}}
+    }
+    send_json(m)
+}
+
 func handle_frame(string f): bool {
     // ① 补全响应：带我们发的 id 才认（publishDiagnostics 是通知、没有 id）
     if g_compId > 0 and strings.has(f, "\"id\"") {
@@ -649,6 +720,67 @@ func handle_frame(string f): bool {
             }
         }
     }
+    // ⑥ 语义重命名响应：result = WorkspaceEdit{changes:{uri:[TextEdit]}}
+    if g_renameId > 0 and strings.has(f, "\"id\"") {
+        var rj = null
+        try { rj = jsons.decode(f) } catch e { return false }
+        if rj is Dict {
+            Dict rd = rj as Dict
+            if _int(rd.get("id", -1)) == g_renameId {
+                Dict changes = {}
+                var res = rd.get("result", null)
+                if res is Dict {
+                    var ch = (res as Dict).get("changes", null)
+                    if ch is Dict { changes = ch as Dict }
+                }
+                g_renameId = -1
+                var cb = g_renameCb
+                g_renameCb = func(Dict c2) { }
+                cb(changes)
+                return false
+            }
+        }
+    }
+    // ⑦ 代码修复响应：result = CodeAction[]（每项带 edit.changes）
+    if g_caId > 0 and strings.has(f, "\"id\"") {
+        var aj = null
+        try { aj = jsons.decode(f) } catch e { return false }
+        if aj is Dict {
+            Dict ad = aj as Dict
+            if _int(ad.get("id", -1)) == g_caId {
+                Array[Dict] actions = []
+                var res = ad.get("result", null)
+                if res is Array {
+                    for res to it4 { if it4 is Dict { actions.add(it4 as Dict) } }
+                }
+                g_caId = -1
+                var cb = g_caCb
+                g_caCb = func(Array[Dict] a2) { }
+                cb(actions)
+                return false
+            }
+        }
+    }
+    // ⑧ 文档符号响应：result = DocumentSymbol[]（树形，含 children）
+    if g_symId > 0 and strings.has(f, "\"id\"") {
+        var sj = null
+        try { sj = jsons.decode(f) } catch e { return false }
+        if sj is Dict {
+            Dict sd = sj as Dict
+            if _int(sd.get("id", -1)) == g_symId {
+                Array[Dict] symbols = []
+                var res = sd.get("result", null)
+                if res is Array {
+                    for res to it5 { if it5 is Dict { symbols.add(it5 as Dict) } }
+                }
+                g_symId = -1
+                var cb = g_symCb
+                g_symCb = func(Array[Dict] s2) { }
+                cb(symbols)
+                return false
+            }
+        }
+    }
     if not strings.has(f, "publishDiagnostics") { return false }
     // 非 .leno 的文档不收诊断（即便服务端主动 publish 也不落到 toml / .ui 上）
     if not is_leno_doc(g_docPath) { return false }
@@ -746,6 +878,9 @@ func stop_session() {
     g_hoverId = -1
     g_sigId = -1
     g_sigCb = func(Array[Dict] s2, int a2) { }
+    g_renameId = -1
+    g_caId = -1
+    g_symId = -1
 }
 
 func pump_loop(IdeApp app) {

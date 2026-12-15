@@ -9,3 +9,5 @@ license = "Apache-2.0"
 LenoSDL3 = ">=0.1.0"
 # 目录变化监控（自动刷新资源管理器）
 LenoFS = ">=0.2.0"
+# 源代码管理（status/diff/log/add/commit；2026-12-15 接入 SCM 面板）
+LenoGit = ">=0.1.0"

@@ -41,9 +41,10 @@
 
 ## 排后（使用频率低）
 
-- [ ] LSP 重命名（服务端支持 `textDocument/rename`，需输入浮层 + WorkspaceEdit 应用）
-- [ ] 签名帮助（服务端支持，需跟随光标的提示 UI）
-- [ ] 格式化 / Code Action（服务端暂无 `textDocument/formatting`；Code Action 有接口未接）
+- [x] LSP 语义重命名（2026-12-15）：`Ctrl+Shift+R` 走 `textDocument/rename` + WorkspaceEdit 应用（UTF-16→码点换算、从后往前、同步已打开标签）。F2 文本版保留（覆盖面更大：服务端只索引已打开文档）
+- [x] 签名帮助（服务端支持，已接入随光标提示；2026-12-08）
+- [x] Code Action（2026-12-15）：问题树右键「快速修复」走 `textDocument/codeAction`，当前服务端提供 quickfix「补 default 分支」。文档符号 `textDocument/documentSymbol` 也接了（编辑 →「列出符号」）；格式化仍走应用侧 `refactor.format_doc`（服务端无 formatting）
+- [ ] 格式化改走服务端（需 LSP `textDocument/formatting`）
 
 ## P2 设计器 / 面板
 
@@ -58,15 +59,58 @@
 - [x] 新建浮层入口：UI 设计器「+ 浮层」/ 文件菜单，自动生成 overlay .ui（2026-12-08）
 - [ ] 设计器 v2：缩放 / 容器拖动 / 控件库拖放 / 运行预览
 - [ ] AI 助手面板
-- [ ] 活动栏剩余入口：搜索 / Git / 调试 / 扩展
+- [x] 活动栏 Git 入口（2026-12-15）：见下「Git 源代码管理」
+- [ ] 活动栏剩余入口：调试 / 扩展（搜索已接）
 
 ## P3 调试 / 协作
 
 - [ ] 调试 DAP：断点、单步、变量、调用栈
-- [ ] Git 源代码管理
+- [x] Git 源代码管理（2026-12-15）：新建 LenoGit 模块（`status/diff/log/add/commit`，纯 Leno 调 git，零原生库）+ 左栏「源代码管理」页（分支 + 变更树 + 提交框）。未打开文件的 diff 查看、逐行 stage 待做
 
 ## 其他体验
 
-- [ ] 真 PTY 终端（ANSI / 全屏 TUI / shell 集成；当前是 `cmd /c` 包装）
-- [ ] 深色主题 / 主题切换
-- [ ] 多光标、列选择
+- [x] 真 PTY 终端（2026-12-15）：框架层 `_pty_open`（Windows ConPTY 动态加载；无控制台环境降级到管道）。ANSI 控制码已剥离（不乱码）；**ANSI 彩色还原 / 全屏 TUI 的可见渲染待做**（需专用终端控件：HiSpan 不能隐藏字符）
+- [ ] 深色主题 / 主题切换（框架已有 darkTheme()/lightTheme()/applyThemeAll()，IDE 侧 ui/theme.leno 颜色写死，待接）
+- [x] 多光标、列选择（2026-12-15）：框架 `sdl_edit.leno` 列块（矩形）选择——Alt+拖动 + 多行同时输入/退格/删/复制 + 编程式 API；离散多光标的独立编辑 API 待做
+
+---
+
+## 本次补齐的局限与未做（2026-12-15）
+
+四块能力（Git / LSP 三项 / 列块选择 / PTY）已落地并通过验证，但都有明确边界，逐条记在这里避免日后当成"已完整"。
+
+### 1. 终端 PTY（`src/module/sys/sys.c` 的 `_pty_open`）
+
+- **本机沙箱无法验证 PTY 成功路径**：独立 C 探针证实该环境 `AllocConsole()` 都失败，ConPTY 子进程一律退出码 5（ACCESS_DENIED），普通 CreateProcess 同程序退出码 0 ⇒ 环境问题非代码问题。已加检测：子进程异常退出即返回 -1 降级到管道。**真实桌面环境（有控制台）预期可用，但未实测确认。**
+- **ANSI 彩色 / 全屏 TUI 的可见渲染未做**：`strip_ansi` 只把控制码剥掉（不乱码），颜色不还原；Edit 的 `HiSpan` 只能给已有字符上色、不能隐藏字符 ⇒ 要还原颜色/支持光标寻址（vim/htop）需专用终端控件。
+- **POSIX 分支目前返回 -1**：本机无 Linux 构建环境，不写未验证代码。`_pty_open` 入口跨平台一致，Linux 实际实现待有环境时补并跑断言。
+- `strip_ansi` 不处理"跨管道块的半截 CSI 序列"（连续读到的块被切开时），概率低但存在。
+
+### 2. Git 源代码管理
+
+- **diff 只做了 API 没做 UI**：`LenoGit.diff()` 模块层可用，IDE 的 SCM 面板没接"点文件看 diff"；逐行 stage / unstage 也未做（目前只有"暂存全部" + 主按钮提交）。
+- 提交消息走 stdin（`git commit -F -`）避开 cmd 引号问题；没有 amend / stash / push / pull。
+- 只认系统 PATH 里的 `git`，不在 PATH 时面板显示降级提示。
+
+### 3. LSP 三项能力
+
+- **语义重命名覆盖不到未打开的文件**：服务端 `lsp_handle_rename` 只索引「当前 + 已打开」文档，所以 F2 文本版（扫全工程）保留 —— 两者并存，不是替代。
+- **Code Action 只有一种 quickfix**：服务端目前仅提供「补 default 分支」（针对 `WARN_SWITCH_NOT_EXHAUSTIVE`），无灯泡内联提示，只能从问题树右键进。
+- **文档符号只覆盖当前文件**：`documentSymbol` 是单文档的，与现有「大纲」页的全工程索引口径不同，所以首版用「编辑 → 列出符号」写日志页呈现（带行号 + Ctrl+G 跳转），没做成常驻符号树；要做可在右侧大纲页加"仅当前文件(LSP)"切换。
+- **服务端无 `textDocument/formatting`**：格式化仍走应用侧 `refactor.format_doc`。
+- 定义的"全工程引用/诊断"仍待做：LSP 只同步已打开文档；项目级文本索引只用于大纲/搜索/文本版重命名。
+
+### 4. 列块（矩形）选择
+
+- **离散多光标未做**：当前"多光标"是列块形态（每行同一列区间），不支持任意位置的多个独立光标各自编辑。
+- 零宽列块 + 退格的语义是"每行删光标左边一个字符"，不是标准多光标每点独立移动。
+- 列块编辑的撤销与单光标共用 undo 栈（`save_undo`），连续多行列编辑合并为一次撤销，粒度较粗。
+
+### 5. 仍未做（原路线图，本次未触及）
+
+- 深色主题 / 主题切换（框架已支持 `darkTheme()`，IDE 侧 `ui/theme.leno` 颜色写死未接）
+- 调试 DAP（断点 / 单步 / 变量 / 调用栈）、活动栏调试与扩展入口
+- `.ui on` ↔ `w.bind` 静态校验（编译期报错或 LSP 双向对账）
+- 设计器 v2（缩放 / 容器拖动 / 控件库拖放 / 运行预览）、AI 助手面板
+- 控件树 v2 的跨文件挂载 / 双向同步
+- 多工程 workspace、Linux 打包目标

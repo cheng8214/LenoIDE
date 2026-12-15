@@ -4,6 +4,8 @@ import "SDL3" as SDL3
 use SDL3.(HiSpan, Color, CompletionItem, MenuBar)
 import "FS" as fs
 use fs.Watcher
+import "Git" as git
+import "../ui/scm_panel.leno" as scm
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "new_project.leno" as newproj
@@ -13,6 +15,7 @@ import "confirm.leno" as confirm
 import "project_props.leno" as props
 import "../ui/editor.leno" as editor
 import "refactor.leno" as refactor
+import "input_box.leno" as inputbox
 import "../data/tree.leno" as tree
 import "find.leno" as find
 import "../lsp/client.leno" as lsp
@@ -456,6 +459,15 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "debug" { app.set_status("调试：DAP 下一阶段接入"); return }
     if id == "save" { save(app); return }
     if id == "rename_symbol" { refactor.rename_symbol(app, g_projectRoot); return }
+    if id == "lsp_rename" { lsp_rename_symbol(app); return }
+    if id == "lsp_fix" {
+        if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+        string p0 = editor.active_path(app)
+        if p0 == "" or not is_leno_file(p0) { app.set_status("只有 .leno 文件支持快速修复"); return }
+        lsp_quick_fix(app, p0, app.editor.get_cursor_line(), app.editor.get_cursor_col())
+        return
+    }
+    if id == "lsp_symbols" { lsp_list_symbols(app); return }
     if id == "format_doc" { refactor.format_doc(app); return }
     if id == "find" { find.show_find(app); return }
     if id == "find_next" { find.do_find_next(app); return }
@@ -1079,6 +1091,7 @@ func run_drain(IdeApp app) {
         buf = if buf.len() > 1 then buf.slice(0, buf.len() - 2) else ""
     }
     string text = buf.replace("\r\n", "\n")
+    text = strip_ansi(text)          // 2026-12-15：剥离 ANSI 控制码，避免彩色程序输出乱码
     if text == "" { return }
     g_runAll = g_runAll + text
     if g_runAll.len() > 20000 { g_runAll = g_runAll.slice(g_runAll.len() - 15000, g_runAll.len() - 1) }
@@ -1185,7 +1198,7 @@ func start_run(IdeApp app, string path) {
                + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
     files.write(g_runBat, bat)
 
-    int h = _spawn_pipe("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    int h = spawn_interactive("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
     if h <= 0 {
         g_termHist = g_termHist + "[运行失败] 无法启动进程\n"
         term_refresh(app)
@@ -1410,6 +1423,51 @@ export func term_cwd_set(IdeApp app, string dir) {
     term_refresh(app)
 }
 
+// 剥离 ANSI/VT 控制序列（CSI / OSC），让彩色程序的输出不把 \x1b[31m 之类原样显示成乱码。
+// ★ 2026-12-15：为什么在应用层做 —— Edit 是纯文本控件，highlighter(HiSpan) 只能给已有字符上色、
+//   不能隐藏字符 ⇒ 转义码必须由应用在写入终端**之前**剥掉，否则满屏 `←[31m`。
+//   颜色本身暂不还原（那需要专门的终端控件/分段文本），这里先保证"干净可读"。
+//   CSI(ESC [)：参数字符都 < '@'，终止字符在 '@'..'~'（m/H/J/K 等）。
+//   OSC(ESC ])：到 BEL(0x07) 结束（标题栏/超链接序列）。
+// 交互式进程拉起：优先 ConPTY（ANSI/TUI 正常），平台不支持时降级到双向管道。
+// ★ 2026-12-15：两种句柄口径完全一致（都是 _pipe_read/_pipe_write/_pipe_alive/_kill），
+//   对 run_drain / run_finish / term_exec 透明 ⇒ 一处 helper 就能让整个终端升级。
+//   PTY 下程序看到的是真终端（有控制台），ANSI 颜色/全屏 TUI 正常；降级路径行为与从前一致。
+func spawn_interactive(string exe, string args): int {
+    int h = _pty_open(exe, args, 120, 32)
+    if h > 0 { return h }
+    return _spawn_pipe(exe, args)
+}
+
+func strip_ansi(string s): string {
+    int n = s.len()
+    if n == 0 { return "" }
+    string out = ""
+    int i = 0
+    while i < n {
+        string c = s[i]
+        if c != "\x1b" { out = out + c; i = i + 1; continue }
+        i = i + 1
+        if i >= n { break }
+        string kind = s[i]
+        if kind == "[" {
+            // CSI：跳过参数，吃掉终止符
+            i = i + 1
+            while i < n and s[i] < "@" { i = i + 1 }
+            if i < n { i = i + 1 }
+        } eif kind == "]" {
+            // OSC：跳到 BEL（或字符串尾）
+            i = i + 1
+            while i < n and s[i] != "\x07" { i = i + 1 }
+            if i < n { i = i + 1 }
+        } else {
+            // 其它单字节转义（ESC c / ESC 7 等）：吃掉这一个
+            i = i + 1
+        }
+    }
+    return out
+}
+
 // 往历史追加一行「提示符 + 命令」
 func term_echo_cmd(IdeApp app, string cmd) {
     g_termHist = g_termHist + term_prompt(app) + cmd + "\n"
@@ -1558,7 +1616,7 @@ func term_exec(IdeApp app, string line) {
                + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
     files.write(g_runBat, bat)
 
-    int h = _spawn_pipe("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    int h = spawn_interactive("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
     if h <= 0 {
         g_termHist = g_termHist + "[无法启动命令]\n"
         term_refresh(app)
@@ -2401,4 +2459,338 @@ export func reset_layout(IdeApp app) {
     app.inner.set_second_visible(app.showInspector)
     sync_menu_checks(app)
     app.set_status("布局已重置")
+}
+
+// ==================== 源代码管理动作（2026-12-15）====================
+// LenoGit 门面把 git 输出解析好了，这里只负责：跑命令 → 写日志 → 刷新 SCM 面板。
+// 失败不弹框打断：结果（含 git 的 stderr）进「日志」页，状态栏给一句提示。
+
+// 暂存。path=="" ⇒ 暂存全部（git add -A）；否则暂存指定文件。
+// 2026-12-15 首版只做"暂存"，取消暂存（git restore --staged）留给后续。
+export func scm_stage(IdeApp app, string path, bool stage) {
+    string root = project_root()
+    if root == "" { app.set_status("没有打开的工程"); return }
+    Array[string] paths = []
+    if path != "" { paths.add(path) }
+    var r = git.add(root, paths)
+    if r.ok {
+        log_write(app, "已暂存：" + (if path == "" then "全部改动" else path))
+        app.set_status("已暂存 " + (if path == "" then "全部改动" else path))
+    } else {
+        log_write(app, "暂存失败：" + r.out.trim())
+        app.set_status("暂存失败（详见日志）")
+    }
+    scm.refresh(app)
+}
+
+// 提交已暂存的更改。消息为空时 git 会拒绝（带中文提示），直接把错误写日志。
+export func scm_commit(IdeApp app, string message) {
+    string root = project_root()
+    if root == "" { app.set_status("没有打开的工程"); return }
+    var r = git.commit(root, message)
+    if r.ok {
+        log_write(app, "提交成功：" + r.out.trim())
+        app.set_status("提交完成")
+    } else {
+        log_write(app, "提交失败：" + r.out.trim())
+        app.set_status("提交失败（详见日志）")
+    }
+    scm.refresh(app)
+}
+
+// ==================== LSP 语义重命名 / 代码修复 / 文档符号（2026-12-15）====================
+// 服务端早已实现这三项，客户端 lsp/client.leno 也接好了响应，这里做应用与 UI 入口。
+// ★ 为什么 LSP 重命名是"新增命令"而非替换 F2：服务端 rename 只索引「当前 + 已打开」文档，
+//   未打开的工程文件查不到；F2 文本版扫全工程覆盖面更大 ⇒ 两者并存，各取所长。
+
+// LSP 的 position.character 是 UTF-16 码元下标，Leno 字符串按 Unicode 字符计。
+// 把"第 u16col 个 UTF-16 码元"换算成"Leno 字符下标"：BMP 字符占 1 码元，增补平面（emoji 等）占 2。
+// Leno 源码标识符基本是 ASCII/中文（都在 BMP）⇒ 通常一一对应；这里仍做通用换算以绝后患。
+func lsp_u16_to_char(string line, int u16col): int {
+    if u16col <= 0 { return 0 }
+    int n = line.len()
+    int units = 0
+    int ci = 0
+    while ci < n and units < u16col {
+        string ch = line.take(ci, 1)
+        // UTF-8 编码 4 字节 = 增补平面码点 = 2 个 UTF-16 码元；其余（含中文 BMP）= 1
+        int wide = if strings.byte_len(ch) >= 4 then 2 else 1
+        units = units + wide
+        ci = ci + 1
+    }
+    return ci
+}
+
+// 从文本里取"光标所在的完整标识符"（LSP 版重命名要知道旧名做校验，虽然替换由服务端 range 完成）
+func lsp_word_at(string line, int col): string {
+    int n = line.len()
+    if col > n { col = n }
+    int s = col
+    while s > 0 {
+        string c = line.take(s - 1, 1)
+        if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "_") { break }
+        s = s - 1
+    }
+    int e = col
+    while e < n {
+        string c2 = line.take(e, 1)
+        if not (c2 >= "a" and c2 <= "z" or c2 >= "A" and c2 <= "Z" or c2 >= "0" and c2 <= "9" or c2 == "_") { break }
+        e = e + 1
+    }
+    return line.take(s, e - s)
+}
+
+func lsp_valid_name(string s): bool {
+    if s.len() == 0 { return false }
+    string c0 = s.take(0, 1)
+    if not (c0 >= "a" and c0 <= "z" or c0 >= "A" and c0 <= "Z" or c0 == "_") { return false }
+    for s to c {
+        if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "_") { return false }
+    }
+    return true
+}
+
+// 按 path 找已打开的文本标签下标（与 refactor._open_tab 同口径，-1=未打开）
+func lsp_tab_of(IdeApp app, string path): int {
+    string want = dirs.abspath(path).replace("\\", "/").to_lower()
+    for app.tabPaths.len() to i {
+        if i < app.tabText.len() and not app.tabText[i] { continue }
+        if dirs.abspath(app.tabPaths[i]).replace("\\", "/").to_lower() == want { return i }
+    }
+    return -1
+}
+
+// 应用一个文件的 TextEdit 数组（每项 {range:{start,end},newText}）。
+// raw 内部统一用 \n；返回改后的文本。同文件的编辑从后往前应用，避免前面的偏移影响后面。
+func lsp_edit_line(Dict ed): int {
+    var rg = ed.get("range", null)
+    if not (rg is Dict) { return -1 }
+    var st = (rg as Dict).get("start", null)
+    if not (st is Dict) { return -1 }
+    return _int((st as Dict).get("line", -1))
+}
+
+func lsp_edit_col(Dict ed): int {
+    var rg = ed.get("range", null)
+    if not (rg is Dict) { return 0 }
+    var st = (rg as Dict).get("start", null)
+    if not (st is Dict) { return 0 }
+    return _int((st as Dict).get("character", 0))
+}
+
+func lsp_apply_edits(string raw, Array[Dict] edits): string {
+    if edits.len() == 0 { return raw }
+    Array[string] lines = strings.split(raw, "\n")
+    // 按下标（line, character）降序排，从后往前应用，避免前面的替换改变后面的偏移。
+    // edits 数量少（重命名/quickfix 通常个位数），冒泡即可。
+    Array[int] order = []
+    for edits.len() to k { order.add(k) }
+    for order.len() to i {
+        for order.len() to j {
+            if i >= j { continue }
+            Dict ei = edits[order[i]]
+            Dict ej = edits[order[j]]
+            bool later = lsp_edit_line(ei) > lsp_edit_line(ej)
+                or (lsp_edit_line(ei) == lsp_edit_line(ej) and lsp_edit_col(ei) > lsp_edit_col(ej))
+            if later {
+                int t = order[i]; order[i] = order[j]; order[j] = t
+            }
+        }
+    }
+    for order to oi {
+        Dict ed = edits[oi]
+        var rg = ed.get("range", null)
+        if not (rg is Dict) { continue }
+        Dict r = rg as Dict
+        var st = r.get("start", null), en = r.get("end", null)
+        if not (st is Dict) or not (en is Dict) { continue }
+        int ln = _int((st as Dict).get("line", -1))
+        if ln < 0 or ln >= lines.len() { continue }
+        string l = lines[ln]
+        int cs = lsp_u16_to_char(l, _int((st as Dict).get("character", 0)))
+        int ce = lsp_u16_to_char(l, _int((en as Dict).get("character", 0)))
+        if cs > l.len() { cs = l.len() }
+        if ce < cs { ce = cs }
+        if ce > l.len() { ce = l.len() }
+        string newText = _str(ed.get("newText", ""))
+        lines[ln] = l.take(0, cs) + newText + l.take(ce, l.len() - ce)
+    }
+    string out = ""
+    for lines.len() to i {
+        if i > 0 { out = out + "\n" }
+        out = out + lines[i]
+    }
+    return out
+}
+
+// 把 WorkspaceEdit.changes（{uri:[TextEdit]}）落到磁盘与已打开标签。
+// 返回改动的（文件数, 编辑数）。已打开标签走 set_text + save_tab_now（保留行尾、清脏）。
+func lsp_apply_changes(IdeApp app, Dict changes, Array[int] stat): int {
+    int filesChanged = 0
+    // Leno 的 `for dict to k` 遍历的是 key，取值要用 d[k]
+    for changes to key {
+        string uri = _str(key)
+        string path = lsp.uri_to_path(uri)
+        if path == "" { continue }
+        var ed = changes[key]
+        if not (ed is Array) { continue }
+        Array[Dict] edits = []
+        for ed to e { if e is Dict { edits.add(e as Dict) } }
+        if edits.len() == 0 { continue }
+        int ti = lsp_tab_of(app, path)
+        string raw = ""
+        bool crlf = false
+        if ti >= 0 {
+            raw = app.editors[ti].get_text()
+            if ti < app.tabCrlf.len() { crlf = app.tabCrlf[ti] }
+        } else {
+            try {
+                raw = files.read(path).replace("\r\n", "\n")
+                crlf = false
+            } catch e { continue }
+        }
+        string out = lsp_apply_edits(raw, edits)
+        if out == raw { continue }
+        if ti >= 0 {
+            app.editors[ti].set_text(out)
+            save_tab_now(app, ti)          // 内部按 tabCrlf 还原行尾 + mark_saved
+        } else {
+            string disk = out
+            if crlf { disk = out.replace("\n", "\r\n") }
+            try { files.write(path, disk) } catch e { continue }
+        }
+        filesChanged = filesChanged + 1
+        stat[0] = stat[0] + edits.len()
+    }
+    return filesChanged
+}
+
+// F2 旁边的"LSP 语义重命名"：光标处取词 → 输新名 → 服务端算 WorkspaceEdit → 应用。
+export func lsp_rename_symbol(IdeApp app) {
+    if not editor.is_text_tab(app) { app.set_status("当前不是文本标签"); return }
+    string path = editor.active_path(app)
+    if path == "" or not is_leno_file(path) { app.set_status("当前文件不支持语义重命名"); return }
+    if not lsp.available() { app.set_status("语言服务不可用，请用 F2 文本重命名"); return }
+    string line = app.editor.get_line(app.editor.get_cursor_line())
+    int col = app.editor.get_cursor_col()
+    string old = lsp_word_at(line, col)
+    if old == "" { app.set_status("光标处没有可重命名的符号"); return }
+    inputbox.ask(app, "语义重命名：" + old, old, func(string repl) {
+        string r = strings.trim(repl)
+        if r == old or not lsp_valid_name(r) { app.set_status("新名字非法或与旧名相同"); return }
+        lsp.request_rename(app, path, app.editor.get_cursor_line(), col, r, func(Dict changes) {
+            if changes.len() == 0 { app.set_status("没有找到可重命名的引用"); return }
+            Array[int] stat = [0]
+            int nf = lsp_apply_changes(app, changes, stat)
+            side.refresh_outline(app, project_root(), path)
+            app.set_status("语义重命名 " + old + " → " + r + "（" + _str(stat[0]) + " 处 / " + _str(nf) + " 文件）")
+        })
+    })
+}
+
+// 代码修复：对某条诊断（由问题树右键传入 path/line/col）取 quickfix，套用第一个动作的 edit。
+export func lsp_quick_fix(IdeApp app, string path, int line, int col) {
+    if path == "" or not is_leno_file(path) { return }
+    lsp.request_code_action(app, path, line, col, func(Array[Dict] acts) {
+        if acts.len() == 0 { app.set_status("没有可用的代码修复"); return }
+        Dict first = acts[0]
+        var eg = first.get("edit", null)
+        if not (eg is Dict) { app.set_status("该修复无自动编辑"); return }
+        var ch = (eg as Dict).get("changes", null)
+        if not (ch is Dict) { app.set_status("该修复无自动编辑"); return }
+        Array[int] stat = [0]
+        lsp_apply_changes(app, ch as Dict, stat)
+        app.set_status("已应用修复：" + _str(first.get("title", "")))
+        if is_leno_file(path) { lsp.check(app, path, true) }
+    })
+}
+
+// 文档符号：返回当前文件的符号树供 UI（大纲/跳转）显示；这里展开成扁平 {name, kind, line}。
+// 递归 children；跳转行取 selectionRange.start.line（比 range.start 精确）。
+func lsp_flatten_symbols(Array[Dict] syms, int depth, Array[Dict] out) {
+    for syms to s {
+        string nm = _str(s.get("name", ""))
+        int kind = _int(s.get("kind", 0))
+        int line = 0
+        var sr = s.get("selectionRange", null)
+        if sr is Dict {
+            var st = (sr as Dict).get("start", null)
+            if st is Dict { line = _int((st as Dict).get("line", 0)) }
+        }
+        out.add({name: nm, kind: kind, line: line, depth: depth})
+        var kids = s.get("children", null)
+        if kids is Array {
+            Array[Dict] childDicts = []
+            for kids to k { if k is Dict { childDicts.add(k as Dict) } }
+            lsp_flatten_symbols(childDicts, depth + 1, out)
+        }
+    }
+}
+
+export func lsp_document_symbols(IdeApp app, string path, func(Array[Dict]):void cb) {
+    if path == "" or not is_leno_file(path) { cb([]); return }
+    lsp.request_document_symbol(app, path, func(Array[Dict] syms) {
+        Array[Dict] flat = []
+        lsp_flatten_symbols(syms, 0, flat)
+        cb(flat)
+    })
+}
+
+// 问题面板右键：诊断节点上取 path/line/col，重建一条"快速修复"菜单项。
+Dict g_problemCtx = {}
+
+export func problem_context(IdeApp app, int id) {
+    g_problemCtx = app.problemsTree.get_data(id)
+    var mb = app.problemsTree.get_context_menu()
+    if mb is SDL3.MenuBar => bar {
+        int h = app.problemsTree.get_context_handle()
+        bar.clearContextItems(h)
+        if _str(g_problemCtx.get("kind", "")) == "diag" {
+            bar.addContextItem(h, {"label": "快速修复 (LSP)", "id": "ctx_quickfix",
+                                   "image": th.icon_path("palette")})
+        }
+    }
+}
+
+export func problem_context_action(IdeApp app, string id) {
+    if id == "ctx_quickfix" {
+        string p0 = _str(g_problemCtx.get("path", ""))
+        int ln = _int(g_problemCtx.get("line", 0))
+        int col = _int(g_problemCtx.get("col", 0))
+        lsp_quick_fix(app, p0, ln, col)
+    }
+}
+
+// 文档符号命令：把当前文件的符号列表（LSP documentSymbol）写进日志页，带行号。
+// ★ 首版用日志页呈现而非常驻树：documentSymbol 只覆盖单文件，而现有「大纲」页是全工程索引，
+//   两者口径不同，直接替换会缩小大纲范围。日志列表零风险且立即可用（看行号 + Ctrl+G 跳转）。
+//   若后续要做常驻符号树，可在右侧「大纲」页加"仅当前文件(LSP)"切换，复用 lsp_document_symbols。
+func lsp_kind_name(int kind): string {
+    if kind == 12 { return "func" }
+    if kind == 6 { return "method" }
+    if kind == 23 { return "struct" }
+    if kind == 10 { return "enum" }
+    if kind == 8 { return "field" }
+    if kind == 13 { return "var" }
+    if kind == 14 { return "const" }
+    if kind == 5 { return "class" }
+    return "sym"
+}
+
+export func lsp_list_symbols(IdeApp app) {
+    if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
+    string p0 = editor.active_path(app)
+    if p0 == "" or not is_leno_file(p0) { app.set_status("只有 .leno 文件支持符号列表"); return }
+    lsp_document_symbols(app, p0, func(Array[Dict] syms) {
+        app.bottomTabs.set_active(1)      // 切到「日志」页
+        log_write(app, "== " + dirs.basename(p0) + " 的符号（" + _str(syms.len()) + "）==")
+        for syms to s {
+            string pad = ""
+            int depth = _int(s.get("depth", 0))
+            for depth to d { pad = pad + "  " }
+            log_write(app, pad + lsp_kind_name(_int(s.get("kind", 0)))
+                      + " " + _str(s.get("name", "")) + "   行 " + _str((_int(s.get("line", 0)) + 1)))
+        }
+        app.set_status("已列出 " + _str(syms.len()) + " 个符号（日志页）")
+    })
 }
