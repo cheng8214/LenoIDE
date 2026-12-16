@@ -1326,7 +1326,14 @@ func _render_offscreen(Renderer r): bool {
     }
     if g_tex == null { return false }
     // 框架的子帧 API：绑离屏纹理 + 收起视口/裁剪/缩放，画完再原地还原
-    if not r.beginSubFrame(g_tex, texW, texH) { return false }
+    if not r.beginSubFrame(g_tex, texW, texH) {
+        // 旧纹理句柄失效（如 renderer 重建后）⇒ 下次重新建，避免每帧绑定失败
+        g_tex = null
+        g_texW = 0
+        g_texH = 0
+        g_texDirty = true
+        return false
+    }
     r.clearColor(g_winBg)
     float so = g_scale
     float sx = g_ox
@@ -4567,6 +4574,13 @@ export func reset_for_rebuild() {
     g_fs = []
     g_ff = []
     g_font = null
+    // ★ 2026-12-15：离屏预览纹理属于旧 renderer（窗口销毁时已失效）；不清理的话主题切换后
+    //   新窗口沿用旧纹理句柄 ⇒ SDL_SetRenderTarget 失败把 viewport 卡在预览纹理尺寸，
+    //   整个 IDE 只剩左上角一块（用户截图实测）。下次渲染按需重建。
+    g_tex = null
+    g_texW = 0
+    g_texH = 0
+    g_texDirty = true
     g_appRef = null
 }
 
