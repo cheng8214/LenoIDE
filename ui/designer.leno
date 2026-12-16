@@ -1387,6 +1387,8 @@ func _draw_sel(Renderer r, DNode n) {
     r.fillRect(sx + sw - 2.0, sy + sh - 2.0, 5.0, 5.0)
     // ★ 2026-12-08：底边中点再加一个柄 —— 只上下拖改高度，方便快速试不同 h
     r.fillRect(sx + sw * 0.5 - 2.5, sy + sh - 2.0, 5.0, 5.0)
+    // ★ 2026-12-17：右边中点也补一个柄 —— 只左右拖改宽度（和窗口选择线一致；用户指出这里差一个点）
+    r.fillRect(sx + sw - 2.0, sy + sh * 0.5 - 2.5, 5.0, 5.0)
 }
 
 // 多选时"组内其它控件"的框：细线、不带拖柄（拖柄只跟主选中走，避免一堆柄抢命中）
@@ -1748,6 +1750,9 @@ func _hit_handle(float cx, float cy): int {
     // 底边中点：只改高度（角柄优先，避免和右下角抢命中）
     float xm = g_ox + (n.x + n.w * 0.5) * g_scale
     if _absf(ax - xm) <= r and _absf(ay - y1) <= r { return 4 }
+    // ★ 2026-12-17：右边中点：只改宽度（四个角柄已先判，不会抢命中）
+    float ym = g_oy + (n.y + n.h * 0.5) * g_scale
+    if _absf(ax - x1) <= r and _absf(ay - ym) <= r { return 5 }
     return -1
 }
 
@@ -1757,11 +1762,12 @@ func _layout_owned(string parentType): bool {
         or parentType == "AnchorBox"
 }
 
-// 拖柄 → 对应的缩放光标（0/3 是 NW-SE，1/2 是 NE-SW，4 是上下）
+// 拖柄 → 对应的缩放光标（0/3 是 NW-SE，1/2 是 NE-SW，4 是上下，5 是左右）
 func _handle_cursor(int corner): int {
     if corner == 0 or corner == 3 { return SystemCursor.NWSE_RESIZE }
     if corner == 1 or corner == 2 { return SystemCursor.NESW_RESIZE }
     if corner == 4 { return SystemCursor.NS_RESIZE }
+    if corner == 5 { return SystemCursor.EW_RESIZE }
     return SystemCursor.DEFAULT
 }
 
@@ -2048,7 +2054,8 @@ func _on_drag(IdeApp app, Canvas cv, float cx, float cy, float dx, float dy) {
         eif c == 1 { ny = my; nw = mx - g_origX; nh = g_origY + g_origH - my }
         eif c == 2 { nx = mx; nw = g_origX + g_origW - mx; nh = my - g_origY }
         eif c == 3 { nw = mx - g_origX; nh = my - g_origY }
-        else { nh = my - g_origY }   // 底边中点：x/y/w 都不动，只改高度
+        eif c == 4 { nh = my - g_origY }   // 底边中点：x/y/w 都不动，只改高度
+        else { nw = mx - g_origX }         // ★ 2026-12-17：c==5 右边中点，x/y/h 都不动，只改宽度
         if nw < 8.0 { nw = 8.0 }
         if nh < 8.0 { nh = 8.0 }
         // 缩的不许越过画布边界（用户："控件不能拖动来超过画布"）
