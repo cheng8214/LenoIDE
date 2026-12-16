@@ -641,6 +641,16 @@ float g_origW = 0.0
 float g_origH = 0.0
 bool g_resizeMoved = false
 
+// ★ 2026-12-17：窗口级缩放（g_sel = -1 选中窗口后拖角柄改 .ui 的 w/h）。
+//   只用于 .ui 设计页：那里 g_ox/g_oy 在拖动中不变（底部设计器的 _fit_view 会随 w/h 重居中，
+//   拖起来会"追不上手指"）。角柄编号：3=右下(w+h)、4=底边中点(h)、5=右边中点(w)。
+int g_winResizeCorner = -1
+float g_winOrigW = 0.0
+float g_winOrigH = 0.0        // 内容高 g_winH（不含标题栏），.ui 的 h = g_winH + g_viewTop
+float g_winDownX = 0.0
+float g_winDownY = 0.0
+bool g_winResizeMoved = false
+
 Font? g_font = null
 
 // ==================== 解析 / 排版 ====================
@@ -1090,6 +1100,25 @@ func _relayout_all() {
     }
 }
 
+// ★ 2026-12-17：拖动/缩放后把真控件的实际几何回读进 g_nodes（修"拖动容器后重影/错乱"）。
+//   根因：_render_offscreen 既让父容器 HBox/VBox.render() 画它的子项，又逐个画 g_nodes[i]；
+//   两条路径靠 _relayout_all 把坐标对齐才不重复。拖动容器时 _on_drag 只改了容器那一个
+//   g_nodes 坐标，真 HBox 带着子项跑到新位置，但子项的 g_nodes 还停在旧坐标 ⇒
+//   同一子项被画两遍、错开一段（用户截图里按钮重影），命中/选择框/写回也全用旧坐标。
+//   做法：先把被拖控件 set_pos/set_size 到新几何，再全量 relayout + 回读 ⇒ 两条绘制路径
+//   坐标重新一致。只动预览数据，不写文件（写盘仍在 _on_up）。
+func _sync_geometry_after_drag(int idx) {
+    if idx < 0 or idx >= g_nodes.len() { return }
+    var nd = g_nodes[idx]
+    var rb = g_rw[nd.widx]
+    if rb.w != null {
+        rb.w.set_pos(nd.x, nd.y)
+        rb.w.set_size(nd.w, nd.h)
+    }
+    _relayout_all()
+    g_texDirty = true
+}
+
 func _build_real(Array[Dict] roots) {
     for roots to it {
         var da = it.get("data", null)
@@ -1370,6 +1399,56 @@ func _draw_sel_soft(Renderer r, DNode n) {
     r.drawRect(sx - 1.0, sy - 1.0, sw + 2.0, sh + 2.0)
 }
 
+// ★ 2026-12-17：窗口级选中线。点画布空白处 ⇒ g_sel = -1（右栏切到"窗口属性"），
+//   但原来两处绘制都只在 g_sel >= 0 时画控件选择框 ⇒ 窗口明明被选中，画布上却
+//   "什么都不显示"，用户反馈"点了空白窗口居然没出现选择线"。这里给整张窗口卡片
+//   补一圈 ACCENT 选择线（含标题栏那一条），和控件选中框同色，并在 .ui 设计页带上
+//   三个拖柄（见下面 g_uiMode 分支）⇒ 可直接拖着改窗口大小。
+//   cardTop = 卡片顶部（含标题栏）；_draw 里 g_viewTop=0 传 g_oy，_draw_ui 传 g_oy-标题栏高。
+func _draw_window_sel(Renderer r, float cardTop) {
+    float sx = g_ox
+    float sy = cardTop
+    float sw = g_winW * g_scale
+    float sh = g_oy + g_winH * g_scale - cardTop
+    r.setColor(th.ACCENT)
+    r.drawRect(sx - 2.0, sy - 2.0, sw + 4.0, sh + 4.0)
+    r.drawRect(sx - 3.0, sy - 3.0, sw + 6.0, sh + 6.0)
+    // ★ 2026-12-17：三个拖柄（右下角改 w+h / 右边中点改 w / 底边中点改 h）。
+    //   只在 .ui 设计页画（g_uiMode）——底部设计器的窗口尺寸来自源码、这里改不了，画了会骗人。
+    if g_uiMode {
+        r.fillRect(sx + sw - 2.0, sy + sh - 2.0, 6.0, 6.0)             // 3 右下角
+        r.fillRect(sx + sw - 2.0, sy + sh * 0.5 - 3.0, 6.0, 6.0)       // 5 右边中点
+        r.fillRect(sx + sw * 0.5 - 3.0, sy + sh - 2.0, 6.0, 6.0)       // 4 底边中点
+    }
+}
+
+// ★ 2026-12-17：点是否落在**窗口**拖柄上（仅 .ui 设计页 + 选中窗口）。
+//   3 = 右下角（宽+高），4 = 底边中点（只高），5 = 右边中点（只宽）；-1 = 没点到。
+//   命中坐标口径和 _hit_handle 一致：窗口坐标 = 画布局部 + g_canvasX/Y。
+func _hit_window_handle(float cx, float cy): int {
+    if not g_uiMode or g_sel != -1 { return -1 }
+    float ax = g_canvasX + cx
+    float ay = g_canvasY + cy
+    float cardTop = g_oy - g_viewTop * g_scale
+    float x0 = g_ox
+    float x1 = g_ox + g_winW * g_scale
+    float y0 = cardTop
+    float y1 = g_oy + g_winH * g_scale
+    float r = 9.0
+    // 右下角优先（和右边/底边中点会重叠，角柄先判）
+    if _absf(ax - x1) <= r and _absf(ay - y1) <= r { return 3 }
+    if _absf(ax - (x0 + x1) * 0.5) <= r and _absf(ay - y1) <= r { return 4 }
+    if _absf(ax - x1) <= r and _absf(ay - (y0 + y1) * 0.5) <= r { return 5 }
+    return -1
+}
+
+func _window_handle_cursor(int corner): int {
+    if corner == 3 { return SystemCursor.NWSE_RESIZE }
+    if corner == 4 { return SystemCursor.NS_RESIZE }
+    if corner == 5 { return SystemCursor.EW_RESIZE }
+    return SystemCursor.DEFAULT
+}
+
 // ==================== 离屏渲染（★ 2026-12-06）====================
 // 为什么这么做：直接在画布上调控件 render 只能出来一部分（缩放/视口把控件自绘搞坏）。
 // 正确做法（也是真编辑器设计器的做法）：把窗口**1:1 画进一张纹理**，再把纹理缩放到预览区。
@@ -1549,6 +1628,8 @@ func _draw(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
         _scene(r, false)
     }
     if g_sel >= 0 and g_sel < g_nodes.len() { _draw_sel(r, g_nodes[g_sel]) }
+    // ★ 2026-12-17：g_sel = -1（点空白选中窗口）也画一圈选择线，见 _draw_window_sel
+    eif g_sel == -1 { _draw_window_sel(r, g_oy) }
     // 多选：其余被选中的控件画细框（Ctrl+点出来的那组）
     for _sel_list() to si {
         if si != g_sel and si >= 0 and si < g_nodes.len() { _draw_sel_soft(r, g_nodes[si]) }
@@ -1686,6 +1767,9 @@ func _handle_cursor(int corner): int {
 
 // 悬停光标：拖柄 → 缩放箭头；可拖控件 → 移动；布局托管控件 → 普通箭头
 func _cursor_at(float cx, float cy): int {
+    // ★ 2026-12-17：窗口选中时，窗口拖柄也要给缩放光标
+    int wh = _hit_window_handle(cx, cy)
+    if wh >= 0 { return _window_handle_cursor(wh) }
     int h = _hit_handle(cx, cy)
     if h >= 0 {
         if _layout_owned(g_nodes[g_sel].parentType) { return SystemCursor.NOT_ALLOWED }
@@ -1702,7 +1786,9 @@ func _cursor_at(float cx, float cy): int {
 // 光标必须设在**当前悬停的那块画布**上（底部设计器与 .ui 设计页可能同时存在）
 func _update_cursor(Canvas cv, float cx, float cy) {
     int kind = SystemCursor.DEFAULT
-    if g_resizeIdx >= 0 {
+    if g_winResizeCorner >= 0 {
+        kind = _window_handle_cursor(g_winResizeCorner)
+    } eif g_resizeIdx >= 0 {
         kind = _handle_cursor(g_resizeCorner)
     } eif g_dragIdx >= 0 {
         kind = SystemCursor.MOVE
@@ -1733,6 +1819,7 @@ func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
     if btn != 1 { return }
     g_snapVX = -1.0                 // 新一次点击/拖动开始：先收掉上一次的辅助线
     g_snapHY = -1.0
+    g_winResizeCorner = -1          // 每次新按下先清窗口缩放态；命中窗口柄时下面再置位
     if g_pendId != "" { return }   // 工具箱拖放中：这次点击留给"放置"
     // ★ 2026-12-12：自绘标题栏区域先接住点击（菜单/标题/动作/系统按钮）。
     //   以前这里落到"点空白"，只显示窗口属性 ⇒ 预览里的菜单看着有却点不中。
@@ -1810,6 +1897,21 @@ func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
             SDL3.requestRedraw()
             return
         }
+    }
+    // ★ 2026-12-17：窗口选中时先判**窗口拖柄**（右下/右中/底中改窗口 w/h）。
+    //   必须在控件拖柄之前——点在窗口边框上时 _hit 也会落到贴边的控件上。
+    int wc = _hit_window_handle(cx, cy)
+    if wc >= 0 {
+        var p0 = _to_design(cx, cy)
+        g_winResizeCorner = wc
+        g_winOrigW = g_winW
+        g_winOrigH = g_winH
+        g_winDownX = p0[0]
+        g_winDownY = p0[1]
+        g_winResizeMoved = false
+        _update_cursor(cv, cx, cy)
+        SDL3.requestRedraw()
+        return
     }
     // ① 先判拖柄（缩放优先级高于"重新选中"）
     int corner = _hit_handle(cx, cy)
@@ -1901,12 +2003,38 @@ func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
 
 func _on_drag(IdeApp app, Canvas cv, float cx, float cy, float dx, float dy) {
     // 拖动 / 缩放期间画布收不到 mouse_move ⇒ 在这里维持对应光标
-    if g_resizeIdx >= 0 {
+    if g_winResizeCorner >= 0 {
+        cv.set_cursor(_window_handle_cursor(g_winResizeCorner))
+    } eif g_resizeIdx >= 0 {
         cv.set_cursor(_handle_cursor(g_resizeCorner))
     } eif g_dragIdx >= 0 {
         cv.set_cursor(SystemCursor.MOVE)
     }
     var p = _to_design(cx, cy)
+    // ---- ★ 2026-12-17：窗口缩放（只改 g_winW/g_winH，松手才写 .ui）----
+    //   3=右下角改 w+h、4=底边中点只改 h、5=右边中点只改 w。
+    //   .ui 的 h 含标题栏 ⇒ 写回时要 g_winH + g_viewTop（在 _on_up 里做）。
+    if g_winResizeCorner >= 0 {
+        float mx = _float(_int(p[0] / 4.0 + 0.5)) * 4.0
+        float my = _float(_int(p[1] / 4.0 + 0.5)) * 4.0
+        float nw = g_winOrigW
+        float nh = g_winOrigH
+        int wc = g_winResizeCorner
+        if wc == 3 { nw = mx; nh = my }
+        eif wc == 4 { nh = my }
+        eif wc == 5 { nw = mx }
+        if nw < 240.0 { nw = 240.0 }
+        if nh < 160.0 { nh = 160.0 }
+        g_winW = nw
+        g_winH = nh
+        if _absf(nw - g_winOrigW) > 0.5 or _absf(nh - g_winOrigH) > 0.5 {
+            g_winResizeMoved = true
+            g_lastDrag = true
+        }
+        g_texDirty = true
+        SDL3.requestRedraw()
+        return
+    }
     // ---- 缩放：拖四角改 w/h（左上角同时改 x/y），底边中点只改 h ----
     if g_resizeIdx >= 0 and g_resizeIdx < g_nodes.len() {
         float mx = _float(_int(p[0] / 4.0 + 0.5)) * 4.0
@@ -1937,6 +2065,8 @@ func _on_drag(IdeApp app, Canvas cv, float cx, float cy, float dx, float dy) {
             g_lastDrag = true
         }
         nd.x = nx; nd.y = ny; nd.w = nw; nd.h = nh
+        // ★ 2026-12-17：缩放容器后同步子项 g_nodes 坐标，避免重影（见 _sync_geometry_after_drag）
+        _sync_geometry_after_drag(g_resizeIdx)
         g_texDirty = true
         SDL3.requestRedraw()
         return
@@ -1981,6 +2111,8 @@ func _on_drag(IdeApp app, Canvas cv, float cx, float cy, float dx, float dy) {
     }
     g_nodes[g_dragIdx].x = nx
     g_nodes[g_dragIdx].y = ny
+    // ★ 2026-12-17：拖动容器后同步子项 g_nodes 坐标，避免重影（见 _sync_geometry_after_drag）
+    _sync_geometry_after_drag(g_dragIdx)
     SDL3.requestRedraw()
 }
 
@@ -2651,6 +2783,22 @@ func _on_up(IdeApp app, Canvas cv, float cx, float cy, int btn) {
     g_snapVX = -1.0                     // 松手就收掉吸附辅助线
     g_snapHY = -1.0
     if g_uiMode {
+        // ★ 2026-12-17：窗口缩放松手 ⇒ 把 w/h 写回 .ui（含标题栏高度）。
+        //   _ui_write 内部先快照 ⇒ Ctrl+Z 可撤销，和控件拖动同一套撤销。
+        if g_winResizeCorner >= 0 {
+            g_winResizeCorner = -1
+            if g_winResizeMoved {
+                g_uiDoc.set("w", _int(g_winW))
+                g_uiDoc.set("h", _int(g_winH + g_viewTop))
+                _ui_write()
+                app.set_status("已保存窗口尺寸 " + _str(_int(g_winW))
+                               + " × " + _str(_int(g_winH + g_viewTop)) + "（Ctrl+Z 可撤销）")
+            }
+            g_winResizeMoved = false
+            _update_cursor(cv, cx, cy)
+            SDL3.requestRedraw()
+            return
+        }
         // 框选松手：位移小于 3px 当"点空白"（窗口属性），否则选中与选框相交的控件
         if g_boxing {
             g_boxing = false
@@ -3564,6 +3712,9 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
         _scene(r, false)
     }
     if g_sel >= 0 and g_sel < g_nodes.len() { _draw_sel(r, g_nodes[g_sel]) }
+    // ★ 2026-12-17：g_sel = -1（点空白选中窗口）也画一圈选择线，见 _draw_window_sel。
+    //   卡片顶部要含标题栏：g_oy 是内容顶，标题栏高 = g_viewTop * g_scale。
+    eif g_sel == -1 { _draw_window_sel(r, g_oy - g_viewTop * g_scale) }
     // 多选：其余被选中的控件画细框（Ctrl+点出来的那组）
     for _sel_list() to si {
         if si != g_sel and si >= 0 and si < g_nodes.len() { _draw_sel_soft(r, g_nodes[si]) }
