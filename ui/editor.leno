@@ -17,6 +17,7 @@ import "../data/index.leno" as idxpg
 import dirs
 import files
 import strings
+import times
 
 // 编辑后钩子（由应用注入；默认空实现 ⇒ 老行为不变）。
 //   为什么不直接 import app_actions：它已经 import 本模块，反向 import 会成环。
@@ -135,9 +136,18 @@ export func open_in_group(IdeApp app, int i) { switch_group(app, i) }
 // 最近的外层 struct + 最近的 func。缓存 key = 路径 + 文本长度（文本变了才重扫）。
 string g_crumbKey = ""
 Array[idxpg.IndexSymbol] g_crumbSyms = []
+string g_crumbPath = ""
+bool g_crumbPending = false
+float g_crumbSince = 0.0
+const float CRUMB_RESCAN_MS = 300.0
 
 // 切组后强制重算面包屑（两组可能打开同一路径但光标/文本不同）
-func sync_crumb_cache() { g_crumbKey = ""; g_crumbSyms = [] }
+func sync_crumb_cache() {
+    g_crumbKey = ""
+    g_crumbSyms = []
+    g_crumbPath = ""
+    g_crumbPending = false
+}
 
 export func refresh_crumbs(IdeApp app) {
     var lbl = app.crumbs
@@ -152,13 +162,29 @@ export func refresh_crumbs(IdeApp app) {
                   (if app.activeTab >= 0 and app.activeTab < app.tabNames.len()
                    then app.tabNames[app.activeTab] else "")
     int ln = app.editor.get_cursor_line()
-    int tlen = app.editor.get_text().len()
-    string key = p + "#" + _str(tlen)
+    string txt = app.editor.get_text()
+    string key = p + "#" + _str(txt.len())
     if key != g_crumbKey {
+        bool pathChanged = p != g_crumbPath
         g_crumbKey = key
+        // ★ 2026-12-16：打字期间每 200ms 全文扫符号太费（大文件会拖慢输入）；
+        //   路径变化 / 首次立即扫，同一文件连续输入延迟 300ms 静默后再重扫（旧符号暂用）。
+        if pathChanged or p == "" or g_crumbSyms.len() == 0 {
+            g_crumbPath = p
+            g_crumbPending = false
+            g_crumbSyms = []
+            if p != "" and p.to_lower().ends_with(".leno") {
+                try { g_crumbSyms = idxpg.scan_text(txt) } catch e { g_crumbSyms = [] }
+            }
+        } else {
+            g_crumbPending = true
+            g_crumbSince = times.ms()
+        }
+    } eif g_crumbPending and times.ms() - g_crumbSince >= CRUMB_RESCAN_MS {
+        g_crumbPending = false
         g_crumbSyms = []
         if p != "" and p.to_lower().ends_with(".leno") {
-            try { g_crumbSyms = idxpg.scan_text(app.editor.get_text()) } catch e { g_crumbSyms = [] }
+            try { g_crumbSyms = idxpg.scan_text(txt) } catch e { g_crumbSyms = [] }
         }
     }
     string host = ""
@@ -690,9 +716,14 @@ Array[string] g_savedText = []
 export func mark_dirty(IdeApp app, Edit ed) {
     for app.editors.len() to i {
         if app.editors[i] == ed {
-            string now = ed.get_text()
             string base = if i < g_savedText.len() then g_savedText[i] else ""
-            if now == base {
+            // ★ 2026-12-16：每敲一个字符都 get_text() 拼整篇 + 全串比较对长文件太重；
+            //   先比长度（不拼串），只有长度相同（如覆盖替换 / 撤销回原状态）才取全文精确比对。
+            bool same = false
+            if ed.get_text_length() == base.len() {
+                same = ed.get_text() == base
+            }
+            if same {
                 if i < app.tabDirty.len() and app.tabDirty[i] {
                     app.tabDirty[i] = false
                     if i < app.tabNames.len() { app.tabs.set_title(i, app.tabNames[i]) }

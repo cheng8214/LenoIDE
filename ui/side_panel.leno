@@ -11,6 +11,7 @@ import "../data/widget_tree.leno" as wt
 import "../data/index.leno" as idxmod
 import "theme.leno" as th
 import dirs
+import threads
 
 // ---- .ui 设计标签：属性页交给 designer 接管（窗口属性 / 控件属性）----
 // 为什么要绕一道：designer 已经 import 了本文件（要用属性表单和控件树），
@@ -28,6 +29,25 @@ var g_outlineClick = func(IdeApp app, Dict d) { }
 export func on_outline_click(func(IdeApp, Dict):void cb) { g_outlineClick = cb }
 string g_outlineRoot = ""
 string g_outlineActive = ""
+
+// ★ 2026-12-16：大纲全量索引异步化（worker 线程扫盘，主线程 40ms 轮询收文件消息）
+Channel? g_idxCh = null
+bool g_idxRunning = false
+string g_idxRoot = ""
+bool g_idxNeedRescan = false
+
+// 控件树解析缓存：同一文本（切标签回来/保存但改动只影响非控件代码时）直接复用结果
+string g_wtCacheText = ""
+Array[Dict] g_wtCacheItems = []
+
+export func reset_for_rebuild() {
+    g_idxCh = null
+    g_idxRunning = false
+    g_idxRoot = ""
+    g_idxNeedRescan = false
+    g_wtCacheText = ""
+    g_wtCacheItems = []
+}
 
 // 属性名 → 中文（没列到的直接显示原文，比如以后新增的键）
 func prop_label(string key): string {
@@ -311,7 +331,15 @@ export func refresh_widget_tree(IdeApp app) {
         app.sideTree.set_items([])
         return
     }
-    Array[Dict] items = wt.build_items(app.editor.get_text())
+    string txt = app.editor.get_text()
+    Array[Dict] items = []
+    if txt == g_wtCacheText {
+        items = g_wtCacheItems
+    } else {
+        items = wt.build_items(txt)
+        g_wtCacheText = txt
+        g_wtCacheItems = items
+    }
     if items.len() == 0 {
         app.sideTree.set_placeholder("当前文件没有控件（未找到 createXxx）")
     } else {
@@ -374,8 +402,8 @@ func _outline_find_sym_id(Array[Dict] items, string selPath, int selLine): int {
 }
 
 // 重建全工程符号大纲；activePath 只是"额外展开当前文件"，不覆盖已有展开状态
-// rescan=true（默认）：重扫磁盘（打开工程 / 保存 / 文件树刷新 / 手动刷新）；
-// rescan=false：复用索引缓存（切标签 / 开关文件）
+// rescan=true：全量重扫走后台线程（不阻塞 UI，完成后自动回刷树）
+// rescan=false：复用索引缓存（切标签 / 增量更新后刷新树）
 export func refresh_outline(IdeApp app, string root, string activePath, bool rescan = true) {
     bool rootChanged = root != g_outlineRoot
     if rootChanged { g_outlineOpened = [] }
@@ -383,6 +411,32 @@ export func refresh_outline(IdeApp app, string root, string activePath, bool res
     g_outlineActive = activePath
     if app.outlineTree == null { return }
     if activePath != "" { _outline_note_opened(activePath) }
+
+    if root == "" {
+        g_idxRunning = false
+        g_idxCh = null
+        g_idxRoot = ""
+        g_idxNeedRescan = false
+        idxmod.async_abort()
+        app.outlineTree.set_placeholder("")
+        app.outlineTree.set_items(idxmod.build_items("", activePath, g_outlineOpened, false))
+        return
+    }
+    if rescan {
+        g_idxNeedRescan = false
+        g_idxRunning = true
+        g_idxRoot = root
+        var ch = threads.channel(640)
+        g_idxCh = ch
+        app.outlineTree.set_placeholder("正在后台扫描工程符号…")
+        app.outlineTree.set_items([])
+        idxmod.async_scan_start(root, ch)
+        return
+    }
+    if g_idxRunning and root == g_idxRoot {
+        // 后台全量扫描还没回：先记住 activePath，完成时会用最新 activePath 重刷
+        return
+    }
 
     // 记下选中符号（path + line），重建后按新树先序编号找回
     string selPath = ""
@@ -399,12 +453,78 @@ export func refresh_outline(IdeApp app, string root, string activePath, bool res
     }
     float scroll = app.outlineTree.get_scroll()
     Array[Dict] items = idxmod.build_items(root, activePath, g_outlineOpened, rescan)
+    app.outlineTree.set_placeholder("")
     app.outlineTree.set_items(items)
     if selPath != "" and selLine >= 0 {
         int sid = _outline_find_sym_id(items, selPath, selLine)
         if sid >= 0 { app.outlineTree.select(sid) }
     }
     app.outlineTree.set_scroll(scroll)   // select 会 ensure_visible，最后还原滚动位置
+}
+
+// 保存若干文件后：只增量重扫这些 .leno，不遍历全工程；索引未就绪则退回后台全量扫
+export func refresh_outline_after_save(IdeApp app, string root, Array[string] paths, string activePath) {
+    if root == "" { return }
+    if g_idxRunning and root == g_idxRoot {
+        g_idxNeedRescan = true
+        return
+    }
+    bool ok = true
+    for paths to p {
+        if p != "" and not idxmod.update_file(root, p) { ok = false; break }
+    }
+    if ok {
+        refresh_outline(app, root, activePath, false)
+    } else {
+        refresh_outline(app, root, activePath, true)
+    }
+}
+
+// 40ms 定时器调用：非阻塞收 worker 的文件消息，全部完成后刷新大纲树
+func _outline_job_poll(IdeApp app) {
+    if not g_idxRunning { return }
+    var chv = g_idxCh
+    if not (chv is Channel) {
+        g_idxRunning = false
+        return
+    }
+    if chv is Channel => ch {
+        bool done = false
+        string errMsg = ""
+        int guard = 0
+        while guard < 80 {
+            var m = ch.try_receive()
+            if m == null { break }
+            guard = guard + 1
+            if not (m is Array) { continue }
+            var a = m as Array
+            if a.len() == 0 { continue }
+            string tag = _str(a[0])
+            if tag == "file" {
+                idxmod.async_apply(a)
+            } eif tag == "done" {
+                done = true
+            } eif tag == "error" {
+                done = true
+                errMsg = if a.len() >= 2 then _str(a[1]) else "未知错误"
+            }
+        }
+        if not done { return }
+        g_idxRunning = false
+        g_idxCh = null
+        if errMsg != "" {
+            app.set_status("工程符号索引失败：" + errMsg)
+        } else {
+            idxmod.async_finish()
+        }
+        if g_idxNeedRescan and errMsg == "" {
+            g_idxNeedRescan = false
+            refresh_outline(app, g_outlineRoot, g_outlineActive, true)
+            return
+        }
+        g_idxNeedRescan = false
+        refresh_outline(app, g_outlineRoot, g_outlineActive, false)
+    }
 }
 
 export func build_side(IdeApp app): TabControl {
@@ -554,5 +674,7 @@ export func build_side(IdeApp app): TabControl {
     refresh_widget_tree(app)      // 初始空态（没有工程 / 没有标签）
     refresh_outline(app, "", "")
     clear_props(app)
+    // 异步大纲索引轮询：40ms 一拍，无任务时立刻返回
+    app.win.addTimer(40, func() { _outline_job_poll(app) })
     return tabs
 }

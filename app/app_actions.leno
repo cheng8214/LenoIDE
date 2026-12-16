@@ -1766,7 +1766,8 @@ export func save(IdeApp app) {
             return
         }
         side.refresh_widget_tree(app)      // 结构可能刚改过 ⇒ 保存后刷新控件树
-        side.refresh_outline(app, g_projectRoot, path)   // 新增/改名符号后大纲跟着更新
+        // 2026-12-16：只增量重扫当前文件（原来每次保存都同步重扫全工程，工程大就卡）
+        side.refresh_outline_after_save(app, g_projectRoot, [path], path)
         app.set_status("已保存 " + path)
         // 保存后跑一次 LSP 诊断（异步，不阻塞界面）。force：文本可能没变，
         // 但磁盘上被 import 的模块可能变了 ⇒ 强发一次 didChange 让服务端重编
@@ -1780,13 +1781,17 @@ export func save(IdeApp app) {
 export func save_all(IdeApp app) {
     int n = 0
     int bad = 0
+    Array[string] saved = []
     for app.tabNames.len() to i {
         if i >= app.tabDirty.len() or not app.tabDirty[i] { continue }
         try {
             if save_tab_now(app, i) {
                 n = n + 1
-                if i < app.tabPaths.len() and is_leno_file(app.tabPaths[i]) {
-                    lsp.schedule(app, app.tabPaths[i])
+                if i < app.tabPaths.len() {
+                    saved.add(app.tabPaths[i])
+                    if is_leno_file(app.tabPaths[i]) {
+                        lsp.schedule(app, app.tabPaths[i])
+                    }
                 }
             } else {
                 bad = bad + 1
@@ -1796,7 +1801,7 @@ export func save_all(IdeApp app) {
         }
     }
     side.refresh_widget_tree(app)
-    side.refresh_outline(app, g_projectRoot, editor.active_path(app))
+    side.refresh_outline_after_save(app, g_projectRoot, saved, editor.active_path(app))
     if bad > 0 {
         app.set_status("保存全部：" + _str(n) + " 个成功，" + _str(bad) + " 个失败")
     } else {
@@ -3052,6 +3057,7 @@ export func finish_theme_restart() {
     designer.reset_for_rebuild()
     diffview.reset_for_rebuild()
     scm.reset_for_rebuild()
+    side.reset_for_rebuild()
     bookmarks.reset_view_state()
     editor.reset_for_rebuild()
 }

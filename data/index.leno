@@ -7,6 +7,7 @@
 import dirs
 import files
 import strings
+import threads
 import "../ui/theme.leno" as th
 
 const int IDX_MAX_FILES = 600
@@ -217,6 +218,144 @@ func _rebuild_index(string root) {
             "children": kids
         })
     }
+}
+
+// ==================== 异步全工程索引（worker 线程扫描，主线程增量收消息） ====================
+// ★ 2026-12-16：原来 open_project / save / 文件树刷新都在 UI 线程同步扫全工程 600 个 .leno，
+//   工程一大打开/保存就卡。现在全量重建放到 worker 线程，按文件发回 Channel；主线程
+//   40ms 轮询收消息建缓存，完成后再刷大纲树，窗口全程不阻塞。
+//   · 单文件保存不做全量重扫：update_file() 只重扫保存的那个文件并原地替换缓存项。
+string g_asyncRoot = ""
+
+func _index_worker(string root, Channel ch) {
+    try {
+        Array[string] paths = []
+        Array[int] budget = [IDX_MAX_FILES]
+        _collect(root, 0, paths, budget)
+        int total = 0
+        for paths to p {
+            if total >= IDX_MAX_SYMBOLS { break }
+            var syms = scan_file(p)
+            if syms.len() == 0 { continue }
+            Array[Array[string]] rows = []
+            for syms to s {
+                if total >= IDX_MAX_SYMBOLS { break }
+                rows.add([s.name, s.kind, _str(s.line), s.sig])
+                total = total + 1
+            }
+            if rows.len() > 0 { ch.send(["file", p, rows]) }
+        }
+        ch.send(["done"])
+    } catch e {
+        ch.send(["error", e.message])
+    }
+}
+
+export func async_scan_start(string root, Channel ch) {
+    g_asyncRoot = _norm(root)
+    g_cacheRoot = ""
+    g_cachePaths = []
+    g_cacheItems = []
+    threads.start(_index_worker, root, ch)
+}
+
+// 主线程收到 worker 的一个文件消息：["file", path, [[name, kind, lineStr, sig], ...]]
+export func async_apply(Array a) {
+    if a.len() < 3 or _str(a[0]) != "file" { return }
+    string p = _str(a[1])
+    var rowsV = a[2]
+    if not (rowsV is Array) { return }
+    Array[Dict] kids = []
+    if rowsV is Array => rows {
+        for rows to r {
+            if not (r is Array) { continue }
+            var ra = r as Array
+            if ra.len() < 4 { continue }
+            string name = _str(ra[0])
+            string kind = _str(ra[1])
+            int line = _int(_str(ra[2]))
+            string sig = _str(ra[3])
+            kids.add({
+                "text": name,
+                "image": _icon(kind),
+                "badge": "行 " + _str(line + 1),
+                "tip": sig,
+                "data": {"kind": "sym", "path": p, "line": line}
+            })
+        }
+    }
+    if kids.len() == 0 { return }
+    g_cachePaths.add(p)
+    g_cacheItems.add({
+        "text": dirs.basename(p),
+        "image": th.icon_path("file"),
+        "expanded": false,
+        "badge": _str(kids.len()),
+        "tip": p,
+        "data": {"kind": "file", "path": p},
+        "children": kids
+    })
+}
+
+export func async_finish() { g_cacheRoot = g_asyncRoot }
+
+export func async_abort() {
+    g_asyncRoot = ""
+    g_cacheRoot = ""
+    g_cachePaths = []
+    g_cacheItems = []
+}
+
+func _item_for(string p, Array[IndexSymbol] syms): Dict {
+    Array[Dict] kids = []
+    for syms to s {
+        kids.add({
+            "text": s.name,
+            "image": _icon(s.kind),
+            "badge": "行 " + _str(s.line + 1),
+            "tip": s.sig,
+            "data": {"kind": "sym", "path": p, "line": s.line}
+        })
+    }
+    return {
+        "text": dirs.basename(p),
+        "image": th.icon_path("file"),
+        "expanded": false,
+        "badge": _str(kids.len()),
+        "tip": p,
+        "data": {"kind": "file", "path": p},
+        "children": kids
+    }
+}
+
+// 单文件增量更新：保存时只重扫这个 .leno（不遍历全工程）。缓存尚未建好返回 false 调用方退回全量。
+export func update_file(string root, string path): bool {
+    if root == "" or path == "" { return false }
+    if _norm(root) != g_cacheRoot { return false }
+    if not path.to_lower().ends_with(".leno") { return true }
+    string np = _norm(path)
+    int at = -1
+    for g_cachePaths.len() to i {
+        if _norm(g_cachePaths[i]) == np { at = i; break }
+    }
+    var syms = scan_file(path)
+    if syms.len() == 0 {
+        if at >= 0 { g_cachePaths.remove(at); g_cacheItems.remove(at) }
+        return true
+    }
+    Dict item = _item_for(path, syms)
+    if at >= 0 {
+        g_cachePaths[at] = path
+        g_cacheItems[at] = item
+    } else {
+        int ins = g_cachePaths.len()
+        for g_cachePaths.len() to i {
+            if np < _norm(g_cachePaths[i]) { ins = i; break }
+        }
+        g_cachePaths.insert(ins, path)
+        g_cacheItems.insert(ins, item)
+    }
+    return true
 }
 
 // 返回 TreeView 用的分组节点：文件 -> 符号（行号 badge，点击跳到具体行）

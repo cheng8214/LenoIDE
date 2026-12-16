@@ -11,20 +11,49 @@ import files
 import jsons
 import strings
 
+// ★ 2026-12-16：缓存最近一份 .ui 的 on 列表（内容不变就不重复读盘 + jsons.decode + 递归遍历）。
+//   用户打字触发诊断时 .ui 通常没变；之前每次 1.17s 卡顿里有相当一部分花在这边和行列扫描上。
+string g_uiCachePath = ""
+string g_uiCacheText = ""
+Array[Dict] g_uiCacheOns = []
+
+export func reset_cache() {
+    g_uiCachePath = ""
+    g_uiCacheText = ""
+    g_uiCacheOns = []
+}
+
 func _is_ident_char(string c): bool {
     return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
            or (c >= "0" and c <= "9") or c == "_"
 }
 
-func _lc_at(string s, int pos): Array[int] {
-    int line = 0
-    int last = -1
-    int n = s.len()
-    if pos > n { pos = n }
-    for 0 : pos - 1 to i {
-        if s.slice(i, i) == "\n" { line = line + 1; last = i }
+// ★ 2026-12-16：行首表一次 O(n) 建好，再用二分求行列。
+//   旧写法每遇到一个 bind key 都从文件头逐字符 slice 数换行 ⇒ 20KB 文件 × 7 个键
+//   每次诊断耗 1.17 秒（用户输入/打开卡死实测量到）；现在整趟 <2ms。
+func _line_starts(string s): Array[int] {
+    // starts[i] = 第 i 行（0 基）首字符下标；一次 split（C 侧切分）+ 累加字符数，
+    // 比逐字符 slice / 660 次 strings.find 快两个数量级。
+    Array[int] starts = [0]
+    int p = 0
+    var ls = strings.split(s, "\n")
+    for ls to ln {
+        p = p + ln.len() + 1
+        starts.add(p)
     }
-    return [line, pos - last - 1]
+    return starts
+}
+
+func _lc_from_starts(Array[int] starts, int pos): Array[int] {
+    int n = starts.len()
+    if n == 0 { return [0, pos] }
+    int lo = 0
+    int hi = n - 1
+    while lo < hi {
+        int mid = (lo + hi + 1) / 2
+        if starts[mid] <= pos { lo = mid } else { hi = mid - 1 }
+    }
+    return [lo, pos - starts[lo]]
 }
 
 func _skip_ws(string s, int i): int {
@@ -81,7 +110,7 @@ func _extract_var(string s, int pos): string {
     return s.slice(st, endj)
 }
 
-func _scan_loads(string s): Array[Dict] {
+func _scan_loads(string s, Array[int] starts): Array[Dict] {
     Array[Dict] out = []
     int pos = 0
     while true {
@@ -127,7 +156,7 @@ func _scan_loads(string s): Array[Dict] {
                 q = q + 1
             }
             if pathStr.to_lower().ends_with(".ui") {
-                var lc = _lc_at(s, f)
+                var lc = _lc_from_starts(starts, f)
                 out.add({"var": _extract_var(s, f), "rel": pathStr,
                          "line": lc[0], "col": lc[1]})
             }
@@ -138,7 +167,7 @@ func _scan_loads(string s): Array[Dict] {
 }
 
 // 从 bind 的 { 开始扫，收集顶层 dict key（depth==1 且后面紧跟 ':' 的字符串）
-func _scan_dict_keys(string s, int openPos): Array[Dict] {
+func _scan_dict_keys(string s, int openPos, Array[int] starts): Array[Dict] {
     Array[Dict] keys = []
     int n = s.len()
     int i = openPos + 1
@@ -176,7 +205,7 @@ func _scan_dict_keys(string s, int openPos): Array[Dict] {
             if depth == 1 {
                 int j = _skip_ws(s, i)
                 if j < n and s.slice(j, j) == ":" {
-                    var lc = _lc_at(s, s0)
+                    var lc = _lc_from_starts(starts, s0)
                     keys.add({"name": val, "line": lc[0], "col": lc[1]})
                 }
             }
@@ -193,7 +222,7 @@ func _scan_dict_keys(string s, int openPos): Array[Dict] {
     return keys
 }
 
-func _scan_bind_keys(string s, string varName): Array[Dict] {
+func _scan_bind_keys(string s, string varName, Array[int] starts): Array[Dict] {
     Array[Dict] keys = []
     if varName == "" { return keys }
     string needle = varName + ".bind("
@@ -206,7 +235,7 @@ func _scan_bind_keys(string s, string varName): Array[Dict] {
         if ok {
             int i = _skip_ws(s, f + needle.len())
             if i < s.len() and s.slice(i, i) == "{" {
-                var got = _scan_dict_keys(s, i)
+                var got = _scan_dict_keys(s, i, starts)
                 for got to k { keys.add(k) }
             }
         }
@@ -267,7 +296,8 @@ func _resolve_path(string lenoPath, string rel, string root): string {
 export func ui_bind_issues(string lenoPath, string content, string root): Array[Dict] {
     Array[Dict] issues = []
     if content == "" or not strings.has(content, "load_ui") { return issues }
-    var loads = _scan_loads(content)
+    var lenoStarts = _line_starts(content)
+    var loads = _scan_loads(content, lenoStarts)
     for loads to ld {
         string rel = _str(ld.get("rel", ""))
         string varName = _str(ld.get("var", ""))
@@ -275,11 +305,20 @@ export func ui_bind_issues(string lenoPath, string content, string root): Array[
         int loadCol = _int(ld.get("col", 0))
         string uiPath = _resolve_path(lenoPath, rel, root)
         if uiPath == "" { continue }
-        var j = null
-        try { j = jsons.decode(files.read(uiPath)) } catch e { continue }
+        string uiText = ""
+        try { uiText = files.read(uiPath) } catch e { continue }
         Array[Dict] ons = []
-        _collect_on(j, ons, "", "")
-        var bkeys = _scan_bind_keys(content, varName)
+        if uiPath == g_uiCachePath and uiText == g_uiCacheText {
+            ons = g_uiCacheOns
+        } else {
+            var j = null
+            try { j = jsons.decode(uiText) } catch e { continue }
+            _collect_on(j, ons, "", "")
+            g_uiCachePath = uiPath
+            g_uiCacheText = uiText
+            g_uiCacheOns = ons
+        }
+        var bkeys = _scan_bind_keys(content, varName, lenoStarts)
         Array[string] onNames = []
         for ons to o {
             string nm = _str(o.get("name", ""))
