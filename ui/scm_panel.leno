@@ -21,6 +21,7 @@ var g_rootCb = func(IdeApp app): string { return "" }
 var g_diffCb = func(IdeApp app, string path, bool staged, bool untracked) { }
 var g_extraCb = func(IdeApp app, string id, string text) { }
 var g_logCb = func(IdeApp app, string msg) { }
+var g_countCb = func(IdeApp app, int count) { }
 
 export func on_open(func(IdeApp, string):void cb) { g_openCb = cb }
 export func on_stage(func(IdeApp, string, bool):void cb) { g_stageCb = cb }
@@ -29,6 +30,7 @@ export func on_root(func(IdeApp):string cb) { g_rootCb = cb }
 export func on_diff(func(IdeApp, string, bool, bool):void cb) { g_diffCb = cb }
 export func on_extra(func(IdeApp, string, string):void cb) { g_extraCb = cb }
 export func on_log(func(IdeApp, string):void cb) { g_logCb = cb }
+export func on_count(func(IdeApp, int):void cb) { g_countCb = cb }
 
 SCM? g_panel = null
 StashBox? g_stashBox = null
@@ -60,11 +62,22 @@ func btn(string text, string tip, int w, int h, bool primary, func():void cb): B
     return b
 }
 
+// 统计 unified diff 输出里的 hunk 数（@@ 行数）：与 diff 视图里「N 处改动」同口径
+func _count_hunks(string out): int {
+    int n = 0
+    var ls = strings.split(out.replace("\r", ""), "\n")
+    for ls to ln {
+        if ln.starts_with("@@") { n = n + 1 }
+    }
+    return n
+}
+
 // 重新跑 git status 并铺树。每次进页/切工程/提交后都调，不用一次性缓存。
 export func refresh(IdeApp app) {
     if g_panel is SCM => p {
         string root = g_rootCb(app)
         Array[Dict] items = []
+        int changeCount = 0
         if root == "" {
             p.branch.set_text("源代码管理 · 未打开工程")
             p.summary.set_text("用「文件 → 打开工程…」装载一个 git 仓库")
@@ -72,6 +85,7 @@ export func refresh(IdeApp app) {
             var st = git.status(root)
             if st.ok {
                 var changes = git.parse_status(st.out)
+                changeCount = changes.len()
                 Array[Dict] stagedItems = []
                 Array[Dict] workItems = []
                 for changes to d {
@@ -115,14 +129,29 @@ export func refresh(IdeApp app) {
                 }
                 string br = git.branch(root)
                 p.branch.set_text(if br == "" then "源代码管理" else br)
+                // ★ 2026-12-16：角标/摘要显示「改动块数」（等于 diff 里几处改动），不是文件数。
+                //   工作区 diff + 暂存区 diff 的 @@ 行数；未跟踪文件在 diff 视图合成 1 个 @@。
+                int hunks = 0
+                if changes.len() > 0 {
+                    var du = git.run(root, "diff --no-color --unified=0")
+                    hunks = _count_hunks(du.out)
+                    var dc = git.run(root, "diff --no-color --cached --unified=0")
+                    hunks = hunks + _count_hunks(dc.out)
+                    for changes to d2 {
+                        if _str(d2.get("xy", "")) == "??" { hunks = hunks + 1 }
+                    }
+                    if hunks == 0 { hunks = changes.len() }
+                }
+                changeCount = hunks
                 p.summary.set_text(if changes.len() == 0 then "工作树干净" else
-                                   (_str(changes.len()) + " 个改动"))
+                                   (_str(hunks) + " 处改动 · " + _str(changes.len()) + " 个文件"))
             } else {
                 p.branch.set_text("源代码管理 · 非 git 仓库")
                 p.summary.set_text(st.out.trim())
             }
         }
         p.tree.set_items(items)
+        g_countCb(app, changeCount)
     }
 }
 

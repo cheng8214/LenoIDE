@@ -10,9 +10,17 @@ import "../app/app_actions.leno" as act
 import "scm_panel.leno" as scm
 import "theme.leno" as th
 
+Button? g_gitBtn = null
+
+// 源代码管理更改数角标（由 SCM 刷新经 app_layout 注入调用）
+export func set_scm_count(int n) {
+    var b = g_gitBtn
+    if b is Button => btn { btn.set_badge(if n > 0 then _str(n) else "") }
+}
+
 func abtn(string icon, string tip): Button {
     var b = SDL3.createButton({
-        text: "", w: 40, h: 40,
+        text: "", w: 40, h: 40, font_size: 11.0,
         image_path: th.icon_path(icon), image_size: 19,
         image_tint: th.ICON_MUTED,
         bg_color: th.BG_ACTIVITY, hover_color: th.BG_PANEL2,
@@ -39,6 +47,7 @@ export func build_activity(IdeApp app): VBox {
         var b = abtn(d[0], d[1])
         var tip = d[1]
         var idx = i
+        if i == 2 { g_gitBtn = b }
         if i == 0 { b.set_selected(true) }
         b.on_click(func() {
             for app.activity.len() to k { app.activity[k].set_selected(false) }

@@ -1,13 +1,12 @@
-// ui/diff_view.leno —— 单文件 unified diff 查看 / 改动块跳转 / 逐行暂存取消暂存（2026-12-15）
+// ui/diff_view.leno —— 单文件 diff 查看（左右并排对照）/ 改动块跳转 / 逐行暂存取消暂存（2026-12-16 改版）
 //
-// 为什么用只读 Edit 画 diff：
-//   · 框架 Edit 自带行号 / 滚动 / 高亮 / 行内装饰（kind=1 背景色）与 gutter 点击回调，
-//     不必再造一个自绘控件；增删行用绿色/红色文字 + 淡底，hunk 头用主色；
-//   · 逐行暂存/取消暂存走"基于 index/HEAD 原文 + diff hunk 重建目标内容 → hash-object →
-//     update-index --cacheinfo"，不依赖 `git apply` 拼补丁（补丁上下文/CRLF/行号容易失败）。
-//   · 与 app_actions 不成环：Git 调用在本模块内；刷新 SCM 面板调 scm.refresh；日志由应用注入回调。
+// 为什么用自绘 Canvas 做左右并排：
+//   · 之前用只读 Edit 画 unified diff，一行增/删拆成上下两条，对照不直观；
+//     现在旧/新两栏同排对齐：删行左红、加行右绿，中间箭头，改动一目了然；
+//   · 仍保留按 diff hunk 重建内容 + hash-object + update-index 的逐行暂存方案；
+//   · 点左/右行号暂存该侧改动行，点 @@ 块头条暂存整块；画布自带滚轮滚动，无 UI 阻塞。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, Label, Button, Edit, HiSpan, EditDecoration, Color)
+use SDL3.(VBox, HBox, Label, Button, Canvas, Font, Renderer, Color, SDL_Rect, SystemCursor, Event, Scancode)
 import "Git" as git
 import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
@@ -18,6 +17,10 @@ import dirs
 import files
 import strings
 
+const float DIFF_ROW_H = 21.0
+const float DIFF_GUTTER_W = 46.0
+const float DIFF_CENTER_GAP = 28.0
+
 export struct DiffDoc {
     string title = ""
     string root = ""
@@ -27,18 +30,26 @@ export struct DiffDoc {
     bool untracked = false      // 未跟踪文件：diff 是合成的全 '+' 内容
     bool crlf = false           // 原文件是 CRLF 行尾（diff 显示用 LF，重建内容时补回 \r）
     bool conflict = false       // 合并冲突文件（不解析 hunk、禁用逐行暂存，提示手动解决）
-    Edit ed
+    Canvas canvas
     Label info
-    Array[Dict] hunks = []      // {oldStart, oldCount, newStart, newCount, lines:[{kind,text,out}]}
-    Array[int] hunkLines = []   // @@ 行在 diff Edit 里的行号（0 基）
-    Array[int] lnHunk = []      // diff 输出每一行→所属 hunk（-1 = 非改动行）
-    Array[int] lnIdx = []       // diff 输出每一行→hunk 内第几行（-1 = 非改动行）
+    Array[Dict] hunks = []      // {oldStart, oldCount, newStart, newCount, header, lines:[{kind,text,out,nl}]}
+    Array[int] hunkLines = []   // @@ 行在 unified diff 文本里的行号（0 基，legacy toggle_line 用）
+    Array[int] lnHunk = []      // unified diff 每一行→所属 hunk（-1 = 非改动行）
+    Array[int] lnIdx = []       // unified diff 每一行→hunk 内第几行（-1 = 非改动行）
+    Array[Dict] rows = []       // 并排展示行：{type:hunk/line/raw, ...}
+    Array[int] hunkRows = []    // @@ 块头行在 rows 里的下标（0 基）
+    float scrollY = 0.0
+    float viewW = 0.0
+    float viewH = 0.0
+    bool sbDrag = false
+    float sbOff = 0.0
     int curHunk = -1
 }
 
 Array[DiffDoc] g_docs = []
 string g_logPrefix = "diff: "
 var g_logCb = func(IdeApp app, string msg) { }
+Font? g_font = null
 
 export func on_log(func(IdeApp, string):void cb) { g_logCb = cb }
 func _log(IdeApp app, string msg) { g_logCb(app, g_logPrefix + msg) }
@@ -47,7 +58,13 @@ export func reset_for_rebuild() {
     g_docs = []
 }
 
-// 找当前标签对应的 diff 文档（没有返回 null）
+func _font(): Font {
+    if g_font is Font => f { return f }
+    Font nf = SDL3.createFont(th.CODE_FONT, 13.5)
+    g_font = nf
+    return nf
+}
+
 func _active_doc(IdeApp app): DiffDoc? {
     if app.activeTab < 0 or app.activeTab >= app.tabNames.len() { return null }
     string title = app.tabNames[app.activeTab]
@@ -64,40 +81,7 @@ func _doc_by_title(string title): DiffDoc? {
     return null
 }
 
-func _is_diff_title(string title): bool {
-    return title.ends_with("（diff）") or title.ends_with("（暂存 diff）")
-}
-
-func _diff_spans(string line, int li): Array[HiSpan] {
-    Array[HiSpan] out = []
-    if line == "" { return out }
-    Color col = -1
-    if line.starts_with("diff --git") or line.starts_with("index ")
-       or line.starts_with("--- ") or line.starts_with("+++ ")
-       or line.starts_with("new file") or line.starts_with("deleted file")
-       or line.starts_with("old mode") or line.starts_with("new mode")
-       or line.starts_with("Binary files") or line.starts_with("similarity ") {
-        col = th.MUTED
-    } eif line.starts_with("@@") {
-        col = th.ACCENT
-    } eif line.starts_with("+") {
-        col = th.GREEN
-    } eif line.starts_with("-") {
-        col = th.RED
-    } eif line.starts_with("\\") {
-        col = th.MUTED
-    } else {
-        return out
-    }
-    var s = new HiSpan()
-    s.start = 0
-    s.end = line.len()
-    s.color = col
-    out.add(s)
-    return out
-}
-
-// 解析 "@@ -a[,b] +c[,d] @@" 的四个数字；解析失败返回 []
+// ==================== unified diff 解析（仍供行重建 / legacy 行号映射） ====================
 func _parse_range(string tok, string prefix): Array[int] {
     if not tok.starts_with(prefix) { return [] }
     string body = tok.take(1, tok.len() - 1)
@@ -114,7 +98,6 @@ func _parse_range(string tok, string prefix): Array[int] {
 }
 
 func _parse_hunk_header(string ln): Array[int] {
-    // @@ -a,b +c,d @@ ...（尾部可跟函数名）；@@@ ... 是合并冲突的组合 diff，不按普通 hunk 解析
     if ln.starts_with("@@@") { return [] }
     int p1 = strings.find(ln, "@@", 0)
     if p1 < 0 { return [] }
@@ -136,7 +119,6 @@ func _parse_hunk_header(string ln): Array[int] {
 
 func _norm_diff(string diff): string {
     string s = diff.replace("\r\n", "\n").replace("\r", "\n")
-    // git diff 末尾一个换行会让 Edit 多出一个空行；去掉尾部换行，行号与 split 一致
     int n = s.len()
     while n > 0 and s.slice(n - 1, n - 1) == "\n" {
         n = n - 1
@@ -145,10 +127,82 @@ func _norm_diff(string diff): string {
     return s.slice(0, n - 1)
 }
 
+func _pair_flush(Array[Dict] rows, Array[Dict] minus, Array[Dict] plus, int hi) {
+    int n = if minus.len() > plus.len() then minus.len() else plus.len()
+    for n to k {
+        Dict row = {
+            "type": "line", "hunk": hi,
+            "leftNo": -1, "rightNo": -1, "leftText": "", "rightText": "",
+            "leftKind": " ", "rightKind": " ", "leftLi": -1, "rightLi": -1
+        }
+        if k < minus.len() {
+            var m = minus[k]
+            row.set("leftNo", _int(m.get("no", -1)))
+            row.set("leftText", _str(m.get("text", "")))
+            row.set("leftKind", "-")
+            row.set("leftLi", _int(m.get("li", -1)))
+        }
+        if k < plus.len() {
+            var p = plus[k]
+            row.set("rightNo", _int(p.get("no", -1)))
+            row.set("rightText", _str(p.get("text", "")))
+            row.set("rightKind", "+")
+            row.set("rightLi", _int(p.get("li", -1)))
+        }
+        rows.add(row)
+    }
+    minus.clear()
+    plus.clear()
+}
+
+// 把 hunk 的 -/+ 行按位置配对成左右并排行（删一行 ↔ 加一行同排）
+func _build_side_rows(Array[Dict] hunks): Dict {
+    Array[Dict] rows = []
+    Array[int] hunkRows = []
+    for hunks.len() to hi {
+        var hk = hunks[hi]
+        rows.add({"type": "hunk", "hunk": hi, "text": _str(hk.get("header", "@@"))})
+        hunkRows.add(rows.len() - 1)
+        int oldNo = _int(hk.get("oldStart", 0))
+        int newNo = _int(hk.get("newStart", 0))
+        Array[Dict] minus = []
+        Array[Dict] plus = []
+        var lv = hk.get("lines", null)
+        if lv is Array => arr {
+            for arr.len() to li {
+                var il = arr[li]
+                if not (il is Dict) { continue }
+                Dict ld = il as Dict
+                string kind = _str(ld.get("kind", " "))
+                string txt = _str(ld.get("text", ""))
+                if kind == " " {
+                    _pair_flush(rows, minus, plus, hi)
+                    rows.add({
+                        "type": "line", "hunk": hi,
+                        "leftNo": oldNo, "rightNo": newNo,
+                        "leftText": txt, "rightText": txt,
+                        "leftKind": " ", "rightKind": " ",
+                        "leftLi": -1, "rightLi": -1
+                    })
+                    oldNo = oldNo + 1
+                    newNo = newNo + 1
+                } eif kind == "-" {
+                    minus.add({"no": oldNo, "text": txt, "li": li})
+                    oldNo = oldNo + 1
+                } eif kind == "+" {
+                    plus.add({"no": newNo, "text": txt, "li": li})
+                    newNo = newNo + 1
+                }
+            }
+        }
+        _pair_flush(rows, minus, plus, hi)
+    }
+    return {"rows": rows, "hunkRows": hunkRows}
+}
+
 func _parse_diff(string diffText): Dict {
     Array[Dict] hunks = []
     Array[int] hunkLines = []
-    Array[EditDecoration] decos = []
     var lines = strings.split(diffText, "\n")
     Array[int] lnHunk = []
     Array[int] lnIdx = []
@@ -163,16 +217,16 @@ func _parse_diff(string diffText): Dict {
             if r.len() >= 4 {
                 hi = hunks.len()
                 cur = []
-                hunks.add({"oldStart": r[0], "oldCount": r[1], "newStart": r[2], "newCount": r[3], "lines": []})
+                hunks.add({"oldStart": r[0], "oldCount": r[1], "newStart": r[2], "newCount": r[3],
+                           "header": ln, "lines": []})
                 hunkLines.add(i)
                 lnHunk[i] = hi
-                lnIdx[i] = -1      // -1 = 整块 hunk（点 @@ 行号暂存/取消暂存整个改动块）
+                lnIdx[i] = -1
             }
             continue
         }
         if hi < 0 or ln == "" { continue }
         if ln.starts_with("\\") {
-            // "\ No newline at end of file" 标记：作用于上一条 hunk 行
             if cur.len() > 0 {
                 Dict lastd = cur[cur.len() - 1]
                 lastd.set("nl", false)
@@ -185,56 +239,70 @@ func _parse_diff(string diffText): Dict {
             cur.add({"kind": kind, "text": body, "out": i, "nl": true})
             lnHunk[i] = hi
             lnIdx[i] = cur.len() - 1
-            if kind == "+" or kind == "-" {
-                var dec = new EditDecoration()
-                dec.line = i
-                dec.startCol = 0
-                dec.endCol = -1
-                dec.kind = 1
-                dec.color = if kind == "+" then th.GREEN else th.RED
-                decos.add(dec)
-            }
         }
     }
     if hi >= 0 { hunks[hi]["lines"] = cur }
-    return {"hunks": hunks, "hunkLines": hunkLines, "decos": decos,
-            "lnHunk": lnHunk, "lnIdx": lnIdx}
+    var sr = _build_side_rows(hunks)
+    return {"hunks": hunks, "hunkLines": hunkLines, "lnHunk": lnHunk, "lnIdx": lnIdx,
+            "rows": sr.get("rows", []), "hunkRows": sr.get("hunkRows", [])}
+}
+
+func _clamp_scroll(DiffDoc doc) {
+    float total = _float(doc.rows.len()) * DIFF_ROW_H
+    float maxS = total - doc.viewH
+    if maxS < 0.0 { maxS = 0.0 }
+    if doc.scrollY > maxS { doc.scrollY = maxS }
+    if doc.scrollY < 0.0 { doc.scrollY = 0.0 }
 }
 
 func _apply_doc_content(IdeApp app, DiffDoc doc, string diffText) {
     string text = _norm_diff(diffText)
-    if text == "" {
-        doc.hunks = []
-        doc.hunkLines = []
-        doc.lnHunk = []
-        doc.lnIdx = []
-        doc.curHunk = -1
-        doc.ed.set_text(if doc.staged then "（该文件暂存区没有差异）" else "（该文件工作区没有差异）")
-        doc.ed.set_decorations([])
-    } else {
-        var p = _parse_diff(text)
-        doc.hunks = p.get("hunks", [])
-        doc.hunkLines = p.get("hunkLines", [])
-        doc.lnHunk = p.get("lnHunk", [])
-        doc.lnIdx = p.get("lnIdx", [])
-        doc.curHunk = -1
-        doc.ed.set_text(text)
-        doc.ed.set_decorations(p.get("decos", []))
+    doc.rows = []
+    doc.hunkRows = []
+    doc.hunks = []
+    doc.hunkLines = []
+    doc.lnHunk = []
+    doc.lnIdx = []
+    doc.curHunk = -1
+    int nchg = 0
+    if text != "" {
+        if doc.conflict {
+            // 冲突文件：组合 diff（@@@），按原文只读显示（不支持并排解析/逐行暂存）
+            var rl = strings.split(text, "\n")
+            for rl to ln { doc.rows.add({"type": "raw", "text": ln}) }
+        } else {
+            var p = _parse_diff(text)
+            doc.hunks = p.get("hunks", [])
+            doc.hunkLines = p.get("hunkLines", [])
+            doc.lnHunk = p.get("lnHunk", [])
+            doc.lnIdx = p.get("lnIdx", [])
+            doc.rows = p.get("rows", [])
+            doc.hunkRows = p.get("hunkRows", [])
+            nchg = doc.hunkRows.len()
+        }
     }
+    _clamp_scroll(doc)
     if doc.conflict {
         doc.info.set_text("合并冲突：请手动解决冲突后暂存（冲突文件不支持逐行暂存）")
+        SDL3.markFrameRedraw()
         return
     }
-    int nchg = doc.hunkLines.len()
-    string head = if doc.staged then "暂存区差异"
-                 eif doc.untracked then "未跟踪文件（全部为新增）"
-                 else "工作区差异"
-    string act = if doc.staged then "点行号取消暂存（行/整块）" else "点行号暂存（行/整块）"
+    string leftSide = if doc.staged then "HEAD"
+                    eif doc.untracked then "（空）"
+                    else "暂存区"
+    string rightSide = if doc.staged then "暂存区"
+                     eif doc.untracked then "工作区（全部新增）"
+                     else "工作区"
+    string head = "旧 " + leftSide + "  ↔  新 " + rightSide
+    string act = if doc.staged then "点行号/块头取消暂存" else "点行号/块头暂存"
     if nchg == 0 {
-        doc.info.set_text(head + " · 无改动")
+        doc.info.set_text(if text == "" then
+            (if doc.staged then "（该文件暂存区没有差异）" else "（该文件工作区没有差异）")
+            else head + " · 无改动")
     } else {
         doc.info.set_text(head + " · " + _str(nchg) + " 处改动（↑↓ 跳改动；" + act + "）")
     }
+    SDL3.markFrameRedraw()
 }
 
 // 重新取该文件的 diff 并刷新视图
@@ -242,13 +310,11 @@ func refresh_doc(IdeApp app, DiffDoc doc) {
     string diffText = ""
     doc.conflict = git.is_conflict(doc.root, doc.path)
     if doc.conflict {
-        // 合并冲突：git diff 输出组合 diff（@@@）；只读展示 + 禁止逐行暂存
         var rc = git.diff_path(doc.root, doc.path, false)
         string rawC = if rc.ok then rc.out else ""
         doc.crlf = strings.has(rawC, "\r\n")
         diffText = rawC
     } eif doc.untracked and not doc.staged {
-        // 未跟踪文件：按工作区内容合成全 '+' diff
         var raw = files.read(doc.absPath)
         doc.crlf = strings.has(raw, "\r\n")
         var ls = strings.split(raw.replace("\r\n", "\n"), "\n")
@@ -265,6 +331,228 @@ func refresh_doc(IdeApp app, DiffDoc doc) {
         diffText = rawOut
     }
     _apply_doc_content(app, doc, diffText)
+}
+
+// ==================== 并排绘制 ====================
+func _raw_color(string line): Color {
+    if line.starts_with("@@@") { return th.ACCENT }
+    if line.starts_with("++") or line.starts_with("+") { return th.GREEN }
+    if line.starts_with("--") or line.starts_with("-") { return th.RED }
+    if line.starts_with("diff ") or line.starts_with("index ")
+       or line.starts_with("---") or line.starts_with("+++") { return th.MUTED }
+    return th.TEXT
+}
+
+func _draw_diff(IdeApp app, DiffDoc doc, Renderer r, float ox, float oy, float cw, float ch) {
+    doc.viewW = cw
+    doc.viewH = ch
+    _clamp_scroll(doc)
+    var font = _font()
+    if not font.ok { return }
+    float rowH = DIFF_ROW_H
+    float mid = ox + cw * 0.5
+    float leftW = cw * 0.5 - DIFF_CENTER_GAP * 0.5
+    float rightX = ox + cw * 0.5 + DIFF_CENTER_GAP * 0.5
+    float rightW = cw - (rightX - ox)
+    int n = doc.rows.len()
+    if n == 0 {
+        // 空 diff：居中提示
+        r.setColor(th.MUTED)
+        string msg = if doc.staged then "（该文件暂存区没有差异）" else "（该文件工作区没有差异）"
+        var[float, float](tw, th2) = font.measureString(msg)
+        r.drawText(font, msg, ox + (cw - tw) / 2.0, oy + (ch - th2) / 2.0, th.MUTED)
+        return
+    }
+    float y0 = oy - doc.scrollY
+    // 1) 行背景 / 块头 / 行号 / 中缝箭头 / 分隔线
+    for n to ri {
+        float y = y0 + _float(ri) * rowH
+        if y + rowH < oy or y > oy + ch { continue }
+        var row = doc.rows[ri]
+        string typ = _str(row.get("type", "line"))
+        if typ == "hunk" {
+            bool cur = (doc.curHunk >= 0 and doc.curHunk < doc.hunkRows.len()
+                        and doc.hunkRows[doc.curHunk] == ri)
+            r.setColor(if cur then th.ACCENT_SOFT else th.BG_PANEL)
+            r.fillRect(ox, y, cw, rowH)
+            r.setColor(th.LINE)
+            r.drawLine(ox, y + rowH - 1.0, ox + cw, y + rowH - 1.0)
+            string ht = _str(row.get("text", ""))
+            // 优先展示 @@ 本身（截到气泡可读长度）
+            r.drawText(font, ht, ox + 8.0, y + 3.0, th.ACCENT)
+            continue
+        }
+        if typ == "raw" {
+            string rt = _str(row.get("text", ""))
+            r.drawText(font, rt, ox + 8.0, y + 3.0, _raw_color(rt))
+            continue
+        }
+        string lk = _str(row.get("leftKind", " "))
+        string rk = _str(row.get("rightKind", " "))
+        // 红/绿改动底色（轻量透明色；浅/深主题都压得住）
+        if lk == "-" {
+            r.setColor(#F8514929)
+            r.fillRect(ox, y, leftW, rowH)
+        }
+        if rk == "+" {
+            r.setColor(#3FB95029)
+            r.fillRect(rightX, y, rightW, rowH)
+        }
+        // 中央分隔 + 改动箭头
+        r.setColor(th.LINE)
+        r.drawLine(mid, y, mid, y + rowH)
+        if lk == "-" or rk == "+" {
+            r.setColor(th.MUTED)
+            r.drawText(font, "→", mid - 5.0, y + 3.0, th.MUTED)
+        }
+        // 行号（左右各自，右对齐 gutter）
+        int lno = _int(row.get("leftNo", -1))
+        int rno = _int(row.get("rightNo", -1))
+        float gy = y + 3.0
+        if lno >= 0 {
+            string s = _str(lno)
+            var[float, float](nw, nh) = font.measureString(s)
+            r.drawText(font, s, ox + DIFF_GUTTER_W - 8.0 - nw, gy,
+                       if lk == "-" then th.RED else th.DIM)
+        }
+        if rno >= 0 {
+            string s2 = _str(rno)
+            var[float, float](nw2, nh2) = font.measureString(s2)
+            r.drawText(font, s2, rightX + DIFF_GUTTER_W - 8.0 - nw2, gy,
+                       if rk == "+" then th.GREEN else th.DIM)
+        }
+    }
+    // 2) 左栏正文（裁剪在左栏正文区内，长行不串到中缝/右栏）
+    if leftW > DIFF_GUTTER_W + 4.0 {
+        var rcL = SDL_Rect.malloc()
+        rcL.x = _int(ox + DIFF_GUTTER_W + 2.0)
+        rcL.y = _int(oy)
+        rcL.w = _int(leftW - DIFF_GUTTER_W - 4.0)
+        rcL.h = _int(ch)
+        r.pushClipRect(rcL.to_ptr())
+        for n to ri {
+            float y = y0 + _float(ri) * rowH
+            if y + rowH < oy or y > oy + ch { continue }
+            var row = doc.rows[ri]
+            if _str(row.get("type", "")) != "line" { continue }
+            string tx = _str(row.get("leftText", ""))
+            if tx != "" { r.drawText(font, tx, ox + DIFF_GUTTER_W + 4.0, y + 3.0, th.TEXT) }
+        }
+        r.popClipRect()
+        rcL.free()
+    }
+    // 3) 右栏正文
+    if rightW > DIFF_GUTTER_W + 4.0 {
+        var rcR = SDL_Rect.malloc()
+        rcR.x = _int(rightX + DIFF_GUTTER_W + 2.0)
+        rcR.y = _int(oy)
+        rcR.w = _int(rightW - DIFF_GUTTER_W - 4.0)
+        rcR.h = _int(ch)
+        r.pushClipRect(rcR.to_ptr())
+        for n to ri {
+            float y = y0 + _float(ri) * rowH
+            if y + rowH < oy or y > oy + ch { continue }
+            var row = doc.rows[ri]
+            if _str(row.get("type", "")) != "line" { continue }
+            string tx = _str(row.get("rightText", ""))
+            if tx != "" { r.drawText(font, tx, rightX + DIFF_GUTTER_W + 4.0, y + 3.0, th.TEXT) }
+        }
+        r.popClipRect()
+        rcR.free()
+    }
+    // 4) 可拖动滚动条（总高超出时显示；拖滑块/点轨道/滚轮都能滚）
+    float totalH = _float(n) * rowH
+    if totalH > ch {
+        float trackX = ox + cw - 11.0
+        float thumbH = ch * ch / totalH
+        if thumbH < 24.0 { thumbH = 24.0 }
+        float maxS = totalH - ch
+        float ty = oy + (ch - thumbH) * (if maxS > 0.0 then doc.scrollY / maxS else 0.0)
+        r.setColor(th.BG_PANEL2)
+        r.fillRoundedRect(trackX, oy + 1.0, 8.0, ch - 2.0, 4.0)
+        r.setColor(th.DIM)
+        r.fillRoundedRect(trackX + 1.0, ty, 6.0, thumbH, 3.0)
+    }
+}
+
+func _scrollbar_metrics(DiffDoc doc): Array[float] {
+    float totalH = _float(doc.rows.len()) * DIFF_ROW_H
+    if totalH <= doc.viewH or doc.viewH <= 0.0 { return [] }
+    float thumbH = doc.viewH * doc.viewH / totalH
+    if thumbH < 24.0 { thumbH = 24.0 }
+    if thumbH > doc.viewH { thumbH = doc.viewH }
+    float maxS = totalH - doc.viewH
+    float ty = (doc.viewH - thumbH) * (if maxS > 0.0 then doc.scrollY / maxS else 0.0)
+    return [thumbH, ty]
+}
+
+func _sb_scroll_to(DiffDoc doc, float thumbTop) {
+    float totalH = _float(doc.rows.len()) * DIFF_ROW_H
+    if totalH <= doc.viewH or doc.viewH <= 0.0 { return }
+    var tm = _scrollbar_metrics(doc)
+    if tm.len() < 2 { return }
+    float thumbH = tm[0]
+    float maxS = totalH - doc.viewH
+    float denom = doc.viewH - thumbH
+    if denom <= 0.0 { doc.scrollY = 0.0; return }
+    doc.scrollY = thumbTop / denom * maxS
+    _clamp_scroll(doc)
+}
+
+func _diff_mousedown(DiffDoc doc, float cx, float cy) {
+    doc.sbDrag = false
+    if doc.viewW <= 0.0 or doc.viewH <= 0.0 { return }
+    float totalH = _float(doc.rows.len()) * DIFF_ROW_H
+    if totalH <= doc.viewH { return }
+    float trackX = doc.viewW - 16.0
+    if cx < trackX or cy < 0.0 or cy > doc.viewH { return }
+    var tm = _scrollbar_metrics(doc)
+    if tm.len() < 2 { return }
+    float thumbH = tm[0]
+    float ty = tm[1]
+    if cy >= ty and cy <= ty + thumbH {
+        doc.sbDrag = true
+        doc.sbOff = cy - ty
+    } else {
+        // 点轨道：滑块中心跳到鼠标处
+        doc.sbDrag = true
+        doc.sbOff = thumbH * 0.5
+        _sb_scroll_to(doc, cy - doc.sbOff)
+    }
+    SDL3.markFrameRedraw()
+}
+
+func _diff_drag(DiffDoc doc, float cx, float cy) {
+    if not doc.sbDrag { return }
+    _sb_scroll_to(doc, cy - doc.sbOff)
+    SDL3.markFrameRedraw()
+}
+
+func _diff_click(IdeApp app, DiffDoc doc, float cx, float cy) {
+    float rowH = DIFF_ROW_H
+    int ri = _int((cy + doc.scrollY) / rowH)
+    if ri < 0 or ri >= doc.rows.len() { return }
+    var row = doc.rows[ri]
+    string typ = _str(row.get("type", ""))
+    if typ == "raw" { return }
+    if typ == "hunk" {
+        _toggle_target(app, doc, _int(row.get("hunk", -1)), -1)
+        return
+    }
+    if typ != "line" { return }
+    // 点击坐标按画布宽度分左右两栏 gutter
+    float rightX = doc.viewW * 0.5 + DIFF_CENTER_GAP * 0.5
+    if cx >= 0.0 and cx <= DIFF_GUTTER_W {
+        int li = _int(row.get("leftLi", -1))
+        if li >= 0 { _toggle_target(app, doc, _int(row.get("hunk", -1)), li) }
+        else { app.set_status("这一行不是改动行（点左栏红色删除行号）") }
+    } eif cx >= rightX and cx <= rightX + DIFF_GUTTER_W {
+        int li2 = _int(row.get("rightLi", -1))
+        if li2 >= 0 { _toggle_target(app, doc, _int(row.get("hunk", -1)), li2) }
+        else { app.set_status("这一行不是改动行（点右栏绿色新增行号）") }
+    } else {
+        app.set_status("点左侧红色行号 / 右侧绿色行号可暂存或取消暂存该行")
+    }
 }
 
 // 打开某文件的 diff（已存在同标题 diff 标签就切过去并刷新）
@@ -295,16 +583,6 @@ export func open_diff(IdeApp app, string root, string relPath, bool staged, bool
     bar.add(info, {grow: 1, shrink: 1, align: 1})
     page.add(bar, {basis: 26, shrink: 0, align: 3})
 
-    var ed = SDL3.createEdit({
-        multiline: true, readonly: true, font_size: 13.5, font_path: th.CODE_FONT,
-        line_numbers: true, gutter_text_color: th.DIM,
-        bg_color: th.BG_CODE, text_color: th.TEXT, border: false,
-        current_line: true, wordWrap: false,
-        fold_arrows: false, bracket_color: false
-    })
-    ed.set_highlighter(func(string line, int li): Array[HiSpan] { return _diff_spans(line, li) })
-    page.add(ed, {grow: 1, shrink: 1, align: 3})
-
     var doc = new DiffDoc()
     doc.title = title
     doc.root = root
@@ -312,29 +590,69 @@ export func open_diff(IdeApp app, string root, string relPath, bool staged, bool
     doc.absPath = dirs.join(root, relPath)
     doc.staged = staged
     doc.untracked = untracked
-    doc.ed = ed
     doc.info = info
+
+    var canvas = SDL3.createCanvas({bg_color: th.BG_CODE, border: false,
+                                    cursor: SystemCursor.DEFAULT})
+    doc.canvas = canvas
+    canvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+        _draw_diff(app, doc, r, ox, oy, cw, ch)
+    })
+    canvas.on_click(func(float cx, float cy, int btn) {
+        _diff_click(app, doc, cx, cy)
+    })
+    canvas.on_mouse_down(func(float cx, float cy, int btn) {
+        _diff_mousedown(doc, cx, cy)
+    })
+    canvas.on_drag(func(float cx, float cy, float dx, float dy) {
+        _diff_drag(doc, cx, cy)
+    })
+    canvas.on_mouse_up(func(float cx, float cy, int btn) {
+        doc.sbDrag = false
+    })
+    canvas.on_wheel(func(float cx, float cy, float dx, float dy) {
+        doc.scrollY = doc.scrollY - dy * 48.0
+        _clamp_scroll(doc)
+        SDL3.markFrameRedraw()
+    })
+    canvas.on_key(func(Event e): bool {
+        if not e.isKeyDown() { return false }
+        int sc = e.scancode()
+        float page = doc.viewH - DIFF_ROW_H * 2.0
+        if page < DIFF_ROW_H * 4.0 { page = DIFF_ROW_H * 8.0 }
+        if sc == Scancode.PAGEDOWN {
+            doc.scrollY = doc.scrollY + page
+        } eif sc == Scancode.PAGEUP {
+            doc.scrollY = doc.scrollY - page
+        } eif sc == Scancode.HOME {
+            doc.scrollY = 0.0
+        } eif sc == Scancode.END {
+            doc.scrollY = 999999.0
+        } eif sc == Scancode.DOWN {
+            doc.scrollY = doc.scrollY + DIFF_ROW_H
+        } eif sc == Scancode.UP {
+            doc.scrollY = doc.scrollY - DIFF_ROW_H
+        } else {
+            return false
+        }
+        _clamp_scroll(doc)
+        SDL3.markFrameRedraw()
+        return true
+    })
+    page.add(canvas, {grow: 1, shrink: 1, align: 3})
     g_docs.add(doc)
-
-    // 点行号（gutter）切换该改动行的暂存 / 取消暂存
-    string titleKey = title
-    SDL3.edit_on_gutter(ed, func(int line, int btn) { toggle_line(app, titleKey, line) })
-
     refresh_doc(app, doc)
     editor.add_view_page(app, title, dirs.join(root, relPath), page)
-
-    // 点行号后立刻可用键盘 ↑↓；焦点放到 diff 文本上
-    app.win.addTimerOnce(1, func() { app.win.focus_widget(ed) })
+    app.win.addTimerOnce(1, func() { app.win.focus_widget(canvas) })
 }
 
-// 输出一行旧内容（来自 oldLines；最后一行是否有换行由原文件决定）
+// ==================== 逐行 / 整块暂存（同前：重建 blob 写 index） ====================
 func _add_old_out(Array[string] outT, Array[bool] outN, Array[string] oldLines, int idx, bool oldTrailingNl) {
     if idx < 0 or idx >= oldLines.len() { return }
     outT.add(oldLines[idx])
     outN.add(idx < oldLines.len() - 1 or oldTrailingNl)
 }
 
-// 输出一行新内容（来自 diff 的 + 行；nl=false 表示该行末尾没有换行符 / 无尾换行标记）
 func _add_new_out(Array[string] outT, Array[bool] outN, string txt, bool nl, bool crlf) {
     string t = txt
     if crlf and nl and not strings.ends_with(t, "\r") { t = t + "\r" }
@@ -342,9 +660,6 @@ func _add_new_out(Array[string] outT, Array[bool] outN, string txt, bool nl, boo
     outN.add(nl)
 }
 
-// 从旧内容 + diff hunk 按选中行重建新内容（stageMode=true：把选中行应用到 index；
-// false：把选中行从暂存区撤回 HEAD 状态）。targetL=-1 表示整块 hunk。
-// 每行单独带 nl 标志：文件末尾没有换行符（"\ No newline at end of file"）也能原样保留。
 func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, bool stageMode, bool crlf): string {
     Array[string] oldLines = []
     if oldText != "" {
@@ -400,7 +715,6 @@ func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, b
                 }
             }
         }
-        // 某些 hunk 的旧行数与 cursor 推进可能因空行等略有差异：以 cursor 自然位置继续
         if oldCount == 0 and cursor < os { cursor = os }
     }
     while cursor < oldLines.len() {
@@ -417,23 +731,13 @@ func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, b
     return res
 }
 
-export func toggle_line(IdeApp app, string title, int line) {
-    var dv = _doc_by_title(title)
-    if not (dv is DiffDoc) { return }
-    DiffDoc doc = dv as DiffDoc
+func _toggle_target(IdeApp app, DiffDoc doc, int hi, int li) {
     if doc.conflict {
         app.set_status("合并冲突文件不支持逐行暂存，请先手动解决冲突并暂存")
         return
     }
-    if line < 0 or line >= doc.lnHunk.len() { return }
-    int hi = doc.lnHunk[line]
-    int li = doc.lnIdx[line]
-    if hi < 0 {
-        app.set_status("这一行不是改动行（请在 + / - 或 @@ 行号上点击）")
-        return
-    }
+    if hi < 0 { return }
     bool wholeHunk = li < 0
-    // 取对比基准原文：staged 用 HEAD（old）但当前 index 另取；未暂存直接用 index
     string oldText = ""
     string curIndex = ""
     var ri = git.show_file(doc.root, ":", doc.path)
@@ -465,18 +769,34 @@ export func toggle_line(IdeApp app, string title, int line) {
         return
     }
     string what = if stageMode then "已暂存" else "已取消暂存"
-    string target = if wholeHunk then "整块改动" else ("第 " + _str(line + 1) + " 行（diff 行）")
+    string target = if wholeHunk then "整块改动" else ("第 " + _str(li + 1) + " 个改动行")
     _log(app, what + " " + doc.path + " 的" + target)
     app.set_status(what + " " + dirs.basename(doc.path) + (if wholeHunk then " 的整块改动" else " 的一行"))
-    if doc.untracked and stageMode {
-        // 未跟踪文件一旦写入 index 就不再是"未跟踪"：后续 diff 走普通工作区 diff
-        doc.untracked = false
-    }
+    if doc.untracked and stageMode { doc.untracked = false }
     refresh_doc(app, doc)
     scm.refresh(app)
 }
 
-// 面包屑条右上角 ↑ / ↓：在改动块（@@）间跳转，到头绕回
+// 兼容旧接口：line = unified diff 文本行号（0 基）
+export func toggle_line(IdeApp app, string title, int line) {
+    var dv = _doc_by_title(title)
+    if not (dv is DiffDoc) { return }
+    DiffDoc doc = dv as DiffDoc
+    if doc.conflict {
+        app.set_status("合并冲突文件不支持逐行暂存，请先手动解决冲突并暂存")
+        return
+    }
+    if line < 0 or line >= doc.lnHunk.len() { return }
+    int hi = doc.lnHunk[line]
+    int li = doc.lnIdx[line]
+    if hi < 0 {
+        app.set_status("这一行不是改动行（请在 + / - 或 @@ 行号上点击）")
+        return
+    }
+    _toggle_target(app, doc, hi, li)
+}
+
+// 面包屑条右上角 ↑ / ↓：在改动块间跳转，到头绕回
 export func goto_hunk(IdeApp app, int dir) {
     var dv = _active_doc(app)
     if not (dv is DiffDoc) {
@@ -484,30 +804,25 @@ export func goto_hunk(IdeApp app, int dir) {
         return
     }
     DiffDoc doc = dv as DiffDoc
-    int n = doc.hunkLines.len()
+    int n = doc.hunkRows.len()
     if n == 0 {
         app.set_status("当前 diff 没有可跳转的改动")
         return
     }
-    int curLine = doc.ed.get_cursor_line()
     int next = -1
-    if dir > 0 {
-        for n to i {
-            if doc.hunkLines[i] > curLine { next = i; break }
-        }
-        if next < 0 { next = 0 }
+    if doc.curHunk < 0 or doc.curHunk >= n {
+        next = if dir > 0 then 0 else n - 1
+    } eif dir > 0 {
+        next = doc.curHunk + 1
+        if next >= n { next = 0 }
     } else {
-        int k = n - 1
-        while k >= 0 {
-            if doc.hunkLines[k] < curLine { next = k; break }
-            k = k - 1
-        }
+        next = doc.curHunk - 1
         if next < 0 { next = n - 1 }
     }
     doc.curHunk = next
-    int ln = doc.hunkLines[next]
-    doc.ed.set_cursor(ln, 0)
-    doc.ed.scroll_to_line(ln)
-    app.win.focus_widget(doc.ed)
-    app.set_status("改动 " + _str(next + 1) + "/" + _str(n) + " · 行 " + _str(ln + 1))
+    int row = doc.hunkRows[next]
+    doc.scrollY = _float(row) * DIFF_ROW_H - 8.0
+    _clamp_scroll(doc)
+    SDL3.markFrameRedraw()
+    app.set_status("改动 " + _str(next + 1) + "/" + _str(n))
 }

@@ -179,6 +179,7 @@ func close_project_now(IdeApp app) {
     g_termCwd = ""                   // 终端回到"当前进程目录"（term_prompt 里回退 dirs.cwd()）
     term_refresh(app)
     side.refresh_widget_tree(app)    // 右侧控件树跟着清空
+    scm.refresh(app)                 // 清空 SCM 页与活动栏更改数角标
     sync_menu_checks(app)            // 「关闭当前工程」自己变成禁用
     app.set_status("已关闭工程: " + root)
 }
@@ -219,6 +220,7 @@ export func open_project_dir(IdeApp app, string dir, bool openEntry = true) {
     // ★ 2026-12-09：workspace 文件写完之后再启动监控，避免自己写文件触发一次假刷新。
     bool watching = tree_watch_start(app)
     if openEntry and entryAbs != "" and files.exists(entryAbs) { open_path(app, entryAbs) }
+    scm.refresh(app)                  // 打开工程即刷新 SCM 页/活动栏角标（有 git 仓库时）
     string tail = if watching then " · 目录自动刷新已开启" else " · 目录监控启动失败"
     if entryAbs != "" {
         app.set_status("已打开工程: " + root + "（入口 " + info.entry + "）" + tail)
@@ -1768,6 +1770,7 @@ export func save(IdeApp app) {
         side.refresh_widget_tree(app)      // 结构可能刚改过 ⇒ 保存后刷新控件树
         // 2026-12-16：只增量重扫当前文件（原来每次保存都同步重扫全工程，工程大就卡）
         side.refresh_outline_after_save(app, g_projectRoot, [path], path)
+        scm.refresh(app)                   // 更新 SCM 树与活动栏更改数
         app.set_status("已保存 " + path)
         // 保存后跑一次 LSP 诊断（异步，不阻塞界面）。force：文本可能没变，
         // 但磁盘上被 import 的模块可能变了 ⇒ 强发一次 didChange 让服务端重编
@@ -1802,6 +1805,7 @@ export func save_all(IdeApp app) {
     }
     side.refresh_widget_tree(app)
     side.refresh_outline_after_save(app, g_projectRoot, saved, editor.active_path(app))
+    scm.refresh(app)
     if bad > 0 {
         app.set_status("保存全部：" + _str(n) + " 个成功，" + _str(bad) + " 个失败")
     } else {
