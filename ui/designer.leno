@@ -1842,6 +1842,12 @@ func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
     g_snapVX = -1.0                 // 新一次点击/拖动开始：先收掉上一次的辅助线
     g_snapHY = -1.0
     g_winResizeCorner = -1          // 每次新按下先清窗口缩放态；命中窗口柄时下面再置位
+    // ★ 2026-12-17：新按下必须先清掉上一次的拖动/缩放/框选态。
+    //   否则点到"布局托管"控件（_on_down 里拦掉、不设 g_dragIdx）时，上次残留的 g_dragIdx
+    //   仍在 ⇒ 拖动时移动的是上一个控件，而选择框/属性停在本次点的控件 ⇒ 内容原地/重影。
+    g_dragIdx = -1
+    g_resizeIdx = -1
+    g_boxing = false
     if g_pendId != "" { return }   // 工具箱拖放中：这次点击留给"放置"
     // ★ 2026-12-12：自绘标题栏区域先接住点击（菜单/标题/动作/系统按钮）。
     //   以前这里落到"点空白"，只显示窗口属性 ⇒ 预览里的菜单看着有却点不中。
