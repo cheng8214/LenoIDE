@@ -430,6 +430,101 @@ float g_oy = 0.0
 float g_canvasX = 0.0
 float g_canvasY = 0.0
 
+// ★ 2026-12-16：主区 .ui 设计页的视口滚动（横/竖滚动条可拖动，卡片 1:1 展示不再缩成小字）。
+const float DSB_SIZE = 12.0
+float g_dsbScrollX = 0.0
+float g_dsbScrollY = 0.0
+float g_dsbCw = 0.0
+float g_dsbCh = 0.0
+float g_dsbVw = 0.0
+float g_dsbVh = 0.0
+float g_dsbMaxX = 0.0
+float g_dsbMaxY = 0.0
+float g_dsbVT_Y = 2.0
+float g_dsbVT_H = 0.0
+float g_dsbVThumbY = 0.0
+float g_dsbVThumbH = 0.0
+float g_dsbHT_X = 2.0
+float g_dsbHT_W = 0.0
+float g_dsbHThumbX = 0.0
+float g_dsbHThumbW = 0.0
+bool g_dsbDragV = false
+bool g_dsbDragH = false
+float g_dsbDragOff = 0.0
+
+func _dsb_clamp() {
+    if g_dsbScrollX < 0.0 { g_dsbScrollX = 0.0 }
+    if g_dsbScrollX > g_dsbMaxX { g_dsbScrollX = g_dsbMaxX }
+    if g_dsbScrollY < 0.0 { g_dsbScrollY = 0.0 }
+    if g_dsbScrollY > g_dsbMaxY { g_dsbScrollY = g_dsbMaxY }
+}
+
+func _dsb_is_zone(float cx, float cy): bool {
+    if g_dsbCw <= 0.0 or g_dsbCh <= 0.0 { return false }
+    return cx >= g_dsbVw or cy >= g_dsbVh
+}
+
+func _dsb_v_from_thumb(float thumbY) {
+    float denom = g_dsbVT_H - g_dsbVThumbH
+    if g_dsbMaxY <= 0.0 or denom <= 0.0 { g_dsbScrollY = 0.0; return }
+    g_dsbScrollY = (thumbY - g_dsbVT_Y) / denom * g_dsbMaxY
+    _dsb_clamp()
+}
+
+func _dsb_h_from_thumb(float thumbX) {
+    float denom = g_dsbHT_W - g_dsbHThumbW
+    if g_dsbMaxX <= 0.0 or denom <= 0.0 { g_dsbScrollX = 0.0; return }
+    g_dsbScrollX = (thumbX - g_dsbHT_X) / denom * g_dsbMaxX
+    _dsb_clamp()
+}
+
+func _dsb_down(float cx, float cy): bool {
+    if g_dsbCw <= 0.0 or g_dsbCh <= 0.0 { return false }
+    if cx >= g_dsbVw {
+        if g_dsbMaxY > 0.0 {
+            if cy >= g_dsbVThumbY and cy <= g_dsbVThumbY + g_dsbVThumbH {
+                g_dsbDragV = true
+                g_dsbDragOff = cy - g_dsbVThumbY
+            } else {
+                g_dsbDragV = true
+                g_dsbDragOff = g_dsbVThumbH * 0.5
+                _dsb_v_from_thumb(cy - g_dsbDragOff)
+            }
+            SDL3.markFrameRedraw()
+        }
+        return true
+    }
+    if cy >= g_dsbVh {
+        if g_dsbMaxX > 0.0 {
+            if cx >= g_dsbHThumbX and cx <= g_dsbHThumbX + g_dsbHThumbW {
+                g_dsbDragH = true
+                g_dsbDragOff = cx - g_dsbHThumbX
+            } else {
+                g_dsbDragH = true
+                g_dsbDragOff = g_dsbHThumbW * 0.5
+                _dsb_h_from_thumb(cx - g_dsbDragOff)
+            }
+            SDL3.markFrameRedraw()
+        }
+        return true
+    }
+    return false
+}
+
+func _dsb_drag(float cx, float cy): bool {
+    if g_dsbDragV {
+        _dsb_v_from_thumb(cy - g_dsbDragOff)
+        SDL3.markFrameRedraw()
+        return true
+    }
+    if g_dsbDragH {
+        _dsb_h_from_thumb(cx - g_dsbDragOff)
+        SDL3.markFrameRedraw()
+        return true
+    }
+    return false
+}
+
 // ==================== 吸附（★ 2026-12-08）====================
 // 拖动时把控件的**边和中心线**吸到"卡片边界/中线"与"同级控件的边/中心线"上（阈值 6px），
 // 命中就画一条辅助线；没命中才退回 4px 栅格（栅格保证写回的是整数、好对齐）。
@@ -2816,6 +2911,14 @@ func _ui_walk(Array kids, int depth, any parent, string ptyp) {
 export func ui_load(string path) {
     // ★ 2026-12-11：换文件才清撤销栈/剪贴板；同文件的重载（每次改完都走这里）不能清
     bool newFile = (g_uiPath != path)
+    if g_uiMode or g_uiPath != "" {
+        if newFile {
+            g_dsbScrollX = 0.0
+            g_dsbScrollY = 0.0
+            g_dsbDragV = false
+            g_dsbDragH = false
+        }
+    }
     g_nodes = []
     g_rw = []
     g_docs = []
@@ -3348,7 +3451,70 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     g_canvasW = cw
     g_canvasH = ch
     if g_font == null { g_font = SDL3.createFontAuto(13.0) }
-    if not _fit_view(ox, oy, cw, ch) { return }
+    // ★ 2026-12-16：主区设计页不要自动缩小到看不清：固定 1:1，卡片大于视口时用
+    //   右侧竖滚动条 / 底部横滚动条拖动查看（也可滚轮）。底部/浮层/普通窗口的标题行
+    //   偏移仍由 g_viewTop 处理。
+    g_scale = 1.0
+    float sb = DSB_SIZE
+    float vw = cw - sb
+    float vh = ch - sb
+    if vw < 10.0 { vw = 10.0 }
+    if vh < 10.0 { vh = 10.0 }
+    float padL = 24.0
+    float padR = 24.0
+    float padT = 44.0
+    float padB = 24.0
+    float contentW = g_winW * g_scale + padL + padR
+    float contentH = (g_winH + g_viewTop) * g_scale + padT + padB
+    float maxSX = contentW - vw
+    if maxSX < 0.0 { maxSX = 0.0 }
+    float maxSY = contentH - vh
+    if maxSY < 0.0 { maxSY = 0.0 }
+    g_dsbCw = cw
+    g_dsbCh = ch
+    g_dsbVw = vw
+    g_dsbVh = vh
+    g_dsbMaxX = maxSX
+    g_dsbMaxY = maxSY
+    if g_dsbScrollX < 0.0 { g_dsbScrollX = 0.0 }
+    if g_dsbScrollX > maxSX { g_dsbScrollX = maxSX }
+    if g_dsbScrollY < 0.0 { g_dsbScrollY = 0.0 }
+    if g_dsbScrollY > maxSY { g_dsbScrollY = maxSY }
+    float extraX = if maxSX <= 0.0 then (vw - contentW) * 0.5 else 0.0
+    float extraY = if maxSY <= 0.0 then (vh - contentH) * 0.5 else 0.0
+    float vx0 = ox + extraX
+    float vy0 = oy + extraY
+    g_ox = vx0 + padL - g_dsbScrollX
+    float tbTop = vy0 + padT - g_dsbScrollY
+    g_oy = tbTop + g_viewTop * g_scale
+    // 滚动条滑块几何（命中/拖动共用）
+    g_dsbVT_Y = 2.0
+    g_dsbVT_H = vh - 4.0
+    if g_dsbVT_H < 1.0 { g_dsbVT_H = 1.0 }
+    float vThumbH = if maxSY > 0.0 then g_dsbVT_H * vh / contentH else g_dsbVT_H
+    if maxSY > 0.0 and vThumbH < 28.0 { vThumbH = 28.0 }
+    if vThumbH > g_dsbVT_H { vThumbH = g_dsbVT_H }
+    g_dsbVThumbH = vThumbH
+    g_dsbVThumbY = g_dsbVT_Y + (if maxSY > 0.0 then
+        (g_dsbVT_H - vThumbH) * g_dsbScrollY / maxSY else 0.0)
+    g_dsbHT_X = 2.0
+    g_dsbHT_W = vw - 4.0
+    if g_dsbHT_W < 1.0 { g_dsbHT_W = 1.0 }
+    float hThumbW = if maxSX > 0.0 then g_dsbHT_W * vw / contentW else g_dsbHT_W
+    if maxSX > 0.0 and hThumbW < 28.0 { hThumbW = 28.0 }
+    if hThumbW > g_dsbHT_W { hThumbW = g_dsbHT_W }
+    g_dsbHThumbW = hThumbW
+    g_dsbHThumbX = g_dsbHT_X + (if maxSX > 0.0 then
+        (g_dsbHT_W - hThumbW) * g_dsbScrollX / maxSX else 0.0)
+
+    // 预览内容裁进视口区（滚动条区域不被卡片压住）
+    var vclip = SDL_Rect.malloc()
+    vclip.x = _int(ox)
+    vclip.y = _int(oy)
+    vclip.w = _int(vw) + 1
+    vclip.h = _int(vh) + 1
+    r.pushClipRect(vclip.to_ptr())
+
     float ww = g_winW * g_scale
     float wh = g_winH * g_scale
     float titleSC = g_viewTop * g_scale
@@ -3421,10 +3587,30 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     }
     if g_nodes.len() == 0 and g_font != null {
         r.drawTextCentered(g_font, "这个 .ui 还没有控件（从下面工具箱拖进来）",
-                           ox, cw, oy + ch * 0.5 - 8.0, th.DIM)
+                           ox, vw, oy + vh * 0.5 - 8.0, th.DIM)
     }
     // 菜单编辑弹层画在最上层（运行时菜单也是浮在内容之上）
     if g_uiTitleBar { _draw_tb_menu_popup(r) }
+    r.popClipRect()
+    vclip.free()
+
+    // ---- 滚动条（右侧竖条 / 底部横条，常显；有溢出时滑块缩窄）----
+    r.setColor(th.BG_PANEL)
+    r.fillRect(ox + vw, oy, sb, ch)
+    r.fillRect(ox, oy + vh, vw, sb)
+    r.setColor(th.LINE)
+    r.drawLine(ox + vw, oy, ox + vw, oy + ch)
+    r.drawLine(ox, oy + vh, ox + cw, oy + vh)
+    // 竖滚动条
+    r.setColor(th.BG_PANEL2)
+    r.fillRoundedRect(ox + vw + 3.0, oy + g_dsbVT_Y, 6.0, g_dsbVT_H, 3.0)
+    r.setColor(if g_dsbMaxY > 0.0 then th.DIM else th.LINE)
+    r.fillRoundedRect(ox + vw + 3.0, oy + g_dsbVThumbY, 6.0, g_dsbVThumbH, 3.0)
+    // 横滚动条
+    r.setColor(th.BG_PANEL2)
+    r.fillRoundedRect(ox + g_dsbHT_X, oy + vh + 3.0, g_dsbHT_W, 6.0, 3.0)
+    r.setColor(if g_dsbMaxX > 0.0 then th.DIM else th.LINE)
+    r.fillRoundedRect(ox + g_dsbHThumbX, oy + vh + 3.0, g_dsbHThumbW, 6.0, 3.0)
 }
 
 // ==================== 右栏：.ui 模式下的「窗口属性 / 控件属性」====================
@@ -4571,6 +4757,14 @@ export func reset_for_rebuild() {
     g_uiMode = false
     g_uiPath = ""
     g_uiDoc = {}
+    g_dsbScrollX = 0.0
+    g_dsbScrollY = 0.0
+    g_dsbCw = 0.0
+    g_dsbCh = 0.0
+    g_dsbMaxX = 0.0
+    g_dsbMaxY = 0.0
+    g_dsbDragV = false
+    g_dsbDragH = false
     g_fs = []
     g_ff = []
     g_font = null
@@ -4656,18 +4850,35 @@ export func build_ui_page(IdeApp app, string path): VBox {
         _draw_ui(app, r, ox, oy, cw, ch)
     })
     canvas.on_mouse_down(func(float cx, float cy, int btn) {
+        if btn == 1 and _dsb_down(cx, cy) { return }
         _on_down(app, canvas, cx, cy, btn)
     })
     canvas.on_mouse_move(func(float cx, float cy) {
+        if _dsb_is_zone(cx, cy) {
+            canvas.set_cursor(SystemCursor.DEFAULT)
+            return
+        }
         pend_track(cx, cy)
         _update_cursor(canvas, cx, cy)
     })
     canvas.on_mouse_leave(func() { canvas.set_cursor(SystemCursor.DEFAULT) })
     canvas.on_drag(func(float cx, float cy, float dx, float dy) {
+        if _dsb_drag(cx, cy) { return }
         _on_drag(app, canvas, cx, cy, dx, dy)
     })
     canvas.on_mouse_up(func(float cx, float cy, int btn) {
+        if g_dsbDragV or g_dsbDragH {
+            g_dsbDragV = false
+            g_dsbDragH = false
+            return
+        }
         _on_up(app, canvas, cx, cy, btn)
+    })
+    canvas.on_wheel(func(float cx, float cy, float dx, float dy) {
+        g_dsbScrollY = g_dsbScrollY - dy * 42.0
+        g_dsbScrollX = g_dsbScrollX + dx * 42.0
+        _dsb_clamp()
+        SDL3.markFrameRedraw()
     })
     // ★ 2026-12-08：画布聚焦时的键盘操作（画布内按下即聚焦，见 sdl_canvas）：
     //   Delete / Backspace = 删除选中控件（含子树）
