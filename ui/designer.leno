@@ -1110,12 +1110,27 @@ func _relayout_all() {
 func _sync_geometry_after_drag(int idx) {
     if idx < 0 or idx >= g_nodes.len() { return }
     var nd = g_nodes[idx]
+    // ★ 2026-12-17：先记下"本次拖出来的几何"，relayout 后要还原到被拖节点上。
+    //   否则布局容器会把子项尺寸算回自然大小 ⇒ 布局托管的子项拖了等于没拖。
+    float ix = nd.x
+    float iy = nd.y
+    float iw = nd.w
+    float ih = nd.h
     var rb = g_rw[nd.widx]
     if rb.w != null {
-        rb.w.set_pos(nd.x, nd.y)
-        rb.w.set_size(nd.w, nd.h)
+        rb.w.set_pos(ix, iy)
+        rb.w.set_size(iw, ih)
     }
     _relayout_all()
+    // relayout 回读会把被拖节点的 w/h 冲掉 ⇒ 用拖出来的值覆盖回去，真控件也重设一次
+    g_nodes[idx].x = ix
+    g_nodes[idx].y = iy
+    g_nodes[idx].w = iw
+    g_nodes[idx].h = ih
+    if rb.w != null {
+        rb.w.set_pos(ix, iy)
+        rb.w.set_size(iw, ih)
+    }
     g_texDirty = true
 }
 
@@ -1778,7 +1793,8 @@ func _cursor_at(float cx, float cy): int {
     if wh >= 0 { return _window_handle_cursor(wh) }
     int h = _hit_handle(cx, cy)
     if h >= 0 {
-        if _layout_owned(g_nodes[g_sel].parentType) { return SystemCursor.NOT_ALLOWED }
+        // ★ 2026-12-17：.ui 设计页允许拖布局子项的柄 ⇒ 给正常缩放光标，不再 NOT_ALLOWED
+        if _layout_owned(g_nodes[g_sel].parentType) and not g_uiMode { return SystemCursor.NOT_ALLOWED }
         return _handle_cursor(h)
     }
     int i = _hit(cx, cy)
@@ -1923,7 +1939,10 @@ func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
     int corner = _hit_handle(cx, cy)
     if corner >= 0 {
         var sel = g_nodes[g_sel]
-        if _layout_owned(sel.parentType) {
+        // ★ 2026-12-17：.ui 设计页允许拖布局托管子项的柄 —— w/h 会写回 .ui，
+        //   运行时把它当自然尺寸（add 前 set_size）⇒ 拖完确实生效，不再是"画个柄却拖不动"。
+        //   底部源码设计器仍按老口径拒绝（那里 w/h 写回源码后布局会覆盖，改了也白改）。
+        if _layout_owned(sel.parentType) and not g_uiMode {
             app.set_status("设计器：" + sel.typ + " 在 " + sel.parentType + " 里，尺寸由布局决定")
         } else {
             var p = _to_design(cx, cy)
@@ -1933,6 +1952,10 @@ func _on_down(IdeApp app, Canvas cv, float cx, float cy, int btn) {
             g_origW = sel.w; g_origH = sel.h
             g_downX = p[0]; g_downY = p[1]
             g_resizeMoved = false
+            if g_uiMode and _layout_owned(sel.parentType) {
+                app.set_status("设计：" + sel.typ + " " + sel.name
+                               + " —— 拖柄改自然尺寸 w/h（写进 .ui；布局里 grow/align 可能撑满）")
+            }
         }
         _update_cursor(cv, cx, cy)
         SDL3.requestRedraw()
@@ -2050,21 +2073,32 @@ func _on_drag(IdeApp app, Canvas cv, float cx, float cy, float dx, float dy) {
         float nw = g_origW
         float nh = g_origH
         int c = g_resizeCorner
-        if c == 0 { nx = mx; ny = my; nw = g_origX + g_origW - mx; nh = g_origY + g_origH - my }
-        eif c == 1 { ny = my; nw = mx - g_origX; nh = g_origY + g_origH - my }
-        eif c == 2 { nx = mx; nw = g_origX + g_origW - mx; nh = my - g_origY }
-        eif c == 3 { nw = mx - g_origX; nh = my - g_origY }
-        eif c == 4 { nh = my - g_origY }   // 底边中点：x/y/w 都不动，只改高度
-        else { nw = mx - g_origX }         // ★ 2026-12-17：c==5 右边中点，x/y/h 都不动，只改宽度
-        if nw < 8.0 { nw = 8.0 }
-        if nh < 8.0 { nh = 8.0 }
-        // 缩的不许越过画布边界（用户："控件不能拖动来超过画布"）
-        if nw > g_winW { nw = g_winW }
-        if nh > g_winH { nh = g_winH }
+        // ★ 2026-12-17：按"锚定边"算，别用"越界就推 nx/ny"那套——
+        //   旧写法 `if nx+nw>g_winW { nx=g_winW-nw }` 在拖右柄时会把**左边缘**往左推，
+        //   用户实测"拖宽反而往反方向跑"。正确口径：拖右边 ⇒ 左边缘(g_origX)不动、只截 w；
+        //   拖下边 ⇒ 上边缘(g_origY)不动、只截 h；拖左边 ⇒ 右边缘不动、只截 w；拖上边 ⇒ 下边缘不动。
+        float right0 = g_origX + g_origW
+        float bottom0 = g_origY + g_origH
+        if c == 0 { nx = mx; ny = my; nw = right0 - nx; nh = bottom0 - ny }   // 左上：右下角锚定
+        eif c == 1 { ny = my; nw = mx - g_origX; nh = bottom0 - ny }           // 右上：左下角锚定
+        eif c == 2 { nx = mx; nw = right0 - nx; nh = my - g_origY }             // 左下：右上角锚定
+        eif c == 3 { nw = mx - g_origX; nh = my - g_origY }                     // 右下：左上角锚定
+        eif c == 4 { nh = my - g_origY }   // 底边中点：x/y/w 都不动，只改高度（上边锚定）
+        else { nw = mx - g_origX }         // ★ c==5 右边中点：x/y/h 都不动，只改宽度（左边锚定）
+        // 最小尺寸：缩到比 8px 还小时，动"被拖的那条边"，锚定边保持不动
+        if nw < 8.0 {
+            nw = 8.0
+            if c == 0 or c == 2 { nx = right0 - nw }
+        }
+        if nh < 8.0 {
+            nh = 8.0
+            if c == 0 or c == 1 { ny = bottom0 - nh }
+        }
+        // 越界只截 w/h（截完再按锚定边回推 nx/ny），绝不直接推 nx/ny
+        if nw > g_winW - nx { nw = g_winW - nx }
+        if nh > g_winH - ny { nh = g_winH - ny }
         if nx < 0.0 { nx = 0.0 }
         if ny < 0.0 { ny = 0.0 }
-        if nx + nw > g_winW { nx = g_winW - nw }
-        if ny + nh > g_winH { ny = g_winH - nh }
         var nd = g_nodes[g_resizeIdx]
         if _absf(nw - g_origW) > 0.5 or _absf(nh - g_origH) > 0.5
            or _absf(nx - g_origX) > 0.5 or _absf(ny - g_origY) > 0.5 {
