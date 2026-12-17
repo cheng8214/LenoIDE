@@ -1217,6 +1217,9 @@ export func run(IdeApp app) {
     start_run(app, path)
 }
 
+// 当前平台是否 Windows（运行 / 构建 / 终端的 shell 分支都看它）
+func is_win(): bool { return _os() == "windows" }
+
 // 真正拉起进程（run / run_project 共用）：path 是要运行的 .leno，不要求它开在标签里
 func start_run(IdeApp app, string path) {
     g_runName = dirs.basename(path)
@@ -1224,17 +1227,26 @@ func start_run(IdeApp app, string path) {
     string tag = "lenoide_run_" + _str(_pid()) + "_" + _str(g_runSeq)
     string tmp = _tmpdir()
     g_runDone = dirs.join(tmp, tag + ".done")
-    g_runBat = dirs.join(tmp, tag + ".bat")
+    g_runBat = dirs.join(tmp, tag + if is_win() then ".bat" else ".sh")
 
-    // .bat：只做"合并 stderr + 落退出码"（输出本身走管道，不重定向到文件）
-    //   ⚠ 不加 chcp 65001：实测加了之后 cmd 自己的消息会退化成英文；
-    //     中文 Windows 的 GBK 输出由 `_pipe_read` 的编码兜底统一转成 UTF-8（见 sys.c）
-    string bat = "@echo off\r\n"
-               + "\"" + _executable() + "\" \"" + path + "\" 2>&1\r\n"
-               + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
-    files.write(g_runBat, bat)
-
-    int h = spawn_interactive("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    int h = 0
+    if is_win() {
+        // .bat：只做"合并 stderr + 落退出码"（输出本身走管道，不重定向到文件）
+        //   ⚠ 不加 chcp 65001：实测加了之后 cmd 自己的消息会退化成英文；
+        //     中文 Windows 的 GBK 输出由 `_pipe_read` 的编码兜底统一转成 UTF-8（见 sys.c）
+        string bat = "@echo off\r\n"
+                   + "\"" + _executable() + "\" \"" + path + "\" 2>&1\r\n"
+                   + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
+        files.write(g_runBat, bat)
+        h = spawn_interactive("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    } else {
+        // POSIX：写 .sh，用 /bin/sh 跑；退出码口径与 .bat 一致（落 .done）
+        string sh = "#!/bin/sh\n"
+                  + "\"" + _executable() + "\" \"" + path + "\" 2>&1\n"
+                  + "echo $? > \"" + g_runDone + "\"\n"
+        files.write(g_runBat, sh)
+        h = spawn_interactive("/bin/sh", g_runBat)
+    }
     if h <= 0 {
         g_termHist = g_termHist + "[运行失败] 无法启动进程\n"
         term_refresh(app)
@@ -1353,9 +1365,7 @@ func build_with_options(IdeApp app, ProjectInfo info, BuildOptions opts) {
     string appName = info.name
     if appName == "" { appName = dirs.basename(info.root) }
     string entryFile = dirs.basename(ep)
-    string exeFrom = outDir + "\\" + entryFile.replace(".leno", "") + ".exe"
-    string exeTo = outDir + "\\" + appName + ".exe"
-
+    string stem = entryFile.replace(".leno", "")
     // 参数顺序与 buildopts.command_line 的预览一致；-o=xxx 整体加引号（支持带空格的目录）
     string flags = "-p \"-o=" + outDir + "\""
     if opts.onefile { flags = flags + " --onefile" }
@@ -1370,19 +1380,39 @@ func build_with_options(IdeApp app, ProjectInfo info, BuildOptions opts) {
     string tag = "lenoide_build_" + _str(_pid()) + "_" + _str(g_runSeq)
     string tmp = _tmpdir()
     g_runDone = dirs.join(tmp, tag + ".done")
-    g_runBat = dirs.join(tmp, tag + ".bat")
-    // 先存 RC：中间的 echo 会把 %ERRORLEVEL% 覆盖掉
-    string bat = "@echo off\r\n"
-               + "cd /d \"" + info.root + "\"\r\n"
-               + "\"" + lenoExe + "\" " + flags + " \"" + info.entry + "\" 2>&1\r\n"
-               + "set RC=%ERRORLEVEL%\r\n"
-               + "if exist \"" + outDir + "\" echo [打包] 产物在 " + outDir + " 目录\r\n"
-               + "if /I not \"" + exeFrom + "\"==\"" + exeTo + "\" if exist \"" + exeFrom + "\" copy /Y \"" + exeFrom + "\" \"" + exeTo + "\" >nul\r\n"
-               + "if exist \"" + exeTo + "\" echo [打包] 可直接运行: " + exeTo + "\r\n"
-               + "echo %RC% > \"" + g_runDone + "\"\r\n"
-    files.write(g_runBat, bat)
+    g_runBat = dirs.join(tmp, tag + if is_win() then ".bat" else ".sh")
 
-    int h = _spawn_pipe("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    int h = 0
+    if is_win() {
+        // 打包器产出 <stem>.exe；同时复制一份工程名 exe，免得用户照工程名去找 dist\X.exe 以为没打出来
+        string exeFrom = outDir + "\\" + stem + ".exe"
+        string exeTo = outDir + "\\" + appName + ".exe"
+        // 先存 RC：中间的 echo 会把 %ERRORLEVEL% 覆盖掉
+        string bat = "@echo off\r\n"
+                   + "cd /d \"" + info.root + "\"\r\n"
+                   + "\"" + lenoExe + "\" " + flags + " \"" + info.entry + "\" 2>&1\r\n"
+                   + "set RC=%ERRORLEVEL%\r\n"
+                   + "if exist \"" + outDir + "\" echo [打包] 产物在 " + outDir + " 目录\r\n"
+                   + "if /I not \"" + exeFrom + "\"==\"" + exeTo + "\" if exist \"" + exeFrom + "\" copy /Y \"" + exeFrom + "\" \"" + exeTo + "\" >nul\r\n"
+                   + "if exist \"" + exeTo + "\" echo [打包] 可直接运行: " + exeTo + "\r\n"
+                   + "echo %RC% > \"" + g_runDone + "\"\r\n"
+        files.write(g_runBat, bat)
+        h = _spawn_pipe("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    } else {
+        // POSIX：打包器产出 <out>/<stem>（无扩展名）；同样复制一份工程名
+        string outBin = dirs.join(outDir, stem)
+        string appBin = dirs.join(outDir, appName)
+        string sh = "#!/bin/sh\n"
+                  + "cd \"" + info.root + "\" 2>/dev/null\n"
+                  + "\"" + lenoExe + "\" " + flags + " \"" + info.entry + "\" 2>&1\n"
+                  + "RC=$?\n"
+                  + "if [ -d \"" + outDir + "\" ]; then echo \"[打包] 产物在 " + outDir + " 目录\"; fi\n"
+                  + "if [ \"" + stem + "\" != \"" + appName + "\" ] && [ -f \"" + outBin + "\" ]; then cp -f \"" + outBin + "\" \"" + appBin + "\"; fi\n"
+                  + "if [ -f \"" + appBin + "\" ]; then echo \"[打包] 可直接运行: " + appBin + "\"; fi\n"
+                  + "echo $RC > \"" + g_runDone + "\"\n"
+        files.write(g_runBat, sh)
+        h = _spawn_pipe("/bin/sh", g_runBat)
+    }
     if h <= 0 {
         g_termHist = g_termHist + "[打包失败] 无法启动进程\n"
         term_refresh(app)
@@ -1683,15 +1713,26 @@ func term_exec(IdeApp app, string line) {
     string tag = "lenoide_term_" + _str(_pid()) + "_" + _str(g_runSeq)
     string tmp = _tmpdir()
     g_runDone = dirs.join(tmp, tag + ".done")
-    g_runBat = dirs.join(tmp, tag + ".bat")
-    // ⚠ 不写 chcp 65001（会让 cmd 自己的消息变英文）；GBK 输出由 _pipe_read 的编码兜底转换
-    string bat = "@echo off\r\n"
-               + "cd /d \"" + term_cwd(app) + "\"\r\n"
-               + line + " 2>&1\r\n"
-               + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
-    files.write(g_runBat, bat)
+    g_runBat = dirs.join(tmp, tag + if is_win() then ".bat" else ".sh")
 
-    int h = spawn_interactive("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    int h = 0
+    if is_win() {
+        // ⚠ 不写 chcp 65001（会让 cmd 自己的消息变英文）；GBK 输出由 _pipe_read 的编码兜底转换
+        string bat = "@echo off\r\n"
+                   + "cd /d \"" + term_cwd(app) + "\"\r\n"
+                   + line + " 2>&1\r\n"
+                   + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
+        files.write(g_runBat, bat)
+        h = spawn_interactive("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
+    } else {
+        // POSIX：.sh 脚本，/bin/sh 跑；cd 到终端目录，stderr 合并，退出码落 .done
+        string sh = "#!/bin/sh\n"
+                  + "cd \"" + term_cwd(app) + "\" 2>/dev/null\n"
+                  + line + " 2>&1\n"
+                  + "echo $? > \"" + g_runDone + "\"\n"
+        files.write(g_runBat, sh)
+        h = spawn_interactive("/bin/sh", g_runBat)
+    }
     if h <= 0 {
         g_termHist = g_termHist + "[无法启动命令]\n"
         term_refresh(app)
