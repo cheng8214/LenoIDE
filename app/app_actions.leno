@@ -2023,7 +2023,7 @@ export func search_project(IdeApp app) {
 
 // ==================== LSP：跳转定义 / 查找引用（★ 2026-12-06）====================
 export func goto_definition(IdeApp app) {
-    if not lsp.available() { app.set_status("语言服务不可用（lsp/win64/leno_lsp.exe）"); return }
+    if not lsp.available() { app.set_status("语言服务不可用（leno_lsp）"); return }
     if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
     string p = editor.active_path(app)
     if p == "" { app.set_status("没有打开的文件"); return }
@@ -2054,7 +2054,7 @@ export func goto_definition(IdeApp app) {
 }
 
 export func find_references(IdeApp app) {
-    if not lsp.available() { app.set_status("语言服务不可用（lsp/win64/leno_lsp.exe）"); return }
+    if not lsp.available() { app.set_status("语言服务不可用（leno_lsp）"); return }
     if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
     string p = editor.active_path(app)
     if p == "" { app.set_status("没有打开的文件"); return }

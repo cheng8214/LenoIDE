@@ -71,10 +71,11 @@ var g_logCb = func(string s) { }
 export func on_log(func(string):void cb) { g_logCb = cb }
 func logmsg(string s) { g_logCb(s) }
 
-// 可执行文件位置（跟随入口脚本目录：ide.leno 旁边）
+// 可执行文件位置（跟随入口脚本目录：ide.leno 旁边）；按平台选子目录
 export func exe_path(): string {
     string base = dirs.dirname(_script())
-    return dirs.join(base, "lsp/win64/leno_lsp.exe")
+    if _os() == "windows" { return dirs.join(base, "lsp/win64/leno_lsp.exe") }
+    return dirs.join(base, "lsp/linux/leno_lsp")
 }
 
 export func available(): bool {
