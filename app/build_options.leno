@@ -1,0 +1,207 @@
+// app/build_options.leno —— 「构建 → 打包 / 发布」的选项浮层（2026-12-18）
+//
+// 原来点一下菜单就直接 `leno -p --onefile`，没有任何选择余地（用户实测："打包应该弹
+// 出打包选项"）。现在先弹这一层：输出目录 / 单文件 / 控制台 / 目标 / 图标，确认后
+// 交给 app_actions 用同一套参数真正执行。浮层只收参数，不碰进程与终端。
+import "SDL3" as SDL3
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Edit, CheckBox, RadioButton)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../data/project.leno" as proj
+use proj.ProjectInfo
+import "../ui/theme.leno" as th
+import files
+import dirs
+
+export struct BuildOptions {
+    string out_dir = "dist"
+    bool onefile = true
+    int console = 0            // 0=自动（脚本 _console 决定） 1=强制控制台 2=无控制台
+    string target = ""         // 可选：windows / linux-arm64 …，仅编译期条件裁剪
+    string icon = ""           // 可选：写入 resource.toml [pack] icon
+}
+
+export struct BuildOptionsDialog {
+    OverlayDialog dlg
+    Label head
+    Edit edOut
+    CheckBox chkOnefile
+    Array[RadioButton] consoles
+    Edit edTarget
+    Edit edIcon
+    Label lblPreview
+    int consoleMode = 0
+    func(BuildOptions):void onBuild = null
+}
+
+export BuildOptionsDialog? g_buildOpts = null
+
+export func reset_for_rebuild() { g_buildOpts = null }
+
+func edit_row(VBox vb, string caption, Edit ed) {
+    vb.add(SDL3.createLabel({text: caption, font_size: 12.0,
+                             text_color: th.MUTED}), {basis: 18, shrink: 0, align: 0})
+    vb.add(ed, {basis: 30, shrink: 0, align: 3})
+}
+
+// 终端回显与浮层预览共用，保证"看到的命令"就是"真正执行的命令"
+export func command_line(BuildOptions o, string entry): string {
+    string s = "leno -p \"-o=" + o.out_dir + "\""
+    if o.onefile { s = s + " --onefile" }
+    if o.console == 1 {
+        s = s + " --console"
+    } eif o.console == 2 {
+        s = s + " --no-console"
+    }
+    if o.target != "" { s = s + " \"--target=" + o.target + "\"" }
+    return s + " \"" + entry + "\""
+}
+
+func collect(BuildOptionsDialog d): BuildOptions {
+    // 末尾的 \ / 会让 `"-o=dist\"` 在 cmd 里把引号吃掉 ⇒ 先去掉
+    string dir = d.edOut.get_text().trim()
+    while dir.len() > 1 and (dir.ends_with("\\") or dir.ends_with("/")) {
+        dir = dir.slice(0, dir.len() - 2)
+    }
+    return new BuildOptions(out_dir = dir,
+                            onefile = d.chkOnefile.is_checked(),
+                            console = d.consoleMode,
+                            target = d.edTarget.get_text().trim(),
+                            icon = d.edIcon.get_text().trim())
+}
+
+func refresh_preview(BuildOptionsDialog d, string entry) {
+    d.lblPreview.set_text(command_line(collect(d), entry))
+}
+
+export func show_build(IdeApp app, ProjectInfo info, func(BuildOptions):void onBuild) {
+    string entry = info.entry
+    if g_buildOpts == null {
+        var d = SDL3.createOverlayDialog({
+            w: 560, h: 510, title: "打包选项",
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 15.0,
+            close_hover_color: th.RED, dismiss_on_scrim: false
+        })
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 560, h: 470,
+                                  pad_x: 24, pad_y: 10, spacing: 5})
+
+        var head = SDL3.createLabel({text: "", font_size: 12.5, text_color: th.MUTED})
+        vb.add(head, {basis: 20, shrink: 0, align: 0})
+
+        var edOut = SDL3.createEdit({text: "dist", h: 30, font_size: 13.0,
+                                     bg_color: th.BG_INPUT, text_color: th.TEXT,
+                                     border_color: th.LINE, placeholder: "dist"})
+        edit_row(vb, "输出目录（相对工程根目录）", edOut)
+
+        var edTarget = SDL3.createEdit({text: "", h: 30, font_size: 13.0,
+                                        bg_color: th.BG_INPUT, text_color: th.TEXT,
+                                        border_color: th.LINE,
+                                        placeholder: "留空 = 本机"})
+        edit_row(vb, "目标平台（可选：windows / linux-arm64 …，仅编译期裁剪）", edTarget)
+
+        var edIcon = SDL3.createEdit({text: "", h: 30, font_size: 13.0,
+                                      bg_color: th.BG_INPUT, text_color: th.TEXT,
+                                      border_color: th.LINE,
+                                      placeholder: "留空 = 用编译器默认图标"})
+        edit_row(vb, "图标文件（可选，写入 resource.toml [pack] icon）", edIcon)
+
+        var chkOne = SDL3.createCheckBox({
+            text: "单文件 exe（--onefile：内嵌原生库与 .ui 等资源）",
+            font_size: 13.0, text_color: th.TEXT, checked: true
+        })
+        vb.add(chkOne, {basis: 24, shrink: 0, align: 0})
+
+        vb.add(SDL3.createLabel({text: "控制台", font_size: 12.0,
+                                 text_color: th.MUTED}), {basis: 18, shrink: 0, align: 0})
+        var cRow = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 10})
+        Array[RadioButton] radios = []
+        Array[string] cnames = ["自动", "显示控制台", "隐藏控制台"]
+        for cnames.len() to i {
+            var rb = SDL3.createRadioButton({
+                text: cnames[i], group: "lenoide_pack_console", checked: i == 0,
+                font_size: 13.0, text_color: th.TEXT,
+                checked_color: th.ACCENT_SOLID, box: 16, gap: 8
+            })
+            int idx = i
+            rb.on_change(func(bool v) {
+                if not v { return }
+                if g_buildOpts is BuildOptionsDialog => q {
+                    q.consoleMode = idx
+                    refresh_preview(q, entry)
+                }
+            })
+            radios.add(rb)
+            cRow.add(rb, {basis: 116, shrink: 0, align: 0})
+        }
+        vb.add(cRow, {basis: 26, shrink: 0, align: 0})
+
+        vb.add(SDL3.createLabel({text: "命令预览", font_size: 12.0,
+                                 text_color: th.MUTED}), {basis: 18, shrink: 0, align: 0})
+        var preview = SDL3.createLabel({text: "", font_size: 11.5, text_color: th.MUTED,
+                                        wrap: true, wrap_w: 500})
+        vb.add(preview, {basis: 44, shrink: 0, align: 0})
+
+        var btnRow = SDL3.createHBox({pad_x: 0, pad_y: 6, spacing: 10, justify: 1})
+        var cancel = SDL3.createButton({text: "取消", w: 90, h: 34, font_size: 14,
+                                        bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                        border_color: th.LINE, radius: 4})
+        var ok = SDL3.createButton({text: "开始打包", w: 110, h: 34, font_size: 14,
+                                    bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                    border: false, radius: 4})
+        btnRow.add(cancel, {basis: 90, shrink: 0})
+        btnRow.add(ok, {basis: 110, shrink: 0})
+        vb.add(btnRow, {basis: 46, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        var p = new BuildOptionsDialog(dlg = d, head = head, edOut = edOut,
+                                       chkOnefile = chkOne, consoles = radios,
+                                       edTarget = edTarget, edIcon = edIcon,
+                                       lblPreview = preview)
+        g_buildOpts = p
+        cancel.on_click(func() { d.hide() })
+        ok.on_click(func() {
+            if g_buildOpts is BuildOptionsDialog => q {
+                BuildOptions o = collect(q)
+                if o.out_dir == "" {
+                    app.set_status("输出目录不能为空")
+                    return
+                }
+                if o.icon != "" and not files.exists(o.icon)
+                                 and not files.exists(dirs.join(info.root, o.icon)) {
+                    app.set_status("图标文件不存在: " + o.icon)
+                    return
+                }
+                q.dlg.hide()
+                if q.onBuild != null { q.onBuild(o) }
+            }
+        })
+        edOut.on_change(func() {
+            if g_buildOpts is BuildOptionsDialog => q { refresh_preview(q, entry) }
+        })
+        edTarget.on_change(func() {
+            if g_buildOpts is BuildOptionsDialog => q { refresh_preview(q, entry) }
+        })
+        edIcon.on_change(func() {
+            if g_buildOpts is BuildOptionsDialog => q { refresh_preview(q, entry) }
+        })
+        chkOne.on_change(func(bool v) {
+            if g_buildOpts is BuildOptionsDialog => q { refresh_preview(q, entry) }
+        })
+        app.win.addOverlayDialog(d)
+    }
+
+    if g_buildOpts is BuildOptionsDialog => p {
+        var pack = proj.load_pack(info.root)
+        p.edOut.set_text("dist")
+        p.edTarget.set_text("")
+        p.edIcon.set_text(pack.icon)
+        p.chkOnefile.set_checked(pack.onefile)
+        p.consoleMode = 0
+        for p.consoles.len() to i { p.consoles[i].set_checked(i == 0) }
+        p.onBuild = onBuild
+        p.head.set_text("工程：" + info.name + "    入口：" + info.entry)
+        refresh_preview(p, entry)
+        p.dlg.show()
+    }
+}

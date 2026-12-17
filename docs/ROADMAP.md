@@ -18,7 +18,8 @@
 
 - [x] 工程模型：解析 `leno.toml`（name/version/description/entry/requires），确定工程入口文件
 - [x] 运行工程：按 `entry`（其次 `main.leno`）运行工程入口
-- [x] 打包：Windows 单文件 exe（`leno -p --onefile`），产物在 `dist/`，输出进终端
+- [x] 打包：弹「打包选项」浮层（输出目录 / 单文件 / 控制台 / 目标 / 图标），
+  按选项执行 `leno -p …`，产物默认在 `dist/`，输出进终端
 - [x] 选项对话框（文件 → 选项）：四个视图/编辑器开关，应用后落盘
 - [x] 编辑菜单接线：撤销 / 重做 / 复制 / 剪切 / 粘贴 / 全选 / 缩进
 - [x] 保存全部（Ctrl+Shift+S）/ 关闭全部标签

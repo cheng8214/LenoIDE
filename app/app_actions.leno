@@ -14,6 +14,8 @@ use newproj.NewProjectDialog
 import "about.leno" as about
 import "confirm.leno" as confirm
 import "project_props.leno" as props
+import "build_options.leno" as buildopts
+use buildopts.BuildOptions
 import "../ui/editor.leno" as editor
 import "refactor.leno" as refactor
 import "input_box.leno" as inputbox
@@ -1290,26 +1292,49 @@ export func run_project(IdeApp app) {
     start_run(app, ep)
 }
 
-// 打包工程（Windows 单文件 exe）：`leno -p --onefile <entry>`，输出进终端
-//   打包用哪个 leno：默认当前解释器；LenoIDE 自身打包后可用 LENO_EXE 指定编译用的 leno.exe
+// 打包工程：先弹「打包选项」浮层，确认后再执行（★ 2026-12-18）
+//   原来点菜单直接 `leno -p --onefile`，用户没法选输出目录/控制台/图标 ✗
 export func build(IdeApp app) {
     if g_running {
         app.set_status("已有程序/命令在运行（运行 → 停止 可中止）")
         return
     }
-    var info = g_project
-    if info == null or info.root == "" {
-        app.set_status("请先打开工程")
+    if g_project is ProjectInfo => info {
+        if info.root == "" {
+            app.set_status("请先打开工程")
+            return
+        }
+        string ep = proj.entry_path(info)
+        if ep == "" or not files.exists(ep) {
+            app.set_status("工程没有可打包入口（leno.toml 的 entry 或 main.leno）")
+            return
+        }
+        buildopts.show_build(app, info, func(BuildOptions opts) {
+            build_with_options(app, info, opts)
+        })
+        return
+    }
+    app.set_status("请先打开工程")
+}
+
+// 真正执行打包。打包用哪个 leno：默认当前解释器；
+// LenoIDE 自身打包后可用 LENO_EXE 指定编译用的 leno.exe
+func build_with_options(IdeApp app, ProjectInfo info, BuildOptions opts) {
+    // 浮层打开期间用户可能按 F5 跑了程序 ⇒ 确认时再拦一次，别覆盖运行态
+    if g_running {
+        app.set_status("已有程序/命令在运行（运行 → 停止 可中止）")
         return
     }
     string ep = proj.entry_path(info)
-    if ep == "" or not files.exists(ep) {
-        app.set_status("工程没有可打包入口（leno.toml 的 entry 或 main.leno）")
-        return
-    }
     // 老窗口工程可能没有 resource.toml ⇒ 打包前补上 .ui 资源声明，
     // 否则单文件 exe 运行时 load_ui 找不到布局，窗口直接不出现 ✗
     newproj.ensure_pack_resources(info.root)
+    // ★ 编译器的 [pack] onefile = true 会强制单文件（main.c:1892）：
+    //   对话框里取消勾选必须把这一行写成 false，单靠命令行不给 --onefile 关不掉 ✗
+    if not proj.save_pack(info.root, opts.onefile, opts.icon) {
+        app.set_status("保存 resource.toml 失败，已取消打包")
+        return
+    }
     save_all(app)                     // 先把脏标签都写盘，别打进旧代码
     for app.tabDirty.len() to i {
         if app.tabDirty[i] {
@@ -1321,13 +1346,25 @@ export func build(IdeApp app) {
     var envExe = _env("LENO_EXE")
     if envExe != null and envExe != "" { lenoExe = envExe }
 
+    string outDir = opts.out_dir
+    if outDir == "" { outDir = "dist" }
     // 打包器按入口文件名出 exe（main.leno → main.exe）；同时复制一份工程名 exe，
     // 免得用户照工程名去找 dist\MyLenoApp.exe 时以为"没打出来"（用户实测）✗
     string appName = info.name
     if appName == "" { appName = dirs.basename(info.root) }
     string entryFile = dirs.basename(ep)
-    string exeFrom = "dist\\" + entryFile.replace(".leno", "") + ".exe"
-    string exeTo = "dist\\" + appName + ".exe"
+    string exeFrom = outDir + "\\" + entryFile.replace(".leno", "") + ".exe"
+    string exeTo = outDir + "\\" + appName + ".exe"
+
+    // 参数顺序与 buildopts.command_line 的预览一致；-o=xxx 整体加引号（支持带空格的目录）
+    string flags = "-p \"-o=" + outDir + "\""
+    if opts.onefile { flags = flags + " --onefile" }
+    if opts.console == 1 {
+        flags = flags + " --console"
+    } eif opts.console == 2 {
+        flags = flags + " --no-console"
+    }
+    if opts.target != "" { flags = flags + " \"--target=" + opts.target + "\"" }
 
     g_runSeq = g_runSeq + 1
     string tag = "lenoide_build_" + _str(_pid()) + "_" + _str(g_runSeq)
@@ -1337,9 +1374,9 @@ export func build(IdeApp app) {
     // 先存 RC：中间的 echo 会把 %ERRORLEVEL% 覆盖掉
     string bat = "@echo off\r\n"
                + "cd /d \"" + info.root + "\"\r\n"
-               + "\"" + lenoExe + "\" -p --onefile \"" + info.entry + "\" 2>&1\r\n"
+               + "\"" + lenoExe + "\" " + flags + " \"" + info.entry + "\" 2>&1\r\n"
                + "set RC=%ERRORLEVEL%\r\n"
-               + "if exist dist echo [打包] 产物在 dist 目录\r\n"
+               + "if exist \"" + outDir + "\" echo [打包] 产物在 " + outDir + " 目录\r\n"
                + "if /I not \"" + exeFrom + "\"==\"" + exeTo + "\" if exist \"" + exeFrom + "\" copy /Y \"" + exeFrom + "\" \"" + exeTo + "\" >nul\r\n"
                + "if exist \"" + exeTo + "\" echo [打包] 可直接运行: " + exeTo + "\r\n"
                + "echo %RC% > \"" + g_runDone + "\"\r\n"
@@ -1362,7 +1399,7 @@ export func build(IdeApp app) {
     g_runCR = ""
     g_runAll = ""
     term_cwd_set(app, info.root)
-    term_echo_cmd(app, "leno -p --onefile " + info.entry)
+    term_echo_cmd(app, buildopts.command_line(opts, info.entry))
     app.bottomTabs.set_active(0)
     focus_term(app)
     app.set_status("打包中…（输出见终端）")
@@ -3060,6 +3097,7 @@ export func finish_theme_restart() {
     newui.reset_for_rebuild()
     options.reset_for_rebuild()
     props.reset_for_rebuild()
+    buildopts.reset_for_rebuild()
     search.reset_for_rebuild()
     palette.reset_for_rebuild()
     designer.reset_for_rebuild()

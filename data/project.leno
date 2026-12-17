@@ -183,3 +183,113 @@ export func save_package(string root, string name, string version,
         return false
     }
 }
+
+// ==================== resource.toml [pack]（打包选项）====================
+// ★ 2026-12-18：打包对话框要显示/修改 onefile 与图标。
+//   编译器 main.c 里 [pack] onefile = true 会**强制**单文件（即使命令行没给 --onefile），
+//   所以"取消勾选单文件"必须把这一行写成 false，否则选项形同虚设 ✗
+export struct PackInfo {
+    // 没有 resource.toml / 没写 onefile ⇒ 沿用 IDE 原来的默认（单文件）
+    bool onefile = true
+    string icon = ""
+}
+
+func _unescape_q(string v): string {
+    return v.replace("\\\\", "\\").replace("\\\"", "\"")
+}
+
+func _toml_q(string s): string {
+    // TOML 基本字符串里反斜杠是转义符（C:\a\app.ico 会被吃掉 \a）
+    return s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+export func load_pack(string root): PackInfo {
+    var info = new PackInfo()
+    string p = dirs.join(root, "resource.toml")
+    if not files.exists(p) { return info }
+    string sec = ""
+    for files.read(p).lines() to raw {
+        string ln = _strip_comment(raw).trim()
+        if ln == "" { continue }
+        if ln.starts_with("[") and strings.ends_with(ln, "]") {
+            sec = ln.slice(1, ln.len() - 2).trim()
+            continue
+        }
+        if sec != "pack" { continue }
+        int eq = _find_eq(ln)
+        if eq < 0 { continue }
+        string k = ln.slice(0, eq - 1).trim()
+        string v = _unquote(ln.slice(eq + 1, ln.len() - 1).trim())
+        if k == "onefile" {
+            info.onefile = v == "true" or v == "1"
+        } eif k == "icon" {
+            info.icon = _unescape_q(v)
+        }
+    }
+    return info
+}
+
+// 把 onefile / icon 原地写回 [pack]（保留 resources 与其它段/注释；icon 留空 ⇒ 删除该键）
+export func save_pack(string root, bool onefile, string icon): bool {
+    string p = dirs.join(root, "resource.toml")
+    string rawIn = ""
+    bool crlf = false
+    if files.exists(p) {
+        rawIn = files.read(p)
+        crlf = strings.has(rawIn, "\r\n")
+    }
+    Array[string] src = rawIn.replace("\r\n", "\n").replace("\r", "\n").lines()
+    Array[string] out = []
+    string sec = ""
+    int packAt = -1
+    bool hasOnefile = false
+    bool hasIcon = false
+    string oneLine = "onefile = " + (if onefile then "true" else "false")
+    string iconLine = "icon = \"" + _toml_q(icon) + "\""
+    bool needIcon = icon != ""
+
+    for src to raw {
+        string t = raw.trim()
+        if t.starts_with("[") and strings.ends_with(t, "]") {
+            sec = t.slice(1, t.len() - 2).trim()
+            if sec == "pack" { packAt = out.len() }
+            out.add(raw)
+            continue
+        }
+        if sec == "pack" {
+            int eq = _find_eq(raw)
+            if eq >= 0 {
+                string k = raw.slice(0, eq - 1).trim()
+                if k == "onefile" {
+                    out.add(oneLine); hasOnefile = true; continue
+                } eif k == "icon" {
+                    hasIcon = true
+                    if needIcon { out.add(iconLine) }
+                    continue
+                }
+            }
+        }
+        out.add(raw)
+    }
+
+    if packAt < 0 {
+        Array[string] pre = ["[pack]", oneLine]
+        if needIcon { pre.add(iconLine) }
+        pre.add("")
+        for out to l { pre.add(l) }
+        out = pre
+    } else {
+        int at = packAt + 1
+        if not hasIcon and needIcon { out.insert(at, iconLine) }
+        if not hasOnefile { out.insert(at, oneLine) }
+    }
+
+    try {
+        string body = strings.join(out, "\n")
+        if crlf { body = body.replace("\n", "\r\n") }
+        files.write(p, body + (if crlf then "\r\n" else "\n"))
+        return true
+    } catch e {
+        return false
+    }
+}
