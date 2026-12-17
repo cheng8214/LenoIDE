@@ -500,13 +500,17 @@ func _outline_job_poll(IdeApp app) {
             var a = m as Array
             if a.len() == 0 { continue }
             string tag = _str(a[0])
-            if tag == "file" {
-                idxmod.async_apply(a)
-            } eif tag == "done" {
-                done = true
-            } eif tag == "error" {
-                done = true
-                errMsg = if a.len() >= 2 then _str(a[1]) else "未知错误"
+            switch tag {
+                case "file" {
+                    idxmod.async_apply(a)
+                }
+                case "done" {
+                    done = true
+                }
+                case "error" {
+                    done = true
+                    errMsg = if a.len() >= 2 then _str(a[1]) else "未知错误"
+                }
             }
         }
         if not done { return }

@@ -1484,19 +1484,23 @@ func strip_ansi(string s): string {
         i = i + 1
         if i >= n { break }
         string kind = s[i]
-        if kind == "[" {
-            // CSI：跳过参数，吃掉终止符
-            i = i + 1
-            while i < n and s[i] < "@" { i = i + 1 }
-            if i < n { i = i + 1 }
-        } eif kind == "]" {
-            // OSC：跳到 BEL（或字符串尾）
-            i = i + 1
-            while i < n and s[i] != "\x07" { i = i + 1 }
-            if i < n { i = i + 1 }
-        } else {
-            // 其它单字节转义（ESC c / ESC 7 等）：吃掉这一个
-            i = i + 1
+        switch kind {
+            case "[" {
+                // CSI：跳过参数，吃掉终止符
+                i = i + 1
+                while i < n and s[i] < "@" { i = i + 1 }
+                if i < n { i = i + 1 }
+            }
+            case "]" {
+                // OSC：跳到 BEL（或字符串尾）
+                i = i + 1
+                while i < n and s[i] != "\x07" { i = i + 1 }
+                if i < n { i = i + 1 }
+            }
+            default {
+                // 其它单字节转义（ESC c / ESC 7 等）：吃掉这一个
+                i = i + 1
+            }
         }
     }
     return out

@@ -786,16 +786,19 @@ func _collect(Array[Dict] items, string parentType, float px, float py,
     if n == 0 { return }
     float slotW = pw
     float slotH = ph
-    if parentType == "HBox" {
-        float avail = pw - padX * 2.0 - gap * (_float(n) - 1.0)
-        if avail < 8.0 { avail = 8.0 }
-        slotW = avail / _float(n)
-        slotH = ph - padY * 2.0
-    } eif parentType == "VBox" {
-        float avail = ph - padY * 2.0 - gap * (_float(n) - 1.0)
-        if avail < 8.0 { avail = 8.0 }
-        slotH = avail / _float(n)
-        slotW = pw - padX * 2.0
+    switch parentType {
+        case "HBox" {
+            float avail = pw - padX * 2.0 - gap * (_float(n) - 1.0)
+            if avail < 8.0 { avail = 8.0 }
+            slotW = avail / _float(n)
+            slotH = ph - padY * 2.0
+        }
+        case "VBox" {
+            float avail = ph - padY * 2.0 - gap * (_float(n) - 1.0)
+            if avail < 8.0 { avail = 8.0 }
+            slotH = avail / _float(n)
+            slotW = pw - padX * 2.0
+        }
     }
     if slotW < 8.0 { slotW = 8.0 }
     if slotH < 8.0 { slotH = 8.0 }
@@ -822,16 +825,19 @@ func _collect(Array[Dict] items, string parentType, float px, float py,
             dw = nat[0]
             dh = nat[1]
         }
-        if parentType == "HBox" {
-            dx = px + padX + _float(k) * (slotW + gap)
-            dy = py + padY
-            dw = slotW
-            dh = slotH
-        } eif parentType == "VBox" {
-            dx = px + padX
-            dy = py + padY + _float(k) * (slotH + gap)
-            dw = slotW
-            dh = slotH
+        switch parentType {
+            case "HBox" {
+                dx = px + padX + _float(k) * (slotW + gap)
+                dy = py + padY
+                dw = slotW
+                dh = slotH
+            }
+            case "VBox" {
+                dx = px + padX
+                dy = py + padY + _float(k) * (slotH + gap)
+                dw = slotW
+                dh = slotH
+            }
         }
         if p.has("x") { dx = _num(p, "x", dx) }
         if p.has("y") { dy = _num(p, "y", dy) }
@@ -1024,17 +1030,21 @@ func _make_node(Dict item, RBox? parent, string parentType, int depth) {
     float dy = _num(p, "y", 0.0)
 
     var rb = new RBox()
-    if typ == "HBox" {
-        rb.hb = SDL3.createHBox(_box_opts(p, dw, dh))
-    } eif typ == "VBox" {
-        rb.vb = SDL3.createVBox(_box_opts(p, dw, dh))
-    } else {
-        var po = {}
-        po.set("w", dw)
-        po.set("h", dh)
-        rb.pn = SDL3.createPanel(po)                     // 几何占位：布局/命中/选框都用它
-        rb.w = _make_widget(typ, _opts_for(p, dw, dh, typ))   // 真控件：离屏渲染用
-        if rb.w != null { rb.w.set_size(dw, dh) }
+    switch typ {
+        case "HBox" {
+            rb.hb = SDL3.createHBox(_box_opts(p, dw, dh))
+        }
+        case "VBox" {
+            rb.vb = SDL3.createVBox(_box_opts(p, dw, dh))
+        }
+        default {
+            var po = {}
+            po.set("w", dw)
+            po.set("h", dh)
+            rb.pn = SDL3.createPanel(po)                     // 几何占位：布局/命中/选框都用它
+            rb.w = _make_widget(typ, _opts_for(p, dw, dh, typ))   // 真控件：离屏渲染用
+            if rb.w != null { rb.w.set_size(dw, dh) }
+        }
     }
 
     int widx = g_rw.len()
@@ -1310,80 +1320,90 @@ func _draw_node(Renderer r, DNode n) {
     }
 
     string t = n.text
-    if n.typ == "Button" {
-        if t == "" { t = "按钮" }
-        bool primary = _str(p.get("type", "")) == "primary"
-        if primary {
+    switch n.typ {
+        case "Button" {
+            if t == "" { t = "按钮" }
+            bool primary = _str(p.get("type", "")) == "primary"
+            if primary {
+                r.setColor(pAccent)
+                r.fillRoundedRect(sx, sy, sw, sh, 4.0)
+                if fnt != null { r.drawTextCentered(fnt, t, sx, sw, ty0, #FFFFFFFF) }
+            } else {
+                r.setColor(cBg)
+                r.fillRoundedRect(sx, sy, sw, sh, 4.0)
+                r.setColor(cBd)
+                r.drawRoundedRect(sx, sy, sw, sh, 4.0)
+                if fnt != null { r.drawTextCentered(fnt, t, sx, sw, ty0, cTx) }
+            }
+        }
+        case "Label" {
+            if t == "" { t = "文本" }
+            if fnt != null { r.drawText(fnt, t, sx + 2.0, ty0, cTx) }
+        }
+        case "Edit" {
+            if t == "" { t = "输入框" }
+            r.setColor(pFieldBg)
+            r.fillRoundedRect(sx, sy, sw, sh, 3.0)
+            r.setColor(pFieldBd)
+            r.drawRoundedRect(sx, sy, sw, sh, 3.0)
+            if fnt != null { r.drawText(fnt, t, sx + 6.0, ty0, pFieldTx) }
+        }
+        case "CheckBox", "RadioButton" {
+            float bs = 13.0 * g_scale
+            if bs < 10.0 { bs = 10.0 }
+            float by = sy + (sh - bs) * 0.5
+            r.setColor(pFieldBg)
+            if n.typ == "CheckBox" { r.fillRoundedRect(sx, by, bs, bs, 2.0) }
+            else { r.fillCircle(sx + bs * 0.5, by + bs * 0.5, bs * 0.5) }
+            r.setColor(pFieldBd)
+            if n.typ == "CheckBox" { r.drawRoundedRect(sx, by, bs, bs, 2.0) }
+            else { r.drawCircle(sx + bs * 0.5, by + bs * 0.5, bs * 0.5) }
+            if fnt != null {
+                string ct = if t == "" then n.typ else t
+                r.drawText(fnt, ct, sx + bs + 6.0, ty0, cTx)
+            }
+        }
+        case "Slider" {
+            float tyc = sy + sh * 0.5
+            r.setColor(if pDark then #4A4E55FF else #D7DCE5FF)
+            r.drawLine(sx + 4.0, tyc, sx + sw - 4.0, tyc)
             r.setColor(pAccent)
-            r.fillRoundedRect(sx, sy, sw, sh, 4.0)
-            if fnt != null { r.drawTextCentered(fnt, t, sx, sw, ty0, #FFFFFFFF) }
-        } else {
+            r.fillCircle(sx + sw * 0.5, tyc, 6.0)
+        }
+        case "ProgressBar" {
+            r.setColor(if pDark then #3A3D41FF else #E9ECF2FF)
+            r.fillRoundedRect(sx, sy, sw, sh, sh * 0.5)
+            r.setColor(pAccent)
+            r.fillRoundedRect(sx, sy, sw * 0.6, sh, sh * 0.5)
+        }
+        case "ComboBox" {
+            r.setColor(pFieldBg)
+            r.fillRoundedRect(sx, sy, sw, sh, 3.0)
+            r.setColor(pFieldBd)
+            r.drawRoundedRect(sx, sy, sw, sh, 3.0)
+            if fnt != null {
+                string ct = if t == "" then "下拉框" else t
+                r.drawText(fnt, ct, sx + 6.0, ty0, cTx)
+                r.drawText(fnt, "▾", sx + sw - 16.0, ty0, pFieldTx)
+            }
+        }
+        case "ImageView" {
+            r.setColor(if pDark then #2F3237FF else #EEF0F4FF)
+            r.fillRoundedRect(sx, sy, sw, sh, 3.0)
+            r.setColor(pFieldBd)
+            r.drawRoundedRect(sx, sy, sw, sh, 3.0)
+            if fnt != null and sw > 40.0 {
+                r.drawTextCentered(fnt, "图片", sx, sw, ty0, pFieldTx)
+            }
+        }
+        default {
             r.setColor(cBg)
-            r.fillRoundedRect(sx, sy, sw, sh, 4.0)
+            r.fillRoundedRect(sx, sy, sw, sh, 3.0)
             r.setColor(cBd)
-            r.drawRoundedRect(sx, sy, sw, sh, 4.0)
-            if fnt != null { r.drawTextCentered(fnt, t, sx, sw, ty0, cTx) }
-        }
-    } eif n.typ == "Label" {
-        if t == "" { t = "文本" }
-        if fnt != null { r.drawText(fnt, t, sx + 2.0, ty0, cTx) }
-    } eif n.typ == "Edit" {
-        if t == "" { t = "输入框" }
-        r.setColor(pFieldBg)
-        r.fillRoundedRect(sx, sy, sw, sh, 3.0)
-        r.setColor(pFieldBd)
-        r.drawRoundedRect(sx, sy, sw, sh, 3.0)
-        if fnt != null { r.drawText(fnt, t, sx + 6.0, ty0, pFieldTx) }
-    } eif n.typ == "CheckBox" or n.typ == "RadioButton" {
-        float bs = 13.0 * g_scale
-        if bs < 10.0 { bs = 10.0 }
-        float by = sy + (sh - bs) * 0.5
-        r.setColor(pFieldBg)
-        if n.typ == "CheckBox" { r.fillRoundedRect(sx, by, bs, bs, 2.0) }
-        else { r.fillCircle(sx + bs * 0.5, by + bs * 0.5, bs * 0.5) }
-        r.setColor(pFieldBd)
-        if n.typ == "CheckBox" { r.drawRoundedRect(sx, by, bs, bs, 2.0) }
-        else { r.drawCircle(sx + bs * 0.5, by + bs * 0.5, bs * 0.5) }
-        if fnt != null {
-            string ct = if t == "" then n.typ else t
-            r.drawText(fnt, ct, sx + bs + 6.0, ty0, cTx)
-        }
-    } eif n.typ == "Slider" {
-        float tyc = sy + sh * 0.5
-        r.setColor(if pDark then #4A4E55FF else #D7DCE5FF)
-        r.drawLine(sx + 4.0, tyc, sx + sw - 4.0, tyc)
-        r.setColor(pAccent)
-        r.fillCircle(sx + sw * 0.5, tyc, 6.0)
-    } eif n.typ == "ProgressBar" {
-        r.setColor(if pDark then #3A3D41FF else #E9ECF2FF)
-        r.fillRoundedRect(sx, sy, sw, sh, sh * 0.5)
-        r.setColor(pAccent)
-        r.fillRoundedRect(sx, sy, sw * 0.6, sh, sh * 0.5)
-    } eif n.typ == "ComboBox" {
-        r.setColor(pFieldBg)
-        r.fillRoundedRect(sx, sy, sw, sh, 3.0)
-        r.setColor(pFieldBd)
-        r.drawRoundedRect(sx, sy, sw, sh, 3.0)
-        if fnt != null {
-            string ct = if t == "" then "下拉框" else t
-            r.drawText(fnt, ct, sx + 6.0, ty0, cTx)
-            r.drawText(fnt, "▾", sx + sw - 16.0, ty0, pFieldTx)
-        }
-    } eif n.typ == "ImageView" {
-        r.setColor(if pDark then #2F3237FF else #EEF0F4FF)
-        r.fillRoundedRect(sx, sy, sw, sh, 3.0)
-        r.setColor(pFieldBd)
-        r.drawRoundedRect(sx, sy, sw, sh, 3.0)
-        if fnt != null and sw > 40.0 {
-            r.drawTextCentered(fnt, "图片", sx, sw, ty0, pFieldTx)
-        }
-    } else {
-        r.setColor(cBg)
-        r.fillRoundedRect(sx, sy, sw, sh, 3.0)
-        r.setColor(cBd)
-        r.drawRoundedRect(sx, sy, sw, sh, 3.0)
-        if g_font != null and sw > 34.0 {
-            r.drawText(g_font, n.typ, sx + 4.0, sy + 2.0, th.DIM)
+            r.drawRoundedRect(sx, sy, sw, sh, 3.0)
+            if g_font != null and sw > 34.0 {
+                r.drawText(g_font, n.typ, sx + 4.0, sy + 2.0, th.DIM)
+            }
         }
     }
 }
@@ -2762,18 +2782,21 @@ func _build_bind_dialog(IdeApp app) {
             Dict item = hTree.get_data(id)
             string kind = _str(item.get("kind", ""))
             string nm = _str(item.get("name", ""))
-            if kind == "handler" {
-                q.nameEd.set_text(nm)
-                // TreeView 没有双击事件：450ms 内点同一项两次 = 双击 ⇒ 跳代码
-                if id == q.lastItemId and times.ms() - q.lastItemMs < 450.0
-                   and q.jumpChk.is_checked() and nm != "" {
-                    q.lastItemId = -1
-                    q.dlg.hide()
-                    _jump_to_handler(app, nm)
-                    return
+            switch kind {
+                case "handler" {
+                    q.nameEd.set_text(nm)
+                    // TreeView 没有双击事件：450ms 内点同一项两次 = 双击 ⇒ 跳代码
+                    if id == q.lastItemId and times.ms() - q.lastItemMs < 450.0
+                       and q.jumpChk.is_checked() and nm != "" {
+                        q.lastItemId = -1
+                        q.dlg.hide()
+                        _jump_to_handler(app, nm)
+                        return
+                    }
                 }
-            } eif kind == "new" {
-                q.nameEd.set_text(_default_handler(q.nodeName, q.curEvent))
+                case "new" {
+                    q.nameEd.set_text(_default_handler(q.nodeName, q.curEvent))
+                }
             }
             q.lastItemId = id
             q.lastItemMs = times.ms()

@@ -174,23 +174,27 @@ func _build_side_rows(Array[Dict] hunks): Dict {
                 if il is Dict => ld {
                     string kind = _str(ld.get("kind", " "))
                     string txt = _str(ld.get("text", ""))
-                    if kind == " " {
-                        _pair_flush(rows, minus, plus, hi)
-                        rows.add({
-                            "type": "line", "hunk": hi,
-                            "leftNo": oldNo, "rightNo": newNo,
-                            "leftText": txt, "rightText": txt,
-                            "leftKind": " ", "rightKind": " ",
-                            "leftLi": -1, "rightLi": -1
-                        })
-                        oldNo++
-                        newNo++
-                    } eif kind == "-" {
-                        minus.add({"no": oldNo, "text": txt, "li": li})
-                        oldNo++
-                    } eif kind == "+" {
-                        plus.add({"no": newNo, "text": txt, "li": li})
-                        newNo++
+                    switch kind {
+                        case " " {
+                            _pair_flush(rows, minus, plus, hi)
+                            rows.add({
+                                "type": "line", "hunk": hi,
+                                "leftNo": oldNo, "rightNo": newNo,
+                                "leftText": txt, "rightText": txt,
+                                "leftKind": " ", "rightKind": " ",
+                                "leftLi": -1, "rightLi": -1
+                            })
+                            oldNo++
+                            newNo++
+                        }
+                        case "-" {
+                            minus.add({"no": oldNo, "text": txt, "li": li})
+                            oldNo++
+                        }
+                        case "+" {
+                            plus.add({"no": newNo, "text": txt, "li": li})
+                            newNo++
+                        }
                     }
                 }
             }
@@ -620,20 +624,28 @@ export func open_diff(IdeApp app, string root, string relPath, bool staged, bool
         int sc = e.scancode()
         float page = doc.viewH - DIFF_ROW_H * 2.0
         if page < DIFF_ROW_H * 4.0 { page = DIFF_ROW_H * 8.0 }
-        if sc == Scancode.PAGEDOWN {
-            doc.scrollY = doc.scrollY + page
-        } eif sc == Scancode.PAGEUP {
-            doc.scrollY = doc.scrollY - page
-        } eif sc == Scancode.HOME {
-            doc.scrollY = 0.0
-        } eif sc == Scancode.END {
-            doc.scrollY = 999999.0
-        } eif sc == Scancode.DOWN {
-            doc.scrollY = doc.scrollY + DIFF_ROW_H
-        } eif sc == Scancode.UP {
-            doc.scrollY = doc.scrollY - DIFF_ROW_H
-        } else {
-            return false
+        switch sc {
+            case Scancode.PAGEDOWN {
+                doc.scrollY = doc.scrollY + page
+            }
+            case Scancode.PAGEUP {
+                doc.scrollY = doc.scrollY - page
+            }
+            case Scancode.HOME {
+                doc.scrollY = 0.0
+            }
+            case Scancode.END {
+                doc.scrollY = 999999.0
+            }
+            case Scancode.DOWN {
+                doc.scrollY = doc.scrollY + DIFF_ROW_H
+            }
+            case Scancode.UP {
+                doc.scrollY = doc.scrollY - DIFF_ROW_H
+            }
+            default {
+                return false
+            }
         }
         _clamp_scroll(doc)
         SDL3.markFrameRedraw()
@@ -691,26 +703,30 @@ func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, b
                     string txt = _str(lnd.get("text", ""))
                     bool lnl = _bool(lnd.get("nl", true))
                     bool sel = (hi == targetH and (targetL < 0 or li == targetL))
-                    if kind == " " {
-                        if cursor < oldLines.len() {
-                            _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
-                        } else {
-                            _add_new_out(outT, outN, txt, lnl, crlf)
-                        }
-                        cursor++
-                    } eif kind == "-" {
-                        bool keepOld = if stageMode then not sel else sel
-                        if keepOld {
+                    switch kind {
+                        case " " {
                             if cursor < oldLines.len() {
                                 _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
                             } else {
                                 _add_new_out(outT, outN, txt, lnl, crlf)
                             }
+                            cursor++
                         }
-                        cursor++
-                    } eif kind == "+" {
-                        bool keepNew = if stageMode then sel else not sel
-                        if keepNew { _add_new_out(outT, outN, txt, lnl, crlf) }
+                        case "-" {
+                            bool keepOld = if stageMode then not sel else sel
+                            if keepOld {
+                                if cursor < oldLines.len() {
+                                    _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
+                                } else {
+                                    _add_new_out(outT, outN, txt, lnl, crlf)
+                                }
+                            }
+                            cursor++
+                        }
+                        case "+" {
+                            bool keepNew = if stageMode then sel else not sel
+                            if keepNew { _add_new_out(outT, outN, txt, lnl, crlf) }
+                        }
                     }
                 }
             }

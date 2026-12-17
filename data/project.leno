@@ -71,13 +71,18 @@ export func load(string root): ProjectInfo {
             if eq < 0 { continue }
             string k = ln.slice(0, eq - 1).trim()
             string v = _unquote(ln.slice(eq + 1, ln.len() - 1).trim())
-            if sec == "package" {
-                if k == "name" { info.name = v }
-                eif k == "version" { info.version = v }
-                eif k == "description" { info.description = v }
-                eif k == "entry" { info.entry = v }
-            } eif sec == "requires" {
-                info.requires.add(k)
+            switch sec {
+                case "package" {
+                    switch k {
+                        case "name" { info.name = v }
+                        case "version" { info.version = v }
+                        case "description" { info.description = v }
+                        case "entry" { info.entry = v }
+                    }
+                }
+                case "requires" {
+                    info.requires.add(k)
+                }
             }
         }
     }

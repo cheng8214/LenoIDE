@@ -30,68 +30,84 @@ func _g(Renderer r, string typ, float cx, float cy, float s) {
     float y1 = y0 + h
     Color c = th.MUTED
     r.setColor(c)
-    if typ == "Button" {
-        r.drawRoundedRect(x0, y0, w, h, 3.0)
-        r.drawLine(x0 + w * 0.28, cy, x1 - w * 0.28, cy)
-    } eif typ == "Label" {
-        // A：两条斜线 + 一横
-        r.drawLine(x0 + w * 0.2, y1, cx, y0)
-        r.drawLine(cx, y0, x1 - w * 0.2, y1)
-        r.drawLine(x0 + w * 0.32, y0 + h * 0.62, x1 - w * 0.32, y0 + h * 0.62)
-    } eif typ == "Edit" {
-        r.drawRoundedRect(x0, y0, w, h, 2.0)
-        r.drawLine(x0 + w * 0.22, y0 + 3, x0 + w * 0.22, y1 - 3)
-    } eif typ == "CheckBox" {
-        r.drawRoundedRect(x0 + 2, y0 + 2, h - 4, h - 4, 2.0)
-        float bx = x0 + 5
-        r.drawLine(bx, cy, bx + h * 0.22, y1 - 5)
-        r.drawLine(bx + h * 0.22, y1 - 5, x0 + h - 2, y0 + 4)
-    } eif typ == "RadioButton" {
-        float rad = h * 0.42
-        r.drawCircle(x0 + h * 0.5, cy, rad)
-        r.fillCircle(x0 + h * 0.5, cy, rad * 0.45)
-    } eif typ == "ComboBox" {
-        r.drawRoundedRect(x0, y0, w, h, 2.0)
-        r.drawLine(x1 - w * 0.3, cy - 2, x1 - w * 0.2, cy + 3)
-        r.drawLine(x1 - w * 0.2, cy + 3, x1 - w * 0.1, cy - 2)
-    } eif typ == "Slider" {
-        r.drawLine(x0, cy, x1, cy)
-        r.fillCircle(x0 + w * 0.62, cy, h * 0.28)
-    } eif typ == "ProgressBar" {
-        r.drawRoundedRect(x0, cy - h * 0.28, w, h * 0.56, h * 0.28)
-        r.setColor(th.ACCENT)
-        r.fillRoundedRect(x0, cy - h * 0.28, w * 0.55, h * 0.56, h * 0.28)
-    } eif typ == "ImageView" {
-        r.drawRoundedRect(x0, y0, w, h, 2.0)
-        r.drawLine(x0 + w * 0.18, y1 - 3, x0 + w * 0.42, y0 + h * 0.42)
-        r.drawLine(x0 + w * 0.42, y0 + h * 0.42, x0 + w * 0.62, y1 - 3)
-        r.fillCircle(x0 + w * 0.72, y0 + h * 0.3, h * 0.14)
-    } eif typ == "Toggle" {
-        r.drawRoundedRect(x0, cy - h * 0.28, w, h * 0.56, h * 0.28)
-        r.fillCircle(x0 + w - h * 0.28, cy, h * 0.2)
-    } eif typ == "Canvas" {
-        // 虚线框
-        float dx = x0
-        while dx < x1 {
-            r.drawLine(dx, y0, dx + 3, y0)
-            r.drawLine(dx, y1, dx + 3, y1)
-            dx = dx + 7
+    switch typ {
+        case "Button" {
+            r.drawRoundedRect(x0, y0, w, h, 3.0)
+            r.drawLine(x0 + w * 0.28, cy, x1 - w * 0.28, cy)
         }
-    } eif typ == "Panel" {
-        r.drawRoundedRect(x0, y0, w, h, 2.0)
-        r.drawLine(x0 + 4, y0 + 4, x1 - 4, y0 + 4)
-    } eif typ == "HBox" {
-        float bw = w * 0.24
-        r.drawRoundedRect(x0, y0 + h * 0.2, bw, h * 0.6, 1.5)
-        r.drawRoundedRect(x0 + w * 0.38, y0 + h * 0.2, bw, h * 0.6, 1.5)
-        r.drawRoundedRect(x1 - bw, y0 + h * 0.2, bw, h * 0.6, 1.5)
-    } eif typ == "VBox" {
-        float bh = h * 0.24
-        r.drawRoundedRect(x0 + w * 0.2, y0, w * 0.6, bh, 1.5)
-        r.drawRoundedRect(x0 + w * 0.2, y0 + h * 0.38, w * 0.6, bh, 1.5)
-        r.drawRoundedRect(x0 + w * 0.2, y1 - bh, w * 0.6, bh, 1.5)
-    } else {
-        r.drawRoundedRect(x0, y0, w, h, 2.0)
+        case "Label" {
+            // A：两条斜线 + 一横
+            r.drawLine(x0 + w * 0.2, y1, cx, y0)
+            r.drawLine(cx, y0, x1 - w * 0.2, y1)
+            r.drawLine(x0 + w * 0.32, y0 + h * 0.62, x1 - w * 0.32, y0 + h * 0.62)
+        }
+        case "Edit" {
+            r.drawRoundedRect(x0, y0, w, h, 2.0)
+            r.drawLine(x0 + w * 0.22, y0 + 3, x0 + w * 0.22, y1 - 3)
+        }
+        case "CheckBox" {
+            r.drawRoundedRect(x0 + 2, y0 + 2, h - 4, h - 4, 2.0)
+            float bx = x0 + 5
+            r.drawLine(bx, cy, bx + h * 0.22, y1 - 5)
+            r.drawLine(bx + h * 0.22, y1 - 5, x0 + h - 2, y0 + 4)
+        }
+        case "RadioButton" {
+            float rad = h * 0.42
+            r.drawCircle(x0 + h * 0.5, cy, rad)
+            r.fillCircle(x0 + h * 0.5, cy, rad * 0.45)
+        }
+        case "ComboBox" {
+            r.drawRoundedRect(x0, y0, w, h, 2.0)
+            r.drawLine(x1 - w * 0.3, cy - 2, x1 - w * 0.2, cy + 3)
+            r.drawLine(x1 - w * 0.2, cy + 3, x1 - w * 0.1, cy - 2)
+        }
+        case "Slider" {
+            r.drawLine(x0, cy, x1, cy)
+            r.fillCircle(x0 + w * 0.62, cy, h * 0.28)
+        }
+        case "ProgressBar" {
+            r.drawRoundedRect(x0, cy - h * 0.28, w, h * 0.56, h * 0.28)
+            r.setColor(th.ACCENT)
+            r.fillRoundedRect(x0, cy - h * 0.28, w * 0.55, h * 0.56, h * 0.28)
+        }
+        case "ImageView" {
+            r.drawRoundedRect(x0, y0, w, h, 2.0)
+            r.drawLine(x0 + w * 0.18, y1 - 3, x0 + w * 0.42, y0 + h * 0.42)
+            r.drawLine(x0 + w * 0.42, y0 + h * 0.42, x0 + w * 0.62, y1 - 3)
+            r.fillCircle(x0 + w * 0.72, y0 + h * 0.3, h * 0.14)
+        }
+        case "Toggle" {
+            r.drawRoundedRect(x0, cy - h * 0.28, w, h * 0.56, h * 0.28)
+            r.fillCircle(x0 + w - h * 0.28, cy, h * 0.2)
+        }
+        case "Canvas" {
+            // 虚线框
+            float dx = x0
+            while dx < x1 {
+                r.drawLine(dx, y0, dx + 3, y0)
+                r.drawLine(dx, y1, dx + 3, y1)
+                dx = dx + 7
+            }
+        }
+        case "Panel" {
+            r.drawRoundedRect(x0, y0, w, h, 2.0)
+            r.drawLine(x0 + 4, y0 + 4, x1 - 4, y0 + 4)
+        }
+        case "HBox" {
+            float bw = w * 0.24
+            r.drawRoundedRect(x0, y0 + h * 0.2, bw, h * 0.6, 1.5)
+            r.drawRoundedRect(x0 + w * 0.38, y0 + h * 0.2, bw, h * 0.6, 1.5)
+            r.drawRoundedRect(x1 - bw, y0 + h * 0.2, bw, h * 0.6, 1.5)
+        }
+        case "VBox" {
+            float bh = h * 0.24
+            r.drawRoundedRect(x0 + w * 0.2, y0, w * 0.6, bh, 1.5)
+            r.drawRoundedRect(x0 + w * 0.2, y0 + h * 0.38, w * 0.6, bh, 1.5)
+            r.drawRoundedRect(x0 + w * 0.2, y1 - bh, w * 0.6, bh, 1.5)
+        }
+        default {
+            r.drawRoundedRect(x0, y0, w, h, 2.0)
+        }
     }
 }
 
