@@ -171,27 +171,27 @@ func _build_side_rows(Array[Dict] hunks): Dict {
         if lv is Array => arr {
             for arr.len() to li {
                 var il = arr[li]
-                if not (il is Dict) { continue }
-                Dict ld = il as Dict
-                string kind = _str(ld.get("kind", " "))
-                string txt = _str(ld.get("text", ""))
-                if kind == " " {
-                    _pair_flush(rows, minus, plus, hi)
-                    rows.add({
-                        "type": "line", "hunk": hi,
-                        "leftNo": oldNo, "rightNo": newNo,
-                        "leftText": txt, "rightText": txt,
-                        "leftKind": " ", "rightKind": " ",
-                        "leftLi": -1, "rightLi": -1
-                    })
-                    oldNo = oldNo + 1
-                    newNo = newNo + 1
-                } eif kind == "-" {
-                    minus.add({"no": oldNo, "text": txt, "li": li})
-                    oldNo = oldNo + 1
-                } eif kind == "+" {
-                    plus.add({"no": newNo, "text": txt, "li": li})
-                    newNo = newNo + 1
+                if il is Dict => ld {
+                    string kind = _str(ld.get("kind", " "))
+                    string txt = _str(ld.get("text", ""))
+                    if kind == " " {
+                        _pair_flush(rows, minus, plus, hi)
+                        rows.add({
+                            "type": "line", "hunk": hi,
+                            "leftNo": oldNo, "rightNo": newNo,
+                            "leftText": txt, "rightText": txt,
+                            "leftKind": " ", "rightKind": " ",
+                            "leftLi": -1, "rightLi": -1
+                        })
+                        oldNo++
+                        newNo++
+                    } eif kind == "-" {
+                        minus.add({"no": oldNo, "text": txt, "li": li})
+                        oldNo++
+                    } eif kind == "+" {
+                        plus.add({"no": newNo, "text": txt, "li": li})
+                        newNo++
+                    }
                 }
             }
         }
@@ -680,38 +680,38 @@ func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, b
         int os = if oldStart <= 0 then 0 else oldStart - 1
         while cursor < os and cursor < oldLines.len() {
             _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
-            cursor = cursor + 1
+            cursor++
         }
         var linesV = hk.get("lines", null)
         if linesV is Array => arrLines {
             for arrLines.len() to li {
                 var iln = arrLines[li]
-                if not (iln is Dict) { continue }
-                Dict lnd = iln as Dict
-                string kind = _str(lnd.get("kind", " "))
-                string txt = _str(lnd.get("text", ""))
-                bool lnl = _bool(lnd.get("nl", true))
-                bool sel = (hi == targetH and (targetL < 0 or li == targetL))
-                if kind == " " {
-                    if cursor < oldLines.len() {
-                        _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
-                    } else {
-                        _add_new_out(outT, outN, txt, lnl, crlf)
-                    }
-                    cursor = cursor + 1
-                } eif kind == "-" {
-                    bool keepOld = if stageMode then not sel else sel
-                    if keepOld {
+                if iln is Dict => lnd {
+                    string kind = _str(lnd.get("kind", " "))
+                    string txt = _str(lnd.get("text", ""))
+                    bool lnl = _bool(lnd.get("nl", true))
+                    bool sel = (hi == targetH and (targetL < 0 or li == targetL))
+                    if kind == " " {
                         if cursor < oldLines.len() {
                             _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
                         } else {
                             _add_new_out(outT, outN, txt, lnl, crlf)
                         }
+                        cursor++
+                    } eif kind == "-" {
+                        bool keepOld = if stageMode then not sel else sel
+                        if keepOld {
+                            if cursor < oldLines.len() {
+                                _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
+                            } else {
+                                _add_new_out(outT, outN, txt, lnl, crlf)
+                            }
+                        }
+                        cursor++
+                    } eif kind == "+" {
+                        bool keepNew = if stageMode then sel else not sel
+                        if keepNew { _add_new_out(outT, outN, txt, lnl, crlf) }
                     }
-                    cursor = cursor + 1
-                } eif kind == "+" {
-                    bool keepNew = if stageMode then sel else not sel
-                    if keepNew { _add_new_out(outT, outN, txt, lnl, crlf) }
                 }
             }
         }
@@ -719,7 +719,7 @@ func _build_after(string oldText, Array[Dict] hunks, int targetH, int targetL, b
     }
     while cursor < oldLines.len() {
         _add_old_out(outT, outN, oldLines, cursor, oldTrailingNl)
-        cursor = cursor + 1
+        cursor++
     }
     if outT.len() == 0 { return "" }
     string res = ""
@@ -780,49 +780,48 @@ func _toggle_target(IdeApp app, DiffDoc doc, int hi, int li) {
 // 兼容旧接口：line = unified diff 文本行号（0 基）
 export func toggle_line(IdeApp app, string title, int line) {
     var dv = _doc_by_title(title)
-    if not (dv is DiffDoc) { return }
-    DiffDoc doc = dv as DiffDoc
-    if doc.conflict {
-        app.set_status("合并冲突文件不支持逐行暂存，请先手动解决冲突并暂存")
-        return
+    if dv is DiffDoc => doc {
+        if doc.conflict {
+            app.set_status("合并冲突文件不支持逐行暂存，请先手动解决冲突并暂存")
+            return
+        }
+        if line < 0 or line >= doc.lnHunk.len() { return }
+        int hi = doc.lnHunk[line]
+        int li = doc.lnIdx[line]
+        if hi < 0 {
+            app.set_status("这一行不是改动行（请在 + / - 或 @@ 行号上点击）")
+            return
+        }
+        _toggle_target(app, doc, hi, li)
     }
-    if line < 0 or line >= doc.lnHunk.len() { return }
-    int hi = doc.lnHunk[line]
-    int li = doc.lnIdx[line]
-    if hi < 0 {
-        app.set_status("这一行不是改动行（请在 + / - 或 @@ 行号上点击）")
-        return
-    }
-    _toggle_target(app, doc, hi, li)
 }
 
 // 面包屑条右上角 ↑ / ↓：在改动块间跳转，到头绕回
 export func goto_hunk(IdeApp app, int dir) {
     var dv = _active_doc(app)
-    if not (dv is DiffDoc) {
-        app.set_status("当前标签不是 diff 视图")
+    if dv is DiffDoc => doc {
+        int n = doc.hunkRows.len()
+        if n == 0 {
+            app.set_status("当前 diff 没有可跳转的改动")
+            return
+        }
+        int next = -1
+        if doc.curHunk < 0 or doc.curHunk >= n {
+            next = if dir > 0 then 0 else n - 1
+        } eif dir > 0 {
+            next = doc.curHunk + 1
+            if next >= n { next = 0 }
+        } else {
+            next = doc.curHunk - 1
+            if next < 0 { next = n - 1 }
+        }
+        doc.curHunk = next
+        int row = doc.hunkRows[next]
+        doc.scrollY = _float(row) * DIFF_ROW_H - 8.0
+        _clamp_scroll(doc)
+        SDL3.markFrameRedraw()
+        app.set_status("改动 " + _str(next + 1) + "/" + _str(n))
         return
     }
-    DiffDoc doc = dv as DiffDoc
-    int n = doc.hunkRows.len()
-    if n == 0 {
-        app.set_status("当前 diff 没有可跳转的改动")
-        return
-    }
-    int next = -1
-    if doc.curHunk < 0 or doc.curHunk >= n {
-        next = if dir > 0 then 0 else n - 1
-    } eif dir > 0 {
-        next = doc.curHunk + 1
-        if next >= n { next = 0 }
-    } else {
-        next = doc.curHunk - 1
-        if next < 0 { next = n - 1 }
-    }
-    doc.curHunk = next
-    int row = doc.hunkRows[next]
-    doc.scrollY = _float(row) * DIFF_ROW_H - 8.0
-    _clamp_scroll(doc)
-    SDL3.markFrameRedraw()
-    app.set_status("改动 " + _str(next + 1) + "/" + _str(n))
+    app.set_status("当前标签不是 diff 视图")
 }
