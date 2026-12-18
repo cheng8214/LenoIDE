@@ -157,35 +157,37 @@ export func refresh(IdeApp app) {
 
 // ==================== Stash 列表浮层（应用 / 弹出 / 删除）====================
 func _stash_refresh(IdeApp app) {
-    if not (g_stashBox is StashBox) { return }
-    StashBox p = g_stashBox as StashBox
-    p.refs = []
-    Array[string] labels = []
-    string root = g_rootCb(app)
-    if root != "" {
-        var r = git.stash_list(root)
-        if r.ok {
-            var lines = strings.split(r.out.replace("\r", ""), "\n")
-            for lines to ln {
-                string t = strings.trim(ln)
-                if t == "" { continue }
-                int c = strings.find(t, ":", 0)
-                if c > 0 {
-                    string ref = t.take(0, c)
-                    if ref != "" {
-                        p.refs.add(ref)
-                        labels.add(t)
+    // ★ 2026-12-18：g_stashBox 是 nullable，原来的 `is` + `as StashBox` 会让
+    //   "可空值流入非空 struct" 告警；用 `is ... => p` 判空与绑定一次完成 ✓
+    if g_stashBox is StashBox => p {
+        p.refs = []
+        Array[string] labels = []
+        string root = g_rootCb(app)
+        if root != "" {
+            var r = git.stash_list(root)
+            if r.ok {
+                var lines = strings.split(r.out.replace("\r", ""), "\n")
+                for lines to ln {
+                    string t = strings.trim(ln)
+                    if t == "" { continue }
+                    int c = strings.find(t, ":", 0)
+                    if c > 0 {
+                        string ref = t.take(0, c)
+                        if ref != "" {
+                            p.refs.add(ref)
+                            labels.add(t)
+                        }
                     }
                 }
             }
         }
-    }
-    p.list.set_items(labels)
-    if labels.len() > 0 {
-        p.list.set_selected(0)
-        p.hint.set_text("共 " + _str(labels.len()) + " 条 · 选中后点下方按钮")
-    } else {
-        p.hint.set_text("没有 stash")
+        p.list.set_items(labels)
+        if labels.len() > 0 {
+            p.list.set_selected(0)
+            p.hint.set_text("共 " + _str(labels.len()) + " 条 · 选中后点下方按钮")
+        } else {
+            p.hint.set_text("没有 stash")
+        }
     }
 }
 
@@ -202,30 +204,31 @@ func _stash_done(IdeApp app, string label, git.GitResult r) {
 }
 
 func _stash_do(IdeApp app, string op) {
-    if not (g_stashBox is StashBox) { return }
-    StashBox p = g_stashBox as StashBox
-    int idx = p.list.get_selected_index()
-    if idx < 0 or idx >= p.refs.len() {
-        p.hint.set_text("请先选中一条 stash")
-        return
-    }
-    string root = g_rootCb(app)
-    if root == "" { return }
-    string ref = p.refs[idx]
-    if op == "apply" {
-        var r = git.stash_apply(root, ref)
-        _stash_done(app, "应用 " + ref, r)
-        return
-    }
-    if op == "pop" {
-        var r2 = git.stash_pop(root, ref)
-        _stash_done(app, "弹出 " + ref, r2)
-        return
-    }
-    if op == "drop" {
-        var r3 = git.stash_drop(root, ref)
-        _stash_done(app, "删除 " + ref, r3)
-        return
+    // 同 _stash_refresh：用类型绑定替代 is + as，消除 nullable → 非空 struct 告警 ✓
+    if g_stashBox is StashBox => p {
+        int idx = p.list.get_selected_index()
+        if idx < 0 or idx >= p.refs.len() {
+            p.hint.set_text("请先选中一条 stash")
+            return
+        }
+        string root = g_rootCb(app)
+        if root == "" { return }
+        string ref = p.refs[idx]
+        if op == "apply" {
+            var r = git.stash_apply(root, ref)
+            _stash_done(app, "应用 " + ref, r)
+            return
+        }
+        if op == "pop" {
+            var r2 = git.stash_pop(root, ref)
+            _stash_done(app, "弹出 " + ref, r2)
+            return
+        }
+        if op == "drop" {
+            var r3 = git.stash_drop(root, ref)
+            _stash_done(app, "删除 " + ref, r3)
+            return
+        }
     }
 }
 
