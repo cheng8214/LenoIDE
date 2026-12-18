@@ -1,3 +1,4 @@
+# 单文件发布配置见 resource.toml [pack]（onefile = true）；本文件里的 [pack] 不会被读取。
 [package]
 name = "LenoIDE"
 version = "0.1.0"

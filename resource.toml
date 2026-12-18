@@ -1,0 +1,17 @@
+# resource.toml —— LenoIDE 单文件发布配置
+#
+# onefile = true        → `leno -p ide.leno` 默认走单文件：原生库 + 资源内嵌进 exe，
+#                         首次运行解包到用户缓存目录，dist/ 只需分发 exe
+# resources = ["assets/**"] → 图标、暗色图标、语法高亮 JSON 全部内嵌；
+#                         LenoIDE 运行时用 dirs.res_dir() 从解包目录读取这些文件
+# icon      = "lenoide.ico" → 打包产物的 exe 图标（7 条：256 PNG + 128/64/48/32/24/16 BMP，
+#                         用 tools/png_to_ico.leno 从 assets/lenoide.png 生成）
+#
+# 注意：[pack] 段只从 resource.toml 读，写在 leno.toml 里无效。
+# 打包命令（在 LenoIDE 目录执行）：
+#   D:\CLeno\Leno\build\leno.exe -p ide.leno
+
+[pack]
+onefile   = true
+icon      = "lenoide.ico"
+resources = ["assets/**"]

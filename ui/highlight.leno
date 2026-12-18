@@ -81,9 +81,14 @@ Array[string] g_types = []
 Array[string] g_funcs = []
 Array[string] g_modules = []
 
-// 配置文件位置：优先跟随入口脚本（ide.leno 所在目录），其次按当前工作目录
+// 配置文件位置：
+// ★ 2026-12-18（用户实测：打包后的 ide.exe 里"所有高亮颜色都没了"）：
+//   原来只按 dirname(_script()) 找，而打包态 `_script()` = exe 自身路径 ⇒
+//   去 dist/assets/syntax/ 找，但资源被单文件解包到了 dirs.res_dir() 的缓存目录 ✗。
+//   现在优先用 dirs.res_dir()（打包态非空、未打包为空），未打包才回退入口脚本目录。
 func config_path(): string {
-    string base = dirs.dirname(_script())
+    string base = dirs.res_dir()
+    if base == "" { base = dirs.dirname(_script()) }
     string p = dirs.join(base, "assets/syntax/leno.json")
     if files.exists(p) { return p }
     return "assets/syntax/leno.json"
