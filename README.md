@@ -32,6 +32,14 @@ set IDE_SHOT_AT=12
 D:\CLeno\Leno\build\leno.exe tools\verify_ui.leno
 ```
 
+「关于」浮层自检（打开浮层 + 截图，核对 Leno 官网 / GitHub / Gitee 链接行）：
+
+```bat
+set IDE_SHOT=%TEMP%\about.png
+set IDE_SHOT_AT=12
+D:\CLeno\Leno\build\leno.exe tools\verify_about.leno
+```
+
 ## 文件结构
 
 ```
@@ -74,6 +82,7 @@ assets/syntax/leno.json  高亮配置：extensions（哪些文件高亮）+ 关�
 tools/
   gen_icons.py           图标生成脚本（纯标准库写 PNG）
   verify_ui.leno         无头交互自检脚本
+  verify_about.leno      无头自检：打开「关于 LenoIDE」浮层并截图
 final.png                最终界面截图
 ```
 
@@ -542,7 +551,9 @@ LenoIDE 不是通用编辑器，"打开文件夹"太松：工程该带的信息�
 - `TabControl.addPage / setPageLayout / on_change`：多标签页
 - `TabControl.closable / on_close / removePage`：可关闭标签（点标签右侧 ×）
 - `TabControl` 标签溢出横向滚动（滚动条在标签栏**顶边**，底边留给激活下划线；支持滚轮 / 切页自动滚入）
-- `OverlayDialog`：新建工程、关于 LenoIDE 两个窗口内模态浮层（不建 OS 窗口）
+- `OverlayDialog`：新建工程、关于 LenoIDE 两个窗口内模态浮层（不建 OS 窗口）；
+  「关于」里带 Leno 官网 / GitHub / Gitee 三个 `LinkButton`（点一下用系统浏览器打开，
+  框架 `LinkButton` 给了 `url` 且没绑 `onClick` 时默认行为就是开浏览器 ✓）
 - `视图 → 工程资源管理器 / 控件工具箱 / 属性面板`：切换对应面板显隐（左栏两个都隐藏后
   整列收起、编辑区自动占满）；`重置布局` 会把三处都恢复
 - `TreeView.on_click`：每次点中节点都回调（`on_change` 只在选中项变化时触发，重开同一文件会没反应）

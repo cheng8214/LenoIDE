@@ -1,0 +1,45 @@
+// tools/verify_about.leno —— 无头验证：打开「关于 LenoIDE」浮层并截图
+// 用法：IDE_SHOT=<path> IDE_SHOT_AT=12 build/leno.exe tools/verify_about.leno
+import "SDL3" as SDL3
+use SDL3.(Event, Renderer, WindowFlag)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../app/app_layout.leno" as layout
+import "../app/about.leno" as about
+
+main() {
+    SDL3.ttfInit()
+    SDL3.setTheme(SDL3.lightTheme())
+    var app = new IdeApp()
+    app.win = SDL3.createWindow({title: "LenoIDE verify about", w: 1440, h: 900, flags: WindowFlag.RESIZABLE})
+    if not app.win.ok { print("窗口失败\n"); return }
+    app.win.setMinSize(1000, 640)
+    layout.build(app)
+    about.show_about(app)
+
+    var shot = _env("IDE_SHOT")
+    if shot == null { shot = "" }
+    int target = 6
+    var sa = _env("IDE_SHOT_AT")
+    if sa != null { target = _int(sa) }
+    int frames = 0
+    app.win.setOverlay(func(Renderer r) {
+        frames += 1
+        if shot != "" and frames >= target {
+            var sz = app.win.getSize()
+            var s = r.readPixelsAt(0, 0, sz.w, sz.h)
+            if s != null { SDL3.saveImagePNG(s, shot) }
+            _exit(0)
+        }
+        // 静态页面空闲时不再出帧 ⇒ 主动请求，保证跑到 target
+        if shot != "" { SDL3.requestRedraw() }
+    })
+    app.win.run(
+        func(Event e): bool {
+            if e.isQuit() or e.isWindowClose() { return false }
+            return true
+        },
+        func(Renderer r) { r.clearColor(#FFFFFFFF) }
+    )
+    SDL3.ttfQuit()
+}
