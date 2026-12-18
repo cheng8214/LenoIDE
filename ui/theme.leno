@@ -41,15 +41,16 @@ export const FS_TITLE    = 14.0
 export const CODE_FONT   = "C:\\Windows\\Fonts\\consola.ttf"
 
 // 图标资源：全部用 LenoIDE 自己的图标（tools/gen_icons.py 生成），不依赖任何其它工程
-const ICON_DIR = "D:\\CLeno\\LenoIDE\\assets\\icons\\"
-// 深色主题的浅色线稿图标（同一套文件名；由浅色图标把中性深色描边换成浅灰生成）
-const ICON_DIR_DARK = "D:\\CLeno\\LenoIDE\\assets\\icons\\dark\\"
+// ★ 2026-12-18（打包审计）：图标目录原来写死 D:\CLeno\LenoIDE\assets\icons\，
+//   打包版换机器后整条路径失效 ⇒ 工具栏/菜单图标全丢。改成随包资源目录：
+//   打包态 = 单文件解包缓存，未打包 = 脚本目录（dirs.res_dir() 双模式语义）。
 var g_dark = false
 
 export func is_dark(): bool { return g_dark }
 
 export func icon_path(string name): string {
-    return (if g_dark then ICON_DIR_DARK else ICON_DIR) + name + ".png"
+    string sub = if g_dark then "assets/icons/dark/" else "assets/icons/"
+    return dirs.join(dirs.res_dir(), sub + name + ".png")
 }
 
 // ★ 2026-12-06：assets/ 下的文件（应用图标这类），按入口脚本目录解析 ⇒ 打包后也对
