@@ -71,3 +71,10 @@ export func scan_windows(string root): Array[string] {
 
 export func name_of(Dict d): string { return _str(d.get("name", "")) }
 export func entry_of(Dict d): string { return _str(d.get("entry", "main.leno")) }
+
+// 回写工程文件时保留原有窗口列表（工程属性改入口不能把 windows 冲掉）
+export func windows_of(Dict d): Array[string] {
+    var v = d.get("windows", [])
+    if v is Array[string] { return v as Array[string] }
+    return []
+}

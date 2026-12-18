@@ -231,9 +231,19 @@ export func open_project_dir(IdeApp app, string dir, bool openEntry = true) {
     }
 }
 
-// 工程属性保存后：重读 leno.toml，刷新工程名 / 标题
+// 工程属性保存后：重读元数据，刷新工程名 / 标题
 func reload_project_meta(IdeApp app) {
     if g_projectRoot == "" { return }
+    // ★ 2026-12-18：属性框改的是 leno.toml，而实际入口由 .lenoide 优先决定 ⇒
+    //   必须把新入口同步回工作区文件，否则旧值会一直压住刚改的入口（运行还跑老文件）。
+    var raw = proj.load_toml(g_projectRoot)
+    string wf = ws.find_in(g_projectRoot)
+    if wf != "" {
+        var wd = ws.read(wf)
+        if wd.len() > 0 and ws.entry_of(wd) != raw.entry {
+            ws.save(wf, ws.name_of(wd), raw.entry, ws.windows_of(wd))
+        }
+    }
     var info = proj.load(g_projectRoot)
     g_project = info
     app.projectName = info.name
@@ -1271,7 +1281,7 @@ func start_run(IdeApp app, string path) {
     app.win.addTimerOnce(80, func() { run_poll(app) })
 }
 
-// 运行工程入口（优先 leno.toml 的 entry，其次 main.leno）
+// 运行工程入口（入口由 proj.load 统一解析：*.lenoide 的 entry 优先，其次 leno.toml / main.leno）
 // ★ 2026-12-08：**不再 open_path(ep) 切到入口文件标签** —— 在 UI 设计页点运行会被
 //   硬拽到 main.leno（用户实测：感觉不好）。现在直接跑入口路径，当前标签保持不动；
 //   脏标签统一写盘，避免跑的是磁盘上的旧代码。
@@ -1287,7 +1297,7 @@ export func run_project(IdeApp app) {
     }
     string ep = proj.entry_path(info)
     if ep == "" {
-        app.set_status("工程没有可运行入口（leno.toml 的 entry 或 main.leno）")
+        app.set_status("工程没有可运行入口（.lenoide / leno.toml 的 entry 或 main.leno）")
         return
     }
     if not files.exists(ep) {

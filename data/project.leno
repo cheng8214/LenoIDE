@@ -6,6 +6,7 @@
 import dirs
 import files
 import strings
+import "../app/workspace.leno" as ws
 
 export struct ProjectInfo {
     string root = ""
@@ -53,7 +54,8 @@ func _unquote(string v): string {
     return v
 }
 
-export func load(string root): ProjectInfo {
+// 只读 leno.toml（+ main.leno 兜底），不叠加 .lenoide；工程属性保存入口时用
+export func load_toml(string root): ProjectInfo {
     var info = new ProjectInfo(root = root, name = dirs.basename(root))
     string toml = dirs.join(root, "leno.toml")
     if not files.exists(toml) {
@@ -88,6 +90,26 @@ export func load(string root): ProjectInfo {
     }
     if info.entry == "" and files.exists(dirs.join(root, "main.leno")) {
         info.entry = "main.leno"
+    }
+    return info
+}
+
+// 工程实际生效的元数据：*.lenoide 的 entry 优先（用户指定的 main 位置）
+export func load(string root): ProjectInfo {
+    var info = load_toml(root)
+    // ★ 2026-12-18：LenoIDE 的 *.lenoide 工作区里 entry 才是用户在「工程」里指定的
+    //   main 位置，优先级高于 leno.toml 的 entry / 自动 main.leno —— 运行、打包、
+    //   打开工程都要跑同一个入口。实测 Screenshot.lenoide 写了
+    //   entry = "screenshot_hotkey.leno"，leno.toml 却没写 entry：旧代码只认后者，
+    //   点标题栏 ▶ 只弹一句"工程没有可运行入口"就返回（用户："点运行没用，右键能跑"）。
+    //   工作区 entry 指向的文件不存在时不覆盖，继续用 leno.toml 的兜底值。
+    string wp = ws.find_in(root)
+    if wp != "" {
+        var wd = ws.read(wp)
+        if wd.len() > 0 {
+            string we = ws.entry_of(wd)
+            if we != "" and files.exists(dirs.join(root, we)) { info.entry = we }
+        }
     }
     return info
 }
