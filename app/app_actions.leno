@@ -1230,6 +1230,15 @@ export func run(IdeApp app) {
 // 当前平台是否 Windows（运行 / 构建 / 终端的 shell 分支都看它）
 func is_win(): bool { return _os() == "windows" }
 
+// 自包含 IDE：运行/打包固定用 IDE 旁边的 leno/leno.exe（与 leno_module 同级）。
+// ★ 2026-12-18：打包后 `_executable()` 是 ide.exe 自己（不是解释器），
+//   原来直接拿它拼 `leno xxx.leno` 会跑成 IDE 本身 ✗。
+//   不做 PATH / 环境变量回退：发布包里就该带齐这套工具，缺了直接报错更好排查。
+//   Linux 版后续补 leno/leno 即可，这里按平台拼文件名。
+func leno_exe(): string {
+    return dirs.join(dirs.dirname(_script()), if is_win() then "leno/leno.exe" else "leno/leno")
+}
+
 // 真正拉起进程（run / run_project 共用）：path 是要运行的 .leno，不要求它开在标签里
 func start_run(IdeApp app, string path) {
     g_runName = dirs.basename(path)
@@ -1245,14 +1254,14 @@ func start_run(IdeApp app, string path) {
         //   ⚠ 不加 chcp 65001：实测加了之后 cmd 自己的消息会退化成英文；
         //     中文 Windows 的 GBK 输出由 `_pipe_read` 的编码兜底统一转成 UTF-8（见 sys.c）
         string bat = "@echo off\r\n"
-                   + "\"" + _executable() + "\" \"" + path + "\" 2>&1\r\n"
+                   + "\"" + leno_exe() + "\" \"" + path + "\" 2>&1\r\n"
                    + "echo %ERRORLEVEL% > \"" + g_runDone + "\"\r\n"
         files.write(g_runBat, bat)
         h = spawn_interactive("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
     } else {
         // POSIX：写 .sh，用 /bin/sh 跑；退出码口径与 .bat 一致（落 .done）
         string sh = "#!/bin/sh\n"
-                  + "\"" + _executable() + "\" \"" + path + "\" 2>&1\n"
+                  + "\"" + leno_exe() + "\" \"" + path + "\" 2>&1\n"
                   + "echo $? > \"" + g_runDone + "\"\n"
         files.write(g_runBat, sh)
         h = spawn_interactive("/bin/sh", g_runBat)
@@ -1364,9 +1373,7 @@ func build_with_options(IdeApp app, ProjectInfo info, BuildOptions opts) {
             return
         }
     }
-    string lenoExe = _executable()
-    var envExe = _env("LENO_EXE")
-    if envExe != null and envExe != "" { lenoExe = envExe }
+    string lenoExe = leno_exe()   // 自包含 IDE：优先内置 leno/leno.exe（见 leno_exe）
 
     string outDir = opts.out_dir
     if outDir == "" { outDir = "dist" }

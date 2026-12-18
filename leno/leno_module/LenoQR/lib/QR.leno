@@ -1,0 +1,92 @@
+// QR.leno -- LenoQR entry point
+//
+// 现状（v0.1.0）：**识别端**可用（quirc 后端，FFI）。
+// 编码端（纯 Leno 写 QR，位流 + GF(256) 纠错）在下一阶段落地，届时本文件会多出
+//   encode(text, opt) / toPNG(...) / matrix(...) 一族；解码 API 保持不动。
+//
+// 用法：
+//   import "QR" as qr
+//   var r = qr.decodeARGB(pixels, w, h, pitch)
+//   if r.found { print(r.text) }
+//
+// 三种输入（都返回同一种 Dict）：
+//   · decodeGray(gray, w, h, stride)   —— 每像素 1 字节，0=黑 255=白
+//   · decodeARGB(px, w, h, pitch)      —— 内存序 B,G,R,A（SDL PIXELFORMAT_ARGB8888）
+//   · decodeRGB24(px, w, h, pitch)     —— 内存序 B,G,R（24 位 PNG 解出来的那种）
+//   ⇒ {found: bool, text: string, len: int, err: string}
+//      found=false 且 err="" ⇒ 图里没有二维码（正常，不是错误）
+import "qr_native.leno" as nat
+import "qr_decode.leno" as dec
+import "qr_encode.leno" as enc
+
+// ==================== 环境信息（诊断用）====================
+export func libName(): string { return nat.lib_name() }
+export func libPath(): string { return nat.path() }
+export func available(): bool { return nat.available() }
+export func version(): string { return nat.version() }
+export func abi(): int { return nat.abi() }
+export func maxPayload(): int { return nat.max_payload() }
+
+// ==================== 识别 ====================
+export func decodeGray(Ptr[u8] gray, int w, int h, int stride): Dict {
+    return dec.decodeGray(gray, w, h, stride)
+}
+
+export func decodeARGB(Ptr[u8] px, int w, int h, int pitch): Dict {
+    return dec.decodeARGB(px, w, h, pitch)
+}
+
+export func decodeRGB24(Ptr[u8] px, int w, int h, int pitch): Dict {
+    return dec.decodeRGB24(px, w, h, pitch)
+}
+
+// ==================== 多码识别 ====================
+// {found, count, texts: Array[string], metas: Array[int], err}
+//   metas 每枚码 4 个整数：[version, ecc_level, mask, data_type]
+export func decodeAllGray(Ptr[u8] gray, int w, int h, int stride): Dict {
+    return dec.decodeAllGray(gray, w, h, stride)
+}
+export func decodeAllARGB(Ptr[u8] px, int w, int h, int pitch): Dict {
+    return dec.decodeAllARGB(px, w, h, pitch)
+}
+export func decodeAllRGB24(Ptr[u8] px, int w, int h, int pitch): Dict {
+    return dec.decodeAllRGB24(px, w, h, pitch)
+}
+
+// ==================== 生成（纯 Leno）====================
+// 返回 {ok, err, text, version, ecc, eccName, mask, size, mode, rows}
+//   rows = size 行字符串，每行 '0'/'1'（'1' = 黑）
+//   ⚠ 矩阵生成与解码无关：不加载原生库也能用（DLL 只服务识别端）
+export func encode(string text, string ecc = "M"): Dict {
+    return enc.encode(text, ecc)
+}
+
+// 指定版本（不做自动选择；容量不够会 ok=false）
+export func encodeVersion(string text, string ecc, int version): Dict {
+    return enc.encode(text, ecc, version)
+}
+
+// ECI 26（UTF-8）显式声明：兼容少数"未声明编码就按 Latin-1 显示"的老扫码器
+export func encodeEci(string text, string ecc = "M"): Dict {
+    return enc.encode(text, ecc, 0, 1)
+}
+
+// Kanji 模式：入参必须是 **Shift-JIS 字节**（本库不做转码）
+export func encodeKanjiSJIS(string sjis, string ecc = "M"): Dict {
+    return enc.encodeKanjiSJIS(sjis, ecc)
+}
+
+// 矩阵 → 灰度字节串（1 字节/像素，0=黑 255=白）⇒ 可直接喂 decodeGray 做回环
+export func toGray(Dict res, int scale = 4, int quiet = 4): string {
+    return enc.toGray(res, scale, quiet)
+}
+
+// 矩阵 → ARGB8888 字节串（B,G,R,A）
+export func toARGB(Dict res, int scale = 4, int quiet = 4): string {
+    return enc.toARGB(res, scale, quiet)
+}
+
+// 规格表查询（做容量提示用）
+export func dataCodewords(int version, int ecc): int { return enc.data_codewords(version, ecc) }
+export func capacityBytes(int version, int ecc): int { return enc.capacity_bytes(version, ecc) }
+export func gfMul(int a, int b): int { return enc.gf_mul(a, b) }

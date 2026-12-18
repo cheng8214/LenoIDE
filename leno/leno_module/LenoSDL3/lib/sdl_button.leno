@@ -1,0 +1,868 @@
+
+// sdl_button.leno — 按钮控件
+// 通过 win.addButton({...}) 创建，run() 自动处理交互和渲染
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import "sdl_font.leno" as fnt; use fnt.Font
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_core.leno" as core; use core.(SystemCursor, sdl3)
+import "sdl_widget.leno" as wgt; use wgt.(Widget, HitTest, Visible)
+import "sdl_tooltip.leno" as tip
+import "sdl_texcache.leno" as tcx    // ★ 2026-12-11：按钮图片走共享纹理缓存（与 ImageView 同一套）
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+import maths
+use theme.Color
+
+
+export struct Button impl Widget, HitTest, Themeable, Visible {
+    // ==================== 关联常量 ====================
+    const IMG_LEFT   = 0   // 图标在文字左侧
+    const IMG_RIGHT  = 1   // 图标在文字右侧
+    const IMG_TOP    = 2   // 图标在文字上方
+    const IMG_BOTTOM = 3   // 图标在文字下方
+
+    const IMG_ASPECT_FIT   = 0   // 内容模式：保持比例，完整显示
+    const IMG_STRETCH      = 1   // 内容模式：拉伸填满
+    const IMG_ASPECT_FILL  = 2   // 内容模式：覆盖填满（裁剪）
+
+    // 文字水平对齐（常量与 sdl_label.leno 同名同值 ✓）
+    // 为什么加：导航项/列表行这类「图标 + 左对齐文字」的按钮此前文字**只能居中** ✗
+    //（见 leno_gui/控件/数据看板/dashboard_sidebar.leno 的侧栏）
+    const ALIGN_LEFT   = 0
+    const ALIGN_CENTER = 1
+    const ALIGN_RIGHT  = 2
+
+    // ★ 2026-10-25：默认值从 "Button" 改成 "" —— 不传 text 的按钮，本意基本都是
+    //   **纯图标按钮**（只给 image_path）；旧的占位文字会把图标挤小、还多画一行
+    //   "Button" 字样（`iconOnly = text == ""` 这条判定也因此一直没生效 ✗，实测踩到 ✓）
+    string text = ""
+    float x = 0.0, y = 0.0, w = 100.0, h = 40.0
+    pri float radius = 6.0      // 圆角半径
+    pri float fontSize = 15.0   // 字体大小
+    pri string fontPath = ""    // 字体路径（空则自动选择）
+    pri int fontStyle = 0       // 字体样式（STYLE_BOLD|STYLE_ITALIC 等）
+    pri Font? font              // 字体缓存
+    // ★ 文字测量缓存：text 不变时避免每帧 measureString
+    pri float cachedTextW = 0.0
+    pri float cachedTextH = 0.0
+    pri string cachedTextKey = "\x01"
+    pri Color bgColor = #3C8CDCFF   // 背景色（默认 primary）
+    pri Color txtColor = #FFFFFFFF  // 文字色
+    pri int textAlign = ALIGN_CENTER    // 文字水平对齐（**默认居中 = 历史行为**，零破坏 ✓）
+                                    // ⚠ 不给外面看 ⇒ 对外用 opts 的 `align` ✓ 或 set_align() ✓
+    pri Color bdrColor = 0          // 边框色（0 = 自动：按背景提亮 ✓，见 dashboard 的浅灰/浅蓝描边）
+    pri float padding = 0.0         // 文字左右内边距（**默认 0 = 历史行为**，零破坏 ✓；见 align:"left"）
+    pri Color hovColor = 0          // 悬停背景色（为 0 时自动计算）
+    pri Color prColor = 0           // 按下背景色（为 0 时自动变暗）
+    pri int cursor = SystemCursor.POINTER   // 悬停鼠标样式（默认手型）
+    pri func():void onClick    // 点击回调
+    bool hover = false
+    pri bool wasHover = false  // 上一帧悬停状态
+    bool enabled = true
+    bool visible = true
+    pri bool showShadow = true // 是否显示阴影
+    pri bool showBorder = true // 是否显示边框
+    pri string btnType = ""   // 预设类型（primary/danger/success/warning/dark/normal）
+    pri bool showBackground = true // 是否显示背景（false = 仅显示图标，无框无背景）
+    pri bool autoImgEffect = true  // 未提供 hover/press 图时，自动给普通图标加色调效果
+
+    // ★ 2026-11-27（反哺：Aria 侧栏选中态）：选中态**左侧指示条**
+    //   导航项/标签这类"选中项"过去只能整块浅粉底，缺一个明确的视觉锚点；
+    //   加一条左侧竖条（Qt QListWidget::setCurrentRow / Material NavigationRail 的惯例），
+    //   控件自己画 ⇒ 每个应用不必再套一层 Canvas ✓
+    //   selected = false / barW = 0 时一像素都不画，零破坏 ✓
+    pri bool selected = false          // 是否处于选中态（由 set_selected 切换）
+    pri float selBarW = 0.0            // 指示条宽度（0 = 不画；默认关闭 ⇒ 老行为不变 ✓）
+    // ★ 2026-12-16：角标（未读/更改数）——badge 非空时右下角画圆角胶囊
+    pri string badge = ""
+    pri Color badgeBg = #DC2626FF
+    pri Color badgeColor = #FFFFFFFF
+    pri float selBarPadY = 6.0         // 指示条相对按钮上下的内缩
+    pri Color selBarColor = #E76F9BFF  // 指示条颜色（默认品牌粉，可被 opts/ setter 覆盖）
+
+    pri bool loaded = false
+    pri string tipText = ""    // 悬停提示文本（空 = 不提示）（pri：仅自己可用 ✓）
+                               // ⚠ 不能叫 `tip` ✗ —— 本文件 `import "sdl_tooltip.leno" as tip`
+                               //   已占这个裸名（实测：改成 tip 后 `tip.tipReport(…)` 里的 tip
+                               //   变成了字符串字段 ✗ ⇒ 编译器报「类型 'string' 没有方法 'tipReport'」）
+
+    // ==================== 图片（图标） ====================
+    // 设计参考：Qt setIcon/setIconSize、Material iconGravity、WinForms TextImageRelation
+    pri string imagePath = ""   // 图片路径（空 = 无图）
+    pri int    imgPos = IMG_LEFT   // 图标相对文字位置（IMG_LEFT/RIGHT/TOP/BOTTOM）
+    pri float  imgSize = 0.0    // 图标边长（0 = 自动：取 min(h-8, 自然高)）
+    pri float  imgGap = 6.0     // 图标与文字间距
+    pri float  textOffsetY = 0.0 // 图标+文字时的文字垂直微调（负 = 上移；修字体行盒与图标视觉中心不一致）
+    pri int    imgAlpha = 255   // 图标透明度 0~255
+    pri Color    imgTint = -1   // 图标着色（-1 = 不着色，其余为 #RRGGBBAA 着色）
+    // （2026-10-25 晚：`icon_name` 矢量图标已从公共库移除 —— 图标属应用资产，
+    //   控件只负责画 `image_path` 给的纹理；`config_keys()` 里也不再列这两个键）
+    pri Ptr[u8]? imgTex   // 图片纹理（懒加载，dispose 释放）
+    // 内容裁剪矩形（**分配一次、每帧只改字段**；dispose 释放）
+    //   ★ 2026-10-25：原来是 `render` 里 `core.SDL_Rect.malloc()` + 结束时 free ⇒
+    //     每帧每个按钮一次 malloc/free（密集页面几十个按钮 = 几十次分配/帧，属"裁剪成本"大头）。
+    pri ren.SDL_Rect clipRect
+    pri bool clipRectInit = false
+    pri string imgLoadPath = "" // 已尝试加载的路径（避免加载失败每帧重试）
+
+    // ==================== 状态图片（对齐 iOS UIButton.setImage(_:forState:)） ====================
+    pri string imgPathHover = "";    pri Ptr[u8]? imgTexHover;    pri string imgLoadHover = ""
+    pri string imgPathPressed = "";  pri Ptr[u8]? imgTexPressed;  pri string imgLoadPressed = ""
+    pri string imgPathDisabled = ""; pri Ptr[u8]? imgTexDisabled; pri string imgLoadDisabled = ""
+    pri bool   pressed = false       // 鼠标按下且悬停中（用于 pressed 态图片 / 按下高亮）
+
+    // ==================== 内容模式（对齐 iOS contentMode / Android scaleType） ====================
+    // 内容模式（IMG_ASPECT_FIT/STRETCH/ASPECT_FILL）
+    pri int imgMode = IMG_ASPECT_FIT
+
+    // ==================== 背景图（对齐 iOS setBackgroundImage） ====================
+    pri string bgImagePath = ""; pri Ptr[u8]? bgTex; pri string bgLoadPath = ""
+
+    // ==================== 预设类型 ====================
+    pri func apply_type(string t) {
+        Theme th = theme.getTheme()
+        switch t {
+            case "primary"  { bgColor = th.btnPrimary }
+            case "danger"   { bgColor = th.btnDanger }
+            case "success"  { bgColor = th.btnSuccess }
+            case "warning"  { bgColor = th.btnWarning }
+            case "dark"     { bgColor = th.btnDark }
+            default {}
+        }
+    }
+
+    pri func ensure_font() {
+        if font == null or not font.ok {
+            if font != null and font.ok { fnt.releaseFont(font) }
+            // ★ 2026-12-10：样式在申请时给（字形进池键）。共享 Font 上再 setStyle 会把
+            //   同字号的所有控件一起改掉（LenoIDE 设计器预览 font_style:3 ⇒ 标题栏/页签变斜体）。
+            if fontPath != "" {
+                font = fnt.acquireFont(fontPath, fontSize, fontStyle)
+            } else {
+                font = fnt.acquireFontAuto(fontSize, fontStyle)
+            }
+            cachedTextKey = "\x01"   // 字体变化，缓存失效
+        }
+    }
+
+    // 懒加载图片纹理（需要有效渲染器，render 时调用）
+    //   ★ 2026-12-11：改走**共享纹理缓存**（sdl_texcache），与 ImageView 同一套 ——
+    //     原来每个按钮自己 loadTexture / dispose 时真销毁 ⇒ 滚动里"回收再填"的行
+    //     每次都要重新解码（500px 封面实测 14ms/张，一次填 6 张就是 ~84ms 的卡顿 ✗）。
+    //     现在按"渲染器 + 路径"共享 + 引用计数：同一张图只解码一次，重建/滚动回来立刻可用 ✓
+    pri func ensure_image(Renderer r) {
+        Ptr[u8] h = r.handle
+        if imagePath != "" and imgTex == null and imgLoadPath != imagePath {
+            imgTex = tcx.acquire(h, imagePath); imgLoadPath = imagePath
+        }
+        if imgPathHover != "" and imgTexHover == null and imgLoadHover != imgPathHover {
+            imgTexHover = tcx.acquire(h, imgPathHover); imgLoadHover = imgPathHover
+        }
+        if imgPathPressed != "" and imgTexPressed == null and imgLoadPressed != imgPathPressed {
+            imgTexPressed = tcx.acquire(h, imgPathPressed); imgLoadPressed = imgPathPressed
+        }
+        if imgPathDisabled != "" and imgTexDisabled == null and imgLoadDisabled != imgPathDisabled {
+            imgTexDisabled = tcx.acquire(h, imgPathDisabled); imgLoadDisabled = imgPathDisabled
+        }
+        if bgImagePath != "" and bgTex == null and bgLoadPath != bgImagePath {
+            bgTex = tcx.acquire(h, bgImagePath); bgLoadPath = bgImagePath
+        }
+    }
+
+    // ==================== set 初始化 ====================
+
+    func set(Dict opts) {
+        // 主题默认配色（opts 覆盖优先级更高）
+        Theme th = theme.getTheme()
+        bgColor = th.btnPrimary
+        txtColor = th.txtOnAccent
+        text = opts.get("text", "")     // ★ 空 = 纯图标按钮（见 text 字段的注解 ✓）
+        x    = opts.get("x", 0)
+        y    = opts.get("y", 0)
+        w    = opts.get("w", 100)
+        h    = opts.get("h", 40)
+
+        // 圆角
+        radius   = opts.get("radius", 6)
+        // 字体大小
+        fontSize = opts.get("font_size", 15)
+        // 字体路径（空则自动匹配系统字体）
+        fontPath = opts.get("font_path", "")
+        // 字体样式（粗体/斜体/下划线等）
+        fontStyle = opts.get("font_style", 0)
+
+        // 预设类型（优先级低于显式 color）
+        if opts.get("type") is string => tp { btnType = tp; apply_type(tp) }
+
+        // 颜色：opts 未传则保持主题色（bgColor 等已在上面从 Theme 赋值）
+        if opts.get("bg_color") is Color => t { bgColor = t }
+        if opts.get("text_color") is Color => t { txtColor = t }
+        if opts.get("border_color") is Color => t { bdrColor = t }
+        // 文字水平对齐（默认**居中** = 历史行为 ✓；支持 "left"/"center"/"right" 或 int 常量）
+        var av = opts.get("align")
+        if av == null {
+            textAlign = ALIGN_CENTER
+        } else if av is string => avs {
+            if avs == "left" { textAlign = ALIGN_LEFT }
+            else if avs == "right" { textAlign = ALIGN_RIGHT }
+            else { textAlign = ALIGN_CENTER }
+        } else {
+            textAlign = _int(av)
+        }
+        // 文字左右内边距（opt-in；默认 0 ⇒ 与历史绘制完全一致 ✓）—— 配合 align:"left" 用，
+        // 否则左对齐文字会贴到按钮左边缘（导航项/列表行那种"图标 + 文字"必须留白 ✓）
+        padding = _float(opts.get("padding", 0.0))
+        if opts.get("hover_color") is Color => t { hovColor = t }
+        if opts.get("pressed_color") is Color => t { prColor = t }
+        // 选中态左侧指示条（反哺 Aria 侧栏 / 通用导航项）：给了宽度才画
+        selBarW = _float(opts.get("select_bar_w", 0.0))
+        selBarPadY = _float(opts.get("select_bar_pad_y", 6.0))
+        if opts.get("select_bar_color") is Color => t { selBarColor = t }
+        if opts.get("selected") is bool => t { selected = t }
+        badge = _str(opts.get("badge", ""))
+        if opts.get("badge_bg") is Color => t { badgeBg = t }
+        if opts.get("badge_color") is Color => t { badgeColor = t }
+
+        // 外观开关
+        showShadow = opts.get("shadow", true)
+        showBorder = opts.get("border", true)
+        // ⚠ `background` 是**开关**（true/false = 画不画底/框/阴影 ✓），**不是颜色** ✗
+        //   实测最容易踩的：`background: #RRGGBBFF` 或 `background: {bg: …}` —— 旧代码直接
+        //   `opts.get("background", true)` ⇒ 非 false 一律当"开"⇒ **静默变真** ✗
+        //   （用户以为在设颜色，屏幕上却毫无变化，且**一句提示都没有** ✗）
+        //   ⇒ 显式报一句：颜色请走 bg_color / hover_color / pressed_color ✓
+        //   ★ 缺省值给 true（bool）⇒ **没传这个键时绝不会误报** ✓
+        if opts.get("background", true) is bool => bgOn {
+            showBackground = bgOn
+        } else {
+            dochk.warn_once("Button", "background",
+                "Button：'background' 是开关（true/false），它不负责颜色 —— 颜色请用 'bg_color' / 'hover_color' / 'pressed_color'；本次按 true 处理")
+            showBackground = true
+        }
+
+        // 鼠标样式（默认手型，-1 不改变）
+        cursor = opts.get("cursor", SystemCursor.POINTER)
+
+        // 状态（hover/wasHover 默认见字段声明；enabled/visible 有 opts 默认）
+        enabled = opts.get("enabled", true)
+        visible = opts.get("visible", true)
+        tipText = opts.get("tip", "")
+
+        // 图片（图标）
+        imagePath = opts.get("image_path", "")
+        var ip = opts.get("image_pos", "left")
+        if ip is string {
+            switch ip {
+                case "left"   { imgPos = IMG_LEFT }
+                case "right"  { imgPos = IMG_RIGHT }
+                case "top"    { imgPos = IMG_TOP }
+                case "bottom" { imgPos = IMG_BOTTOM }
+                default       { imgPos = IMG_LEFT }
+            }
+        }
+        imgSize  = opts.get("image_size", 0.0)
+        imgGap   = opts.get("image_gap", 6.0)
+        textOffsetY = _float(opts.get("text_offset_y", 0.0))
+        imgAlpha = opts.get("image_alpha", 255)
+        var tint = opts.get("image_tint")
+        if tint is int { imgTint = tint }
+
+        // 内容模式 / 状态图片 / 背景图
+        imgMode        = opts.get("image_mode", IMG_ASPECT_FIT)
+        imgPathHover   = opts.get("image_path_hover", "")
+        imgPathPressed = opts.get("image_path_pressed", "")
+        imgPathDisabled = opts.get("image_path_disabled", "")
+        bgImagePath    = opts.get("bg_image", "")
+
+        // 更换任意图片路径时释放旧纹理，下一帧 render 重新加载
+        release_all_images()
+        imgLoadPath = ""; imgLoadHover = ""; imgLoadPressed = ""
+        imgLoadDisabled = ""; bgLoadPath = ""
+
+        ensure_font()
+        loaded = true
+    }
+
+    // ==================== 设置方法 ====================
+    func set_text(string t)     { text = t; cachedTextKey = "\x01" }
+    func set_tip(string t)       { tipText = t }
+    func set_pos(float px, float py)      { x = px; y = py }
+    func set_size(float sw, float sh)     { w = sw; h = sh }
+    func set_bounds(float bx, float by, float bw, float bh) {
+        x = bx; y = by; w = bw; h = bh
+    }
+    func set_bg_color(Color color)         { bgColor = color }
+    func set_text_color(Color color)       { txtColor = color }
+    func set_hover_color(Color color)      { hovColor = color }
+    func set_pressed_color(Color color)     { prColor = color }
+    func set_font_size(float s) {
+        fontSize = s
+        if font != null and font.ok { fnt.releaseFont(font) }; font = null
+    }
+    func set_font_path(string path) {
+        fontPath = path
+        if font != null and font.ok { fnt.releaseFont(font) }; font = null
+    }
+    // 换样式 = 释放后按新样式重新申请（不能就地 setStyle，理由见 ensure_font）
+    func set_font_style(int style) {
+        fontStyle = style
+        if font != null and font.ok { fnt.releaseFont(font) }; font = null
+    }
+    func set_radius(float r)   { radius = r }
+    func set_align(int a)      { textAlign = a }
+    func set_border_color(Color c) { bdrColor = c }
+    func set_padding(float p)  { padding = p }
+    // 选中态左侧指示条（导航项视觉锚点）：set_selected(b) 只切状态，条宽/色由 opts 或 setter 给
+    func set_selected(bool s)            { selected = s }
+    func set_badge(string b) {
+        if badge == b { return }
+        badge = b
+        core.markFrameRedraw()
+    }
+    func get_badge(): string { return badge }
+    func is_selected(): bool             { return selected }
+    func set_select_bar(float bw, Color c) { selBarW = bw; selBarColor = c }
+    func set_select_bar_width(float bw)  { selBarW = bw }
+    func set_select_bar_color(Color c)   { selBarColor = c }
+
+    // ★ 文本尺寸缓存的**唯一测量点**（text 不变 ⇒ 零测量）。
+    //   为什么要有它：以前 render 主路径已缓存，但 `draw_text_aligned` 的**右对齐分支**仍每帧
+    //   `measureString(text)` ✗（框架自查清单 J 项的遗漏点）。两处收敛到这里后：
+    //     ① 同一帧内无论画几次、什么对齐方式，都只可能测 0 次（缓存命中）✓
+    //     ② 值与原实现**完全一致**（同字体同文本）⇒ 像素不变 ✓
+    //   缓存失效：`set_text` 与 `ensure_font`（字体/字号变化）把 `cachedTextKey` 置为哨兵 ✓
+    pri func ensure_text_size() {
+        if font == null or not font.ok { return }
+        if text == cachedTextKey { return }
+        var[float, float](_tw, _th) = font.measureString(text)
+        cachedTextW = _tw; cachedTextH = _th; cachedTextKey = text
+    }
+
+    // 在 [tx, tx+tw] 内按 align 绘制文字（默认居中 ⇒ 与历史绘制逐像素一致 ✓）
+    pri func draw_text_aligned(Renderer r, float tx, float tw, float ty, Color col) {
+        switch textAlign {
+            case ALIGN_LEFT {
+                r.drawText(font, text, tx, ty, col)
+            }
+            case ALIGN_RIGHT {
+                // 复用缓存（原先这里每帧 measureString ✗）；缓存未命中时 `ensure_text_size()` 会补测 ✓
+                ensure_text_size()
+                r.drawText(font, text, tx + tw - cachedTextW, ty, col)
+            }
+            default {
+                // ★ 2026-11-13：居中也**复用缓存**。原先这里走 `drawTextCentered`，而它内部
+                //   又调了一次 `measureString(text)` —— 与右对齐分支同一个坑（上面注释说的
+                //   "J 项漏点"其实漏了两处）。按钮默认就是居中 ⇒ 这是每帧每按钮一次的浪费。
+                ensure_text_size()
+                r.drawText(font, text, tx + (tw - cachedTextW) / 2.0, ty, col)
+            }
+        }
+    }
+    func set_enabled(bool e)   { enabled = e }
+    func set_visible(bool v)    { visible = v }
+    func is_visible(): bool     { return visible }
+    func set_shadow(bool s)     { showShadow = s }
+    func set_border(bool b)     { showBorder = b }
+    func set_background(bool b) { showBackground = b }
+    func set_cursor(int cur)   { cursor = cur }
+
+    // ==================== 图片设置方法 ====================
+    func set_image(string path) {
+        if imgTex != null { release_image() }
+        imagePath = path; imgTex = null; imgLoadPath = ""
+    }
+    func set_image_pos(string pos) {
+        switch pos {
+            case "left"   { imgPos = IMG_LEFT }
+            case "right"  { imgPos = IMG_RIGHT }
+            case "top"    { imgPos = IMG_TOP }
+            case "bottom" { imgPos = IMG_BOTTOM }
+            default       { imgPos = IMG_LEFT }
+        }
+    }
+    func set_image_size(float s) { imgSize = s }
+    func set_image_gap(float g)  { imgGap = g }
+    func set_image_alpha(int a)  { imgAlpha = a }
+    func set_image_tint(Color color) { imgTint = color }
+    func set_text_offset_y(float dy)  { textOffsetY = dy }
+    func set_image_hover(string path) { imgPathHover = path; imgTexHover = null; imgLoadHover = "" }
+    func set_image_pressed(string path) { imgPathPressed = path; imgTexPressed = null; imgLoadPressed = "" }
+    func set_image_disabled(string path) { imgPathDisabled = path; imgTexDisabled = null; imgLoadDisabled = "" }
+    func set_auto_img_effect(bool e) { autoImgEffect = e }
+    // 内容模式：IMG_ASPECT_FIT / IMG_STRETCH / IMG_ASPECT_FILL
+    func set_image_mode(int mode) { imgMode = mode }
+    // 状态图片（对齐 iOS setImage(_:forState:)）：state ∈ "hover" | "pressed" | "disabled" | "normal"(默认)
+    func set_image_for_state(string path, string state) {
+        switch state {
+            case "hover" {
+                if imgTexHover != null { tcx.release(imgTexHover); imgTexHover = null }
+                imgPathHover = path; imgLoadHover = ""
+            }
+            case "pressed" {
+                if imgTexPressed != null { tcx.release(imgTexPressed); imgTexPressed = null }
+                imgPathPressed = path; imgLoadPressed = ""
+            }
+            case "disabled" {
+                if imgTexDisabled != null { tcx.release(imgTexDisabled); imgTexDisabled = null }
+                imgPathDisabled = path; imgLoadDisabled = ""
+            }
+            default {
+                if imgTex != null { tcx.release(imgTex); imgTex = null }
+                imagePath = path; imgLoadPath = ""
+            }
+        }
+    }
+    // 背景图（对齐 iOS setBackgroundImage / Android background）
+    func set_background_image(string path) {
+        if bgTex != null { tcx.release(bgTex); bgTex = null }
+        bgImagePath = path; bgLoadPath = ""
+    }
+    pri func release_image() {
+        if imgTex != null { tcx.release(imgTex); imgTex = null }
+    }
+    pri func release_all_images() {
+        if imgTex != null { tcx.release(imgTex); imgTex = null }
+        if imgTexHover != null { tcx.release(imgTexHover); imgTexHover = null }
+        if imgTexPressed != null { tcx.release(imgTexPressed); imgTexPressed = null }
+        if imgTexDisabled != null { tcx.release(imgTexDisabled); imgTexDisabled = null }
+        if bgTex != null { tcx.release(bgTex); bgTex = null }
+    }
+
+    // 应用预设类型
+    func set_type(string t) { apply_type(t) }
+
+    // ==================== 查询方法 ====================
+    // ★ 为什么必须有它（2026-09-30 ✓）：`loaded` 是 pri 私有（资源/字体已就绪 ✓），
+    //   但应用要问"这个按钮能不能用了" ✓ ⇒ 给一个**公开只读**入口 ✓
+    //   实测踩过：应用写 `btn._loaded` ✗ 在**运行期**才炸（struct 不存在字段 '_loaded' ✗），
+    //   编译期没拦住 ⇒ 所以这类"跨文件要用的内部状态"必须配 getter ✓
+    func is_loaded(): bool   { return loaded }
+    func is_hover(): bool    { return hover }
+    func is_pressed(): bool  { return pressed }
+    func is_enabled(): bool  { return enabled }
+    func get_text(): string  { return text }
+    func get_x(): float      { return x }
+    func get_y(): float      { return y }
+    func get_w(): float      { return w }
+    func get_h(): float      { return h }
+
+    // ==================== 交互 ====================
+    func on_click(func():void callback) { onClick = callback }
+
+    // ==================== 焦点与键盘激活（2026-10-13 加，供窗口的"焦点链"调用 ✓）====================
+    //   为什么要它：全库原来只有 `Edit` / `Canvas` 自己管焦点 ⇒ **Tab 键走到按钮上毫无反应** ✗
+    //   分工：窗口只管"把焦点挪过来"（`focus()/blur()`）和"Enter/Space 激活"（`activate()` ✓）；
+    //     控件自己负责"我看起来被聚焦了"（ring **自绘** ✓ —— 它知道自己的几何 ✓ 窗口不必知道 ✓）
+    bool focusable = true            // 默认进焦点链 ✓；要退出就 `set_focusable(false)` ✓
+    bool focused = false
+    func set_focusable(bool b) { focusable = b; if not b { focused = false } }
+    func is_focusable(): bool { return focusable }
+    func focus() { if focusable and not focused { focused = true; core.markFrameRedraw() } }
+    func blur() { if focused { focused = false; core.markFrameRedraw() } }
+    func is_focused(): bool { return focused }
+    // 键盘激活（Enter / Space）：与鼠标点击**走同一条回调** ✓（都只触发 on_click ✓ 不重复写两份 ✓）
+    func activate() { if onClick != null { onClick() }; core.markFrameRedraw() }
+    // 焦点环：由**窗口**在渲染该控件后统一调用 ⇒ 窗口不需要知道任何控件的几何 ✓
+    //   ⚠ v1 只有 Button 画环 ✓（其它控件按速查"焦点链"条逐步补齐 ✓）
+    func draw_focus_ring(Renderer r) {
+        if not focused { return }
+        Theme th = theme.getTheme()
+        r.setColor(th.accentFocus)
+        r.drawRect(x - 2.0, y - 2.0, w + 4.0, h + 4.0)
+    }
+
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + w and my >= y and my <= y + h
+    }
+
+    // 处理事件（run 内部调用）
+    func process(Event ev) {
+        if not loaded { return }
+        if not visible { return }
+        if not enabled { return }
+        // 弹层捕获：事件落在“他人的弹层（如打开的菜单/下拉）范围内时忽略，避免穿透到下层控件
+        var[float, float](mx, my) = ev.mousePos()
+        if ev.isMouseWheel() { mx = ev.wheelMouseX(); my = ev.wheelMouseY() }
+        if core.inPopupCapture(mx, my) { return }
+        if ev.isMouseMotion() {
+            wasHover = hover
+            hover = contains(mx, my)
+            // hover 状态变化需请求重绘：run 循环已优化为 motion 不整窗重绘，
+            // 由控件在视觉状态变化时自行 markFrameRedraw()（对齐 table/edit 等控件）
+            // ★ 2026-11-17 晚：原来这里是 `markRectDirty(...)`（局部重绘）。局部重绘整段删掉后
+            //   退回 `markFrameRedraw()` —— 重绘粒度仍是**整窗**，但跨窗口的收益由 F4 的分窗重绘承担 ✓
+        if hover != wasHover { core.markFrameRedraw() } else { core.markFrameMotion() }
+            // 鼠标样式切换（集中式：仅请求，帧末 applyFrameCursor 统一应用）
+            if cursor >= 0 {
+                if hover { core.requestCursor(cursor) }
+            }
+            // 悬停提示：hover 时上报；离开由 tipEndMotion 统一清除
+            if hover and tipText != "" { tip.tipReport(tipText, mx, my) }
+        }
+        if ev.isMouseButtonDown() {
+            if contains(mx, my) {
+                hover = true
+                pressed = true
+                core.markFrameRedraw()   // 按下状态变化需重绘
+                if onClick != null { onClick() }
+            }
+        }
+        if ev.isMouseButtonUp() {
+            if pressed { core.markFrameRedraw() }   // 释放状态变化需重绘
+            pressed = false
+        }
+    }
+
+    // ==================== 渲染 ====================
+    func render(Renderer r) {
+        if not loaded { return }
+        if not visible { return }
+        ensure_font()
+        ensure_image(r)
+
+        Color bgC = bgColor
+        Color txtC = txtColor
+
+        if hover {
+            if hovColor != 0 {
+                bgC = hovColor
+            } else {
+                bgC = theme.brighten(bgColor, 40)
+            }
+        }
+        // 按下态：优先级高于 hover，背景变暗（模拟按压凹陷感）
+        if pressed and enabled {
+            if prColor != 0 {
+                bgC = prColor
+            } else {
+                bgC = theme.darken(bgColor, 30)
+            }
+        }
+        if not enabled {
+            int er = theme.colorR(bgColor) / 2
+            int eg = theme.colorG(bgColor) / 2
+            int eb = theme.colorB(bgColor) / 2
+            // ★ 2026-10-27：**保留原 alpha** —— `packColor(r,g,b)` 默认 a=255，
+            //   而这里的按钮多是半透明白（#FFFFFFAA）⇒ 禁用后 RGB 减半 + 变成不透明
+            //   = 一块**实心深灰**压在界面上，圆角处还露出一圈（看着像"方框套圆"✗）
+            bgC = theme.packColor(er, eg, eb, theme.colorA(bgColor))
+        }
+
+        // 背景/阴影/边框（showBackground=false 时全部跳过，只显示图标）
+        if showBackground {
+            // 阴影（按下时消除阴影，模拟按压贴合感）
+            if showShadow and not (pressed and enabled) {
+                r.setColor(#00000028)
+                r.fillRoundedRect(x + 2, y + 2, w, h, radius)
+            }
+
+            // 背景
+            r.setColor(bgC)
+            r.fillRoundedRect(x, y, w, h, radius)
+
+            // 背景图（对齐 iOS setBackgroundImage / Android background）：覆盖在纯色背景之上、填满按钮矩形
+            if bgTex != null {
+                // ★ 2026-12-16：背景图同走统一清晰绘制（大图缩小时 BOX 预缩放 + 物理像素对齐）
+                r.drawImageCrisp(bgTex, bgImagePath, x, y, w, h, 255, #FFFFFFFF)
+            }
+
+            // 边框（按下态使用深色内凹边框，区别于 hover 的亮色高亮边框）
+            if showBorder {
+                if pressed and enabled { r.setColor(#00000096) }
+                else if hover { r.setColor(#FFFFFFC8) }
+                else if bdrColor != 0 { r.setColor(bdrColor) }   // ★ 显式边框色（opt-in，默认仍是自动 ✓）
+                else {
+                    r.setColor(theme.withAlpha(theme.brighten(bgC, 30), 180))
+                }
+                r.drawRoundedRect(x, y, w, h, radius)
+            }
+        }
+
+        // 选中态左侧指示条（反哺 Aria 侧栏）：画在背景之上、图标文字之下。
+        //   用圆角矩形、左端内缩 radius/2 ⇒ 竖条两端跟着按钮圆角走，不会露出方角 ✗
+        if selected and selBarW > 0.0 and showBackground {
+            float barH = h - selBarPadY * 2.0
+            if barH > 0.0 {
+                float bx = x + radius / 3.0
+                float by = y + selBarPadY
+                r.setColor(selBarColor)
+                r.fillRoundedRect(bx, by, selBarW, barH, selBarW / 2.0)
+            }
+        }
+
+        // ============ 图标 + 文字布局 ============
+        // 内容裁剪到按钮矩形内，防止图标/文字溢出按钮（对齐 sdl_edit / sdl_panel 做法）
+        if not clipRectInit { clipRect = core.SDL_Rect.malloc(); clipRectInit = true }
+        clipRect.x = _int(x); clipRect.y = _int(y)
+        clipRect.w = _int(w) + 1; clipRect.h = _int(h) + 1   // +1 覆盖浮点截断的亚像素
+        r.pushClipRect(clipRect.to_ptr())
+
+        float pad = 6.0 + padding   // 图标布局的留白；`padding` 默认 0 ⇒ 仍是 6.0 ✓
+        // 提前测量文字，供图标尺寸自适应（防止图标挤占文字 / 内容溢出按钮）
+        // ★ 缓存：text 不变时直接复用；唯一测量点收敛到 `ensure_text_size()` ✓（右对齐分支共用）
+        float textW = 0.0; float textH = 0.0
+        if font.ok {
+            ensure_text_size()
+            textW = cachedTextW; textH = cachedTextH
+        }
+
+        // 选择当前状态的图标纹理（disabled > pressed > hover > normal）
+        Ptr[u8] itex = imgTex
+        string ipath = imagePath
+        bool imgAutoDim = false
+        if not enabled and imgTexDisabled != null { itex = imgTexDisabled; ipath = imgPathDisabled }
+        else if not enabled { itex = imgTex; imgAutoDim = true; ipath = imagePath }
+        else if pressed and imgTexPressed != null { itex = imgTexPressed; ipath = imgPathPressed }
+        else if hover and imgTexHover != null { itex = imgTexHover; ipath = imgPathHover }
+
+        // 图标尺寸（对齐 Qt setIconSize / Material iconSize）
+        // 自动尺寸须按布局约束，确保图标与文字都能容纳在按钮内：
+        //  - 无文字（纯图标按钮）：图标撑满按钮主体
+        //  - 左右布局：图标纵向占满（留 padding）
+        //  - 上下布局：图标须给文字预留 (h - 2pad - gap - textH) 高度
+        // 图标只有 `image_path`（纹理）一种来源（矢量图标已从公共库移除）
+        bool hasIcon = itex != null
+        // ★ 2026-11-04 修：`iconOnly` 必须是"**有图标**且没有文字"。
+        //   原来只判 `text == ""` ⇒ **纯热区按钮**（既没文字也没图标，比如应用里"整行可点"
+        //   叠的那层透明 Button）也被当成图标按钮 ⇒ 悬浮时下面那段
+        //   `iconOnly and hover` 会多画一块 `isize+6` 的亮方块。
+        //   现象（Aria 广场·热门下载行的实测）：鼠标划过整行时，行**中间凭空冒出一个矩形**，
+        //   和整行的 hover_color 底色叠在一起，非常显眼 ✗。
+        //   纯热区本来就不该有任何自带高亮 —— 它的悬停反馈由调用方给的 `hover_color` 整块负责 ✓
+        bool iconOnly = (text == "") and hasIcon
+        float isize = imgSize
+        if isize <= 0.0 and itex != null {
+            var[float, float](_tsw, _tsh) = r.getTextureSize(itex)
+            isize = _tsh
+        }
+        if isize <= 0.0 { isize = h - 2.0 * pad }
+        if isize > w - 2.0 * pad { isize = w - 2.0 * pad }
+        if iconOnly {
+            // 纯图标：允许占满整个按钮（只留 2px 边距）
+            float maxS = w - 4.0
+            if maxS > h - 4.0 { maxS = h - 4.0 }
+            if isize > maxS { isize = maxS }
+        } else if imgPos == IMG_LEFT or imgPos == IMG_RIGHT {
+            // ★ 2026-10-25 修：这里原先用 `h - 2*pad`，而 pad = 6 + **水平** padding ——
+            //   `padding:12` + `h:34` 时算出 **负数** ⇒ isize 归 0 ⇒ 图标整个不画 ✗
+            //   （侧栏"图标 + 文字"按钮实测踩到 ✓）。纵向只按按钮高留 4px 边距才对 ✓
+            float maxH = h - 8.0
+            if maxH < 0.0 { maxH = 0.0 }
+            if isize > maxH { isize = maxH }
+        } else {
+            float maxI = h - 2.0 * pad - imgGap - textH
+            if maxI < 0.0 { maxI = 0.0 }
+            if isize > maxI { isize = maxI }
+        }
+        if isize < 0.0 { isize = 0.0 }
+
+        // 纯图标按钮：悬浮/按下时在图标区域画半透明高亮（比图标稍大）
+        //   ⚠ 禁用时**不画**：禁用的按钮不该有 hover 反馈（原来会画一层灰块，看着像"选中了"✗）
+        if iconOnly and enabled and (hover or pressed) {
+            float hx = x + (w - isize) / 2.0 - 3.0
+            float hy = y + (h - isize) / 2.0 - 3.0
+            float hw = isize + 6.0
+            float hh = isize + 6.0
+            if pressed {
+                r.setColor(#0000003C)   // 按下：暗色半透明
+            } else {
+                r.setColor(#FFFFFF23)  // 悬浮：亮色半透明
+            }
+            // ★ 2026-10-27：高亮的圆角要**跟着按钮的形状** —— 原来写死 `4.0`，
+            //   在圆形按钮（radius ≥ h/2，如 30×30 圆钮）里就变成"圆里套一个灰方块" ✗
+            float hR = 4.0
+            if radius >= h / 2.0 { hR = hw / 2.0 }
+            r.fillRoundedRect(hx, hy, hw, hh, hR)
+        }
+
+        // 实际绘制尺寸（按内容模式保持/拉伸比例，避免非正方形图变形）+ alpha/tint 调制
+        float dw = isize; float dh = isize
+        if itex != null {
+            if imgMode != IMG_STRETCH {   // IMG_ASPECT_FIT / IMG_ASPECT_FILL：保持原始比例
+                var[float, float](nw, nh) = r.getTextureSize(itex)
+                if nw > 0.0 and nh > 0.0 {
+                    if imgMode == IMG_ASPECT_FILL {   // 覆盖填满（可能裁剪，居中绘制）
+                        float s = isize / nw; if isize / nh > s { s = isize / nh }
+                        dw = nw * s; dh = nh * s
+                    } else {             // IMG_ASPECT_FIT：完整显示（可能留边，居中绘制）
+                        float s = isize / nw; if isize / nh < s { s = isize / nh }
+                        dw = nw * s; dh = nh * s
+                    }
+                }
+            }
+        }
+        // ★ 2026-12-16：小图标清晰度 —— 源纹理（如 48×48 图标）比目标物理像素大时，
+        //   取 BOX 面积平均预缩放到目标像素尺寸的缓存纹理（sdl_texcache.acquireScaled），
+        //   再按物理像素对齐 1:1 绘制；避免 LINEAR 直接 3~4 倍缩小跳采样导致锯齿/发虚。
+        Ptr[u8] drawTex = itex
+        float drawW = dw; float drawH = dh
+        if itex != null and ipath != "" and dw > 0.0 and dh > 0.0 {
+            float sf = r.getSSAA()
+            if sf <= 0.0 { sf = r.getDensity() }
+            if sf <= 0.0 { sf = 1.0 }
+            int ptw = _int(dw * sf + 0.5); if ptw < 1 { ptw = 1 }
+            int pth = _int(dh * sf + 0.5); if pth < 1 { pth = 1 }
+            var[float, float](tsw, tsh) = r.getTextureSize(itex)
+            if _float(ptw) < tsw - 0.01 or _float(pth) < tsh - 0.01 {
+                Ptr[u8] st = tcx.acquireScaled(r.handle, ipath, ptw, pth)
+                if st != null {
+                    drawTex = st
+                    drawW = _float(ptw) / sf
+                    drawH = _float(pth) / sf
+                }
+            }
+        }
+        if drawTex != null {
+            int effA = imgAlpha
+            if imgAutoDim { effA = _int(imgAlpha * 0.5) }
+            r.setTextureAlpha(drawTex, effA)
+            if imgTint >= 0 {
+                r.setTextureColor(drawTex, imgTint)
+            }
+            else if imgAutoDim { r.setTextureColor(drawTex, #808080FF) }   // 禁用态自动变灰
+            else { r.setTextureColor(drawTex, #FFFFFFFF) }
+        }
+
+        // 复用前面已测量的 textH（避免对同一 text 重复调用 measureString）
+        if font.ok {
+            if hasIcon and text == "" {
+                // 纯图标（无文字）：整按钮居中绘制
+                float ix = x + (w - isize) / 2.0
+                float iy = y + (h - isize) / 2.0
+                _draw_glyph(r, drawTex, ix, iy, isize, drawW, drawH, imgAutoDim)
+            } else if not hasIcon {
+                // 纯文字：按 align 绘制（默认居中 = 历史行为 ✓；内边距 opt-in ✓）
+                float cy = y + (h - textH) / 2.0
+                draw_text_aligned(r, x + padding, w - 2.0 * padding, cy, txtC)
+            } else if imgPos == IMG_LEFT {
+                // 图标在左（对齐 Material iconGravity=start / WinForms ImageBeforeText）
+                // ★ 整块居中（2026-10-09）：`align:"center"`（默认）此前只把**文字**在"图标右侧的
+                //   剩余区"里居中 ⇒ [图标 + 间距 + 文字] 整块偏左，**按钮越宽偏得越多** ✗
+                //   （实测 68px：左 6 / 右 15；92px 时更明显 ⇒ LenoMusic 侧栏"变长"直接卡在这）
+                //   现在把整块当**一个单元**居中（图标与文字的间距恒为 imgGap ✓）；
+                //   只有装得下（band ≤ w - 2*pad）才走这条 ⇒ 装不下仍按原布局，绝不溢出 ✓
+                float band = isize + imgGap + textW
+                bool midBand = textAlign == ALIGN_CENTER and text != "" and band <= w - 2.0 * pad
+                float ix = x + pad
+                if midBand { ix = x + (w - band) / 2.0 }
+                float iy = y + (h - isize) / 2.0
+                _draw_glyph(r, drawTex, ix, iy, isize, drawW, drawH, imgAutoDim)
+                float tx = ix + isize + imgGap
+                float tw = (x + w) - tx - pad
+                float ty = y + (h - textH) / 2.0 + textOffsetY
+                // 整块已居中 ⇒ 文字紧跟图标（左对齐）；否则仍按 align 在剩余区里排 ✓
+                if midBand { r.drawText(font, text, tx, ty, txtC) }
+                else { draw_text_aligned(r, tx, tw, ty, txtC) }
+            } else if imgPos == IMG_RIGHT {
+                // 图标在右（Material iconGravity=end / WinForms TextBeforeImage）
+                // ★ 同上：整块居中（原先镜像地偏右 ✗）
+                float band = isize + imgGap + textW
+                bool midBand = textAlign == ALIGN_CENTER and text != "" and band <= w - 2.0 * pad
+                float tx = x + pad
+                float ix = x + w - pad - isize
+                if midBand {
+                    tx = x + (w - band) / 2.0
+                    ix = tx + textW + imgGap
+                }
+                float iy = y + (h - isize) / 2.0
+                _draw_glyph(r, drawTex, ix, iy, isize, drawW, drawH, imgAutoDim)
+                float ty = y + (h - textH) / 2.0 + textOffsetY
+                if midBand { r.drawText(font, text, tx, ty, txtC) }
+                else {
+                    float tw = ix - imgGap - tx
+                    draw_text_aligned(r, tx, tw, ty, txtC)
+                }
+            } else if imgPos == IMG_TOP {
+                // 图标在上（Material iconGravity=top / WinForms ImageAboveText）
+                float ix = x + (w - isize) / 2.0
+                float iy = y + pad
+                _draw_glyph(r, drawTex, ix, iy, isize, drawW, drawH, imgAutoDim)
+                float ty = iy + isize + imgGap
+                float th = (y + h) - ty - pad
+                float cy = ty + (th - textH) / 2.0
+                draw_text_aligned(r, x + padding, w - 2.0 * padding, cy, txtC)
+            } else {
+                // 图标在下（WinForms TextAboveImage）
+                float ix = x + (w - isize) / 2.0
+                float iy = y + h - pad - isize
+                _draw_glyph(r, drawTex, ix, iy, isize, drawW, drawH, imgAutoDim)
+                float ty = y + pad
+                float th = iy - imgGap - ty
+                float cy = ty + (th - textH) / 2.0
+                draw_text_aligned(r, x + padding, w - 2.0 * padding, cy, txtC)
+            }
+        } else if hasIcon {
+            // 仅图标、无文字：居中绘制
+            float ix = x + (w - isize) / 2.0
+            float iy = y + (h - isize) / 2.0
+            if imgPos == IMG_LEFT { ix = x + pad; iy = y + (h - isize) / 2.0 }
+            else if imgPos == IMG_RIGHT { ix = x + w - pad - isize; iy = y + (h - isize) / 2.0 }
+            else if imgPos == IMG_TOP { ix = x + (w - isize) / 2.0; iy = y + pad }
+            else { ix = x + (w - isize) / 2.0; iy = y + h - pad - isize }
+            _draw_glyph(r, drawTex, ix, iy, isize, drawW, drawH, imgAutoDim)
+        }
+
+        // 角标：右下角红色圆角胶囊（数字/短文本）
+        if badge != "" {
+            float twB = 0.0
+            float thB = 0.0
+            if font.ok {
+                var[float, float](bw0, bh0) = font.measureString(badge)
+                twB = bw0
+                thB = bh0
+            }
+            float bhB = 15.0
+            float bwB = twB + 8.0
+            if bwB < 15.0 { bwB = 15.0 }
+            float bxB = x + w - bwB - 1.0
+            float byB = y + h - bhB - 1.0
+            r.setColor(badgeBg)
+            r.fillRoundedRect(bxB, byB, bwB, bhB, bhB / 2.0)
+            if font.ok {
+                r.drawText(font, badge, bxB + (bwB - twB) / 2.0,
+                           byB + (bhB - thB) / 2.0, badgeColor)
+            }
+        }
+
+        // 恢复裁剪区（矩形归本控件所有，复用 ⇒ 这里不 free ✓）
+        r.popClipRect()
+    }
+
+    // 画图标纹理（alpha/tint 已在外面设好 ✓）。
+    //   矢量图标（`icon_name`）已从公共库移除 —— 控件只负责画调用方给的纹理；
+    //   要为按钮做矢量图标，由应用自己在按钮上方叠一层 `drawXxxIcon(r, ...)`。
+    pri func _draw_glyph(Renderer r, Ptr[u8] itex, float ix, float iy, float isize, float dw, float dh, bool dim) {
+        if itex == null { return }
+        // ★ 2026-12-16：物理像素对齐（1:1 纹理落在半像素上会被线性过滤糊掉）
+        float sf = r.getSSAA()
+        if sf <= 0.0 { sf = r.getDensity() }
+        if sf <= 0.0 { sf = 1.0 }
+        float gx = ix + (isize - dw) / 2.0
+        float gy = iy + (isize - dh) / 2.0
+        float sx = _float(maths.roundi(gx * sf)) / sf
+        float sy = _float(maths.roundi(gy * sf)) / sf
+        r.drawTextureAt(itex, sx, sy, dw, dh)
+    }
+
+// 释放字体与图片资源
+func dispose() {
+if font != null and font.ok { fnt.releaseFont(font) }; font = null
+release_all_images()
+if clipRectInit { clipRect.free(); clipRectInit = false }
+}
+
+// ==================== 运行时主题切换 ====================
+func applyTheme(Theme t) {
+bgColor = t.btnPrimary
+txtColor = t.txtOnAccent
+// 重新应用预设类型颜色
+if btnType != "" { apply_type(btnType) }
+}
+}
+
+// 工厂
+export func createButton(Dict opts): Button {
+    Button btn = new Button(); btn.set(opts); return btn
+}
+
+

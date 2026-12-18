@@ -1,0 +1,643 @@
+// sys_win.leno — LenoSys 的 **Windows 后端**
+//
+// ★ 设计约定（与 Linux 后端一致，门面才好统一转换）：
+//   · 后端**只返回 Dict**（元素也用 Dict）⇒ 门面负责转成导出的结构体（ProcInfo / …）
+//   · 后端**不 import 门面 Sys.leno**（否则成环 ✗）
+//   · **绝不静默返回假数据** ✗ —— 取不到就如实给 `""`/0/false，并在注释里写明为什么取不到 ✓
+//
+// ★ 关于 Win32 依赖：**没有改动 LenoWin32 的既有能力**，只是复用它的门面 `Win32` ✓
+//   ⚠ 裸名 `import Win32` 走全局搜索路径、**先到先得**（见 LenoWin32\lib\Win32.leno 头部记录：
+//     曾因 LenoHack\lib 下有同名陈旧副本而被顶掉 ✗）。若哪天出现"行为像旧版"的怪事，
+//     Sys.selfTest() 会实测磁盘/进程调用 ⇒ 先查这里 ✓
+//   ★ 2026-10-15：本文件需要的那几个"直连 Win32 API"（内存/提权/进程路径/Shell 打开/通知）
+//     按约定**加在 LenoWin32**（新文件 w32_sys.leno + 门面转发 ✓）—— 本模块**刻意不 import ffi**
+//     （不碰手写 ABI 结构 ⇒ 没有"结构体布局错了静默崩"的风险 ✓，与 Linux 侧同一条理由 ✓）
+import maths
+import Win32
+import dirs
+import files
+import strings
+import jsons
+import times as ti
+import "./sys_parse.leno" as sp
+// ★ 必须有：`regEnumValues` 的元素是**无类型 Array** ⇒ 读字段前要 `as RegValueInfo` 收窄
+//   （Win32.leno 的注释里点过这个坑；实测漏了它 ⇒ 启动项/已装软件**恒为 0 条** ✗✗）
+use Win32.RegValueInfo
+
+// ==================== 平台信息 / 常用目录 ====================
+
+export func homeDir(): string { return _env_or("USERPROFILE", "") }
+export func tempDir(): string { return _env_or("TEMP", "") }
+export func configDir(): string { return _env_or("APPDATA", "") }
+export func dataDir(): string { return _env_or("LOCALAPPDATA", "") }
+export func cacheDir(): string { return _env_or("LOCALAPPDATA", "") }
+
+// 系统盘根（`C:\`）—— 门面 systemRoot() 用；也用于 diskSpace 的默认兜底 ✓
+export func systemRoot(): string {
+    return _env_or("SystemDrive", "C:") + "\\"
+}
+
+export func pathSep(): string { return "\\" }
+
+// ==================== 系统信息（sysInfo）====================
+// ★ 2026-10-15：由"全空桩"改为**真读**（对标 Linux 侧 ✓）—— 取值来源逐项如下，
+//   一律**只读**、不跑外部命令（`whoami` 只用在回收站那节，见下 ✓）：
+//     · osName/kernel ⇒ 注册表 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`
+//       （`ProductName` + `DisplayVersion`；kernel = 主.次.内部版本号.UBR ✓）
+//       ⚠ 不用 `GetVersionEx`：没有清单（manifest）时它会对新系统**撒谎**（报 6.2 ✗）
+//       ⚠ 也不用 RtlGetVersion：那要 ffi，而本模块刻意不引（见文件头 ✓）—— 注册表值同样是
+//         "系统自己写的"，且 `CurrentBuildNumber` 不受兼容性垫片影响 ✓
+//     · cpuModel ⇒ 注册表 `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\ProcessorNameString`
+//     · host/user/cpuCount/mem/uptime ⇒ LenoWin32\w32_sys（GetComputerNameW / GetUserNameW /
+//       GetActiveProcessorCount / GlobalMemoryStatusEx / GetTickCount64 ✓）
+//   ⚠ 任何一项取不到 ⇒ 该字段留 `""`/0（**不编** ✓）；调用方须按"未知"处理（见 SysInfo 注释 ✓）
+//   ⚠ `elevated` 不在这里 —— 它由门面单独取 isElevated()，避免两处实现 ✓
+const _WIN_CV = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+
+export func sysInfo(): Dict {
+    // ① 版本（打开失败/部分值缺失 ⇒ 对应字段留空 ✓）
+    string product = ""
+    string display = ""
+    string buildNo = ""
+    int major = 0
+    int minor = 0
+    int ubr = 0
+    var k = Win32.regOpenKey(Win32.HKEY_LOCAL_MACHINE, _WIN_CV, Win32.KEY_READ)
+    if k.errorCode == 0 {
+        Ptr h = k.handle
+        // ★ 2026-10-23：原 try/finally 改成 defer（块退出时关句柄，省一层缩进）
+        defer Win32.regCloseKey(h)
+        product = _regField(h, "ProductName")
+        display = _regField(h, "DisplayVersion")
+        buildNo = _regField(h, "CurrentBuildNumber")
+        major = _regValueInt(h, "CurrentMajorVersionNumber")
+        minor = _regValueInt(h, "CurrentMinorVersionNumber")
+        ubr = _regValueInt(h, "UBR")
+    }
+
+    // osName 形如 `Windows 10 Pro 22H2`（DisplayVersion 在旧系统上不存在 ⇒ 只有前者 ✓）
+    string osName = product
+    if display != "" {
+        if osName == "" { osName = display } else { osName = osName + " " + display }
+    }
+
+    // kernel 形如 `10.0.26100.1742`（缺哪段就少哪段，绝不补零凑格式 ✓）
+    string kernel = ""
+    if major > 0 or minor > 0 { kernel = _str(major) + "." + _str(minor) }
+    if buildNo != "" {
+        if kernel == "" { kernel = buildNo } else { kernel = kernel + "." + buildNo }
+    }
+    if ubr > 0 { kernel = kernel + "." + _str(ubr) }
+
+    // ② CPU 型号（子键 0 = 第一个逻辑处理器；多路/多核机器上型号相同 ⇒ 取一个即可 ✓）
+    string cpuModel = ""
+    var ck = Win32.regOpenKey(Win32.HKEY_LOCAL_MACHINE,
+                              "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", Win32.KEY_READ)
+    if ck.errorCode == 0 {
+        Ptr ch = ck.handle
+        defer Win32.regCloseKey(ch)
+        cpuModel = _regField(ch, "ProcessorNameString")
+    }
+
+    // ③ 物理内存（KB）—— ✅ 取不到 ⇒ 0（不是"没有内存"✗，是"读不到"⇒ 0 与未知在本结构里同形 ✓）
+    int memTotal = 0
+    int memAvail = 0
+    var mem = Win32.memoryKb()
+    if jsons.get_bool(mem, "ok", false) {
+        memTotal = jsons.get_int(mem, "totalKb", 0)
+        memAvail = jsons.get_int(mem, "availKb", 0)
+    }
+
+    // ④ 逻辑核数（API 取不到 ⇒ 退回环境变量 NUMBER_OF_PROCESSORS ✓）
+    int cpus = Win32.cpuCount()
+    if cpus <= 0 { cpus = sp.first_int_in(_env_or("NUMBER_OF_PROCESSORS", ""), 0) }
+
+    // ⑤ 主机名 / 用户名：**系统 API 优先**，取不到才退回环境变量
+    //   （环境变量谁都能改 ⇒ 只能当兜底 ✓ —— 与 Linux 侧"用户名走 `id -un` 而非 $USER"同取向 ✓）
+    string host = Win32.computerName()
+    if host == "" { host = _env_or("COMPUTERNAME", "") }
+    string user = Win32.userName()
+    if user == "" { user = _env_or("USERNAME", "") }
+
+    // ⑥ 运行时长（秒；⚠ 含睡眠时间 ⇒ 与 Linux 的 /proc/uptime 口径略有差别 ✓；取不到 ⇒ 0）
+    int up = Win32.uptimeSec()
+    up = maths.maxi(up, 0)
+
+    return {osName: osName, kernel: kernel, host: host, user: user, cpuModel: cpuModel,
+            cpuCount: cpus, memTotalKb: memTotal, memAvailKb: memAvail, uptimeSec: up}
+}
+
+// 是否 **管理员**（提权令牌）—— 判据是令牌的 TokenElevation ✓
+//   ⚠ **不是**"用户名是 Administrator"：那是账户名，与"当前进程有没有提权"是两件事 ✗
+//     （UAC 下管理员账户跑的程序默认也未提权 ⇒ 拿账户名判会**恒真**，正好是最危险的假阳性 ✗）
+export func isElevated(): bool {
+    return Win32.isElevated()
+}
+
+// ==================== 进程 ====================
+
+// 返回 {ok, errorCode, processes:[{pid,name}]}
+//   ⚠ Win32 侧的 listProcesses 不返回路径/内存（那要为每个 pid 开一次句柄 ⇒ 很慢 ✗）
+//     ⇒ 路径留空、内存按需用 processMemoryKb(pid) 单查 ✓（与 Linux 侧语义一致 ✓）
+export func listProcesses(): Dict {
+    var r = Win32.listProcesses()
+    int ec = jsons.get_int(r, "errorCode", 0)
+    if ec != 0 { return {ok: false, errorCode: ec, processes: []} }
+
+    Array out = []
+    var arr = r.processes
+    for arr to p {
+        int pid = jsons.get_int(p, "pid", 0)
+        if pid > 0 {
+            out.add({pid: pid, name: jsons.get_str(p, "name", ""), path: ""})
+        }
+    }
+    return {ok: true, errorCode: 0, processes: out}
+}
+
+export func processMemoryKb(int pid): int {
+    var m = Win32.getProcessMemory(pid)
+    if jsons.get_int(m, "errorCode", 0) != 0 { return -1 }
+    return jsons.get_int(m, "workingSet", -1)
+}
+
+// force 在 Windows 侧无区别：TerminateProcess 本身就是强制结束 ✓（保留参数只为跨平台同签名 ✓）
+export func killProcess(int pid, bool force): bool {
+    var r = Win32.terminateProcess(pid)
+    return jsons.get_bool(r, "success", false)
+}
+
+export func processExists(int pid): bool { return Win32.processExists(pid) }
+export func currentPid(): int { return Win32.getCurrentPid() }
+export func exePath(): string { return Win32.exePath() }
+
+// 指定进程的可执行文件**全路径**（取不到 ⇒ `""`）
+//   ★ 2026-10-15 起**已实现**（原来是桩 ✓）：`OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+//     `QueryFullProcessImageNameW`（声明在 LenoWin32\w32_sys.leno ✓）
+//   ⚠ 为什么不做进 listProcesses 的 path 字段：那要给每个 pid 付一次开句柄 + 查询的代价
+//     （几百个进程 ⇒ 明显变慢 ✗ —— 与 Linux 侧"逐 pid readlink 很慢"同一条理由 ✓）
+//   ⚠ 空串的含义仍是"**读不到**"（进程已退出 / 权限不足 / 受保护进程），不是"这个进程没有 exe" ✗
+export func processPath(int pid): string {
+    return Win32.processPath(pid)
+}
+
+// ==================== 磁盘 ====================
+
+export func listDrives(): Array[string] {
+    Array[string] out = []
+    try {
+        var d = dirs.list_drives()
+        for d to x { out.add(x) }
+    } catch e { return out }
+    return out
+}
+
+// 所有卷的详细信息：卷标 / 文件系统 / 类型 / 容量 一次取齐（2026-11-27）
+//   ⚠ 取不到**不编**：字段留 ""/0；`ready=false` 表示容量都拿不到（空的 DVD 驱动器、
+//     已拔出的 U 盘、无权限的网络盘）—— 上层应据此显示"未就绪"而不是 0 字节
+export func listVolumes(): Array[Dict] {
+    Array[Dict] out = []
+    for listDrives() to x {
+        var v = Win32.volumeInfo(x)
+        var cap = diskSpace(x)
+        out.add({
+            root: x,
+            label: jsons.get_str(v, "label", ""),
+            fsType: jsons.get_str(v, "fsType", ""),
+            serial: jsons.get_int(v, "serial", 0),
+            driveType: jsons.get_int(v, "driveType", 0),
+            kind: jsons.get_str(v, "kind", "unknown"),
+            total: jsons.get_int(cap, "total", 0),
+            free: jsons.get_int(cap, "free", 0),
+            ready: jsons.get_bool(cap, "ok", false)
+        })
+    }
+    return out
+}
+
+// ==================== 实时资源（2026-11-27）====================
+
+// 物理内存（KB）：{ok, totalKb, availKb} —— 取不到就是 ok=false，别当成 0 内存
+export func memInfo(): Dict {
+    var m = Win32.memoryKb()
+    return {ok: jsons.get_bool(m, "ok", false),
+            totalKb: jsons.get_int(m, "totalKb", 0),
+            availKb: jsons.get_int(m, "availKb", 0)}
+}
+
+// CPU 累计时间（毫秒，开机以来）：{ok, idle, total} —— 差值/百分比由门面算
+export func cpuTimes(): Dict {
+    return Win32.cpuTimes()
+}
+
+// 文件图标（Shell 取，RGBA 像素）：{ok, w, h, pixels} —— 只对存在的文件有效
+export func fileIcon(string path, bool small): Dict {
+    return Win32.fileIcon(path, small)
+}
+
+// 取 path 所在盘的根（`C:\Users\x` ⇒ `C:\`）✓ 认不出 ⇒ SystemDrive 兜底 ✓
+export func driveRootOf(string path): string {
+    string p = strings.trim(path)
+    if p.len() >= 2 {
+        if strings.slice(p, 1, 1) == ":" { return strings.slice(p, 0, 1) + "\\" }
+    }
+    return systemRoot()
+}
+
+// 门面对等物：`volumeOf(path)` —— Windows 的"卷"就是盘符根 ✓（直接透出上面那个 ✓）
+//   ⚠ 空路径要**判不出**（`""`），与 Linux 侧 `volumeOf("") == ""` 同口径 ✓
+//     （`driveRootOf("")` 会兜底成 systemRoot ⇒ 语义不对 ⇒ 这里先拦一道 ✓）
+export func volumeOf(string path): string {
+    if strings.trim(path) == "" { return "" }
+    return driveRootOf(path)
+}
+
+export func diskSpace(string path): Dict {
+    var r = Win32.diskSpace(driveRootOf(path))
+    if not jsons.get_bool(r, "ok", false) { return {ok: false, total: 0, free: 0} }
+    return {ok: true, total: jsons.get_int(r, "total", 0), free: jsons.get_int(r, "free", 0)}
+}
+
+// ==================== 桌面集成（打开 / 定位 / 通知）====================
+// ★ 2026-10-15：三个都由桩改为**真实现**（对标 Linux 侧 ✓）
+//   与 Linux 侧刻意保持同一套语义（应用代码换平台不用改判断 ✓）：
+//     · 空 / 纯空白入参 ⇒ **false 且无副作用** ✓
+//     · 非 URI 的路径**必须存在**（否则别假装发了请求 ✗）
+//     · `openWith` 的 true = "**已发起**"（不等于目标程序真的起来了 ✓）
+//     · `notify` 的标题**必填** ✓
+
+// 粗略判 URI：含 `://`（http/https/file…）或以 `mailto:` 起首 ✓（与 Linux 侧逐字同判据 ✓）
+func _isUri(string s): bool {
+    if strings.find(s, "://") >= 0 { return true }
+    return strings.starts_with(s, "mailto:")
+}
+
+// 用系统默认程序打开一个**文件 / 目录 / URI** ✓
+//   ⚠ Windows 侧比 Linux 侧省事：**URI 与本地路径是同一个 API**（ShellExecuteW 原生认
+//     http/https/mailto/file 等协议 ⇒ 不必区分 `xdg-open` 那种"要靠 .desktop 关联"的路 ✓）
+//   ⚠ 不用 `cmd /c start "" <path>`：`start` 对 `&`/`|`/`^` 与引号的处理有坑 ✗
+//     ── 那正是本模块"不经 shell 执行"这条取向的来源（ShellExecuteW 直接进 Shell ✓）
+//   ⚠ 返回 true 只代表"Shell 收下了"，**不代表**目标程序起来了 ✓（与门面注释同步 ✓）
+export func openWith(string path): bool {
+    string p = strings.trim(path)
+    if p == "" { return false }
+    if not _isUri(p) and not dirs.exists(p) { return false }
+    return Win32.shellOpen(p)
+}
+
+// 在文件管理器里**打开它所在的目录**（**不保证"选中该文件"** ✗ —— 这条与 Linux 侧同口径）
+//   ★ Windows 其实**能**选中：`explorer /select,"<路径>"` —— 本函数就这么做（比 Linux 侧更强 ✓）
+//   ⚠ `/select,` 后面**不能有空格**（有空格会被当成两个参数 ⇒ 只开目录不选中 ✗）
+//   ⚠ 路径要给**反斜杠**形式（正斜杠它能认一部分，但不保证 —— 统一转掉最稳 ✓）
+//   ⚠ 这一句走 `_exec` ⇒ Windows 侧是 **CreateProcessW**（不经 cmd ⇒ 没有 shell 解析 ✓），
+//     引号由 explorer 自己的命令行解析处理：`/select,"a b.txt"` 会合成**一个**参数
+//     `/select,a b.txt` ✓（实测见探针 ✓）
+//   ⚠ 返回值同样是"**已发起**"（explorer 会把请求转交给已在跑的桌面进程后**立刻退出**，
+//     退出码并不是"选中成功没有" ✓ ⇒ 只判"进程起没起来" ✓）
+export func revealInFolder(string path): bool {
+    string p = strings.trim(path)
+    if p == "" or not dirs.exists(p) { return false }
+    string win = strings.replace(p, "/", "\\")
+    ExecResult? r = _exec("explorer /select,\"" + win + "\"", 15000)
+    return r != null
+}
+
+// 发一条通知气泡（标题必填；正文可空 ✓）
+//   ★ Windows 没有 notify-send 那种一行 API ⇒ 走"通知区域（托盘）气泡"：
+//     隐藏窗口 + `Shell_NotifyIconW(NIF_INFO)`（声明在 LenoWin32\w32_sys.leno ✓）
+//   ⚠ 语义与 Linux 侧**不完全相同**，这里如实写清：
+//     · Linux：`notify-send` 是**同步**的，退出码 = "守护进程收没收" ⇒ 能如实回答投递结果
+//     · Windows：登记到通知区域这个动作**有**返回值（成功/失败），但"用户会不会看到"
+//       （通知开关、专注助手、气泡被系统转成 Toast…）**我们无从得知** ⇒ 返回的是"**已登记**"
+//   ⚠ 没有通知服务（非 Windows / 窗口都建不出来）⇒ `false` ⇒ 调用方应降级为打日志 ✓
+export func notify(string title, string body): bool {
+    string t = strings.trim(title)
+    if t == "" { return false }
+    return Win32.notify(t, strings.trim(body))
+}
+
+// ==================== 回收站 ====================
+//
+//   Windows 的回收站是**每个卷一份**、且**每个用户一个子目录**：
+//     <盘符>:\$Recycle.Bin\<SID>\$I…  ← 账本（原始路径 / 删除时间 / 原大小，**二进制** ✓）
+//     <盘符>:\$Recycle.Bin\<SID>\$R…  ← 实际内容（名字与 `$I` 只差第 2 个字母 ✓）
+//   ★ 只碰**自己 SID** 那一份（别人的不列也不动 ✓ —— 与 Linux 只管家目录回收站同口径 ✓）
+//   ★ `$I` 在、`$R` 不在 ⇒ **不列**（列出来点"还原"必然失败 ✗ —— 与 Linux 侧同规则 ✓）
+//   ⚠ 这是 Windows 比 Linux 麻烦的地方：Linux 有 freedesktop 规范的**文本**账本
+//     （`info/*.trashinfo` ✓），Windows 的 `$I` 是**定长二进制** ⇒ 解析放在 sys_parse
+//     （纯函数 ⇒ 能在任何平台回归 ✓，见 assert\test_sys_parse.leno ✓）
+
+export func deleteToTrash(Array[string] paths): Dict {
+    var r = Win32.deleteToRecycleBin(paths)
+    return {ok: jsons.get_bool(r, "ok", false),
+            count: jsons.get_int(r, "count", 0),
+            aborted: jsons.get_bool(r, "aborted", false),
+            errors: []}
+}
+
+export func emptyTrash(): bool { return Win32.emptyRecycleBin() }
+
+// 当前用户 SID（`whoami /user`）—— 判不出 ⇒ `""`
+//   ⚠ 拿不到就**返回空表**、绝不去"扫所有 SID 目录"：那会把别的用户的回收站列出来 ✗
+//     （Linux 侧同理：读不到自己的 uid 就只清家目录、不猜路径 ✓）
+//   ★ 为什么用 `whoami` 而不是 FFI（GetTokenInformation(TokenUser) + ConvertSidToStringSidW）：
+//     本模块刻意不 import ffi（见文件头 ✓）；而 `whoami.exe` 是 Vista+ 自带 ✓，
+//     解析放在 sp.parse_whoami_sid（纯函数 ⇒ 可回归 ✓）—— 与 Linux 用 `id -u` 同一手法 ✓
+func _sid(): string {
+    ExecResult? r = _exec("whoami /user", 15000)
+    if r == null { return "" }
+    return sp.parse_whoami_sid(r.output)
+}
+
+// 拼 Windows 路径（**避免 `C:\\` + `\\x` 拼出双反斜杠** —— 那种路径偶尔会被 API 拒 ✓）
+func _joinWin(string a, string b): string {
+    if a == "" { return b }
+    if strings.ends_with(a, "\\") { return a + b }
+    return a + "\\" + b
+}
+
+// 某个盘上的、属于 sid 的回收站根（不存在 ⇒ `""` —— 没插盘/没删过东西的卷很常见 ✓）
+func _recycleRootOf(string drive, string sid): string {
+    string root = _joinWin(_joinWin(drive, "$Recycle.Bin"), sid)
+    if not dirs.exists(root) { return "" }
+    return root
+}
+
+// 列一个回收站根里的条目（`$I` + `$R` 成对才算数 ✓）
+func _scanRecycle(Array out, string root) {
+    Array[string] names = []
+    try { names = dirs.listdir(root) } catch e { return }   // 读不了该卷的回收站 ⇒ 跳过（不抛 ✓）
+
+    for names to n {
+        if not strings.starts_with(n, "$I") { continue }     // `$R…` / `desktop.ini` 一律跳过 ✓
+        string raw = ""
+        try { raw = files.read(_joinWin(root, n)) } catch e { continue }
+        if raw == "" { continue }
+
+        var it = sp.parse_recycle_item(raw)
+        if not jsons.get_bool(it, "ok", false) { continue }  // 结构不认识 ⇒ 不猜（跳过 ✓）
+
+        // `$R` 配对：与 `$I` 同名、只把第 2 个字母换成 R（实测 `$I0UFLFU` ↔ `$R0UFLFU` ✓）
+        string rname = "$R" + strings.slice(n, 2, n.len() - 1)
+        if not dirs.exists(_joinWin(root, rname)) { continue }   // 内容已不在 ⇒ 不列 ✓
+
+        string orig = jsons.get_str(it, "path", "")
+        int sec = jsons.get_int(it, "deletedAtSec", 0)
+        string when = ""
+        if sec > 0 { when = ti.format(sec, "%Y-%m-%dT%H:%M:%S") }
+
+        // ⚠ `name` 与 Linux 侧不同：Linux 是"回收站里那个文件名（可能被改成 `a.txt.2`）"，
+        //   而 Windows 的 `$R0UFLFU` 对用户毫无意义 ⇒ 这里给**原文件名**
+        //   （用户认得出的那个 ✓；`trashDir` + `$R` 名要的话可以自己拼 ✓）
+        string nm = dirs.basename(orig)
+        if nm == "" { nm = rname }
+        out.add({name: nm, originalPath: orig, deletedAt: when, trashDir: root})
+    }
+}
+
+// 列回收站内容（自己 SID、所有盘 ✓）
+//   返回 `Array` of Dict{name, originalPath, deletedAt, trashDir}（门面转 `TrashItem` ✓）
+//   ⚠ 本版**不给大小**（与 Linux 侧同口径：拿 `$I` 里的大小要额外解一个字段，
+//     且逐条 walk 会让大回收站明显卡 ✗ —— 需要就自己解 `$I` 或用 `dirs.stat` ✓）
+export func listTrash(): Array {
+    Array out = []
+    string sid = _sid()
+    if sid == "" { return out }
+
+    // 各盘都看一遍（`D:\$Recycle.Bin\...` 与 `C:\` 是两套独立目录 ✓ —— 实测本机两块盘都有 ✓）
+    for listDrives() to d {
+        string root = _recycleRootOf(d, sid)
+        if root == "" { continue }
+        _scanRecycle(out, root)
+    }
+    return out
+}
+
+// ==================== 开机启动项（注册表 Run/RunOnce + 启动文件夹）====================
+
+// 返回 [{scope,id,name,cmd,source,enabled}]
+//   scope：HKCU / HKLM / HKLM32（WOW6432Node）/ StartupDir
+//   ⚠ 一律**只读**（注册表清理属于危险动作，本模块只提供"看得见"，不提供"删得掉" ✗）
+export func startupItems(): Array {
+    Array out = []
+
+    _scanRunKey(out, "HKCU", Win32.HKEY_CURRENT_USER,
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+    _scanRunKey(out, "HKCU", Win32.HKEY_CURRENT_USER,
+                "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce")
+    _scanRunKey(out, "HKLM", Win32.HKEY_LOCAL_MACHINE,
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+    _scanRunKey(out, "HKLM", Win32.HKEY_LOCAL_MACHINE,
+                "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce")
+    _scanRunKey(out, "HKLM32", Win32.HKEY_LOCAL_MACHINE,
+                "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run")
+
+    _scanStartupDir(out)
+    return out
+}
+
+func _scanRunKey(Array out, string scope, any hive, string keyPath) {
+    var k = Win32.regOpenKey(hive, keyPath, Win32.KEY_READ)
+    if k.errorCode != 0 { return }
+    Ptr h = k.handle
+    defer Win32.regCloseKey(h)      // ★ 2026-10-23：原 try/finally 改成 defer
+
+    var vs = Win32.regEnumValues(h)
+    var vals = vs.values
+    for vals to v {
+        // ★ 枚举出来的元素是**无类型 Array** 的元素 ⇒ 必须 `as` 收窄才能读字段 ✓
+        //   （Win32.leno 头部就点过这个坑：直接 `v.name` / `jsons.get_str(v,…)` 都拿不到值 ✗）
+        RegValueInfo vi = v as RegValueInfo
+        string vn = _str(vi.name)
+        if vn == "" { continue }        // 默认值（无名）不列 ✓
+        out.add({scope: scope, id: vn, name: vn, cmd: _regField(h, vn),
+                 source: "registry", enabled: true})
+    }
+}
+
+func _scanStartupDir(Array out) {
+    string dir = configDir() + "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+    if not dirs.exists(dir) { return }
+    try {
+        var names = dirs.listdir(dir)
+        for names to n {
+            // `desktop.ini` 是资源管理器自己放的（不是启动项 ✗）⇒ 按扩展名排除 ✓
+            if strings.to_lower(dirs.extname(n)) == ".ini" { continue }
+            string full = dirs.join(dir, n)
+            bool isDir = false
+            try { isDir = dirs.is_dir(full) } catch e { isDir = false }
+            if not isDir {
+                out.add({scope: "StartupDir", id: n, name: strings.replace(n, ".lnk", ""),
+                         cmd: full, source: "startup-folder", enabled: true})
+            }
+        }
+    } catch e { return }
+}
+
+// ==================== 已装软件（Uninstall 注册表键）====================
+
+// 返回 [{name,version,publisher,installPath,source}]
+//   跳过：没有 DisplayName 的、以及 SystemComponent != 0 的（后者是系统组件 ✓）
+export func installedSoftware(): Array {
+    Array out = []
+    _scanUninstall(out, Win32.HKEY_LOCAL_MACHINE,
+                   "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall")
+    _scanUninstall(out, Win32.HKEY_LOCAL_MACHINE,
+                   "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall")
+    _scanUninstall(out, Win32.HKEY_CURRENT_USER,
+                   "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall")
+    return out
+}
+
+func _scanUninstall(Array out, any hive, string rootPath) {
+    var k = Win32.regOpenKey(hive, rootPath, Win32.KEY_READ)
+    if k.errorCode != 0 { return }        // 很多机器没有 WOW6432Node 那一支 ⇒ 打不开是常态 ✓
+    Ptr h = k.handle
+    defer Win32.regCloseKey(h)         // ★ 2026-10-23：两层 try/finally 改成嵌套 defer
+    var ss = Win32.regEnumSubKeys(h)
+    var subs = ss.subKeys              // 子键名是**字符串**（`subKeys.add(keyName)` ✓）
+    for subs to sk {
+        string sub = _str(sk)          // 元素为无类型 ⇒ 显式转字符串 ✓
+        if sub == "" { continue }
+
+        var sk2 = Win32.regOpenKey(hive, rootPath + "\\" + sub, Win32.KEY_READ)
+        if sk2.errorCode != 0 { continue }
+        Ptr sh = sk2.handle
+        defer Win32.regCloseKey(sh)    // 在 for 块里 ⇒ **每轮结束就关**（不累积句柄 ✓）
+        string name = _regField(sh, "DisplayName")
+        if name == "" { continue }                    // 没有显示名 ⇒ 不是"已装软件" ✓
+        if _regValueInt(sh, "SystemComponent") != 0 { continue }   // 系统组件不动 ✓
+        out.add({name: name,
+                 version: _regField(sh, "DisplayVersion"),
+                 publisher: _regField(sh, "Publisher"),
+                 installPath: _regField(sh, "InstallLocation"),
+                 source: "registry"})
+    }
+}
+
+// ★ 在**已打开的键句柄**上读值 —— 字段直接取（`rs.value`），不能用 `jsons.get_*`
+//   （那是给 Dict/JSON 的 ✗：Win32 返回的是 `ReadStringResult` **结构体**，用 jsons 拿永远得到 "" ✗✗
+//    实测踩过：一开始用 jsons.get_str(rs, "value", "") ⇒ 已装软件恒为 0 个 ✗）
+func _regField(Ptr h, string valueName): string {
+    var rs = Win32.regReadString(h, valueName)
+    if rs.errorCode != 0 { return "" }
+    return rs.value
+}
+
+func _regValueInt(Ptr h, string valueName): int {
+    var rd = Win32.regReadDword(h, valueName)
+    if rd.errorCode != 0 { return 0 }
+    return rd.value
+}
+
+// ==================== 开机自启动（Windows：HKCU\...\Run）====================
+//
+//   ★ 跨平台契约见门面 Sys.leno 的注释：set/get/remove 三件套，
+//     Windows 落 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 里的**值名 = id** ✓
+//   ⚠ `name` 参数在 Windows 侧**用不到**（Run 键只有"值名 + 命令行"两个概念 ✓）；
+//     保留它是为了与 Linux 侧同签名（Linux 的 .desktop 需要 `Name=` ✓）
+const _RUN_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+export func getAutostart(string id): string {
+    if id == "" { return "" }
+    var k = Win32.regOpenKey(Win32.HKEY_CURRENT_USER, _RUN_KEY, Win32.KEY_READ)
+    if k.errorCode != 0 { return "" }
+    Ptr h = k.handle
+    defer Win32.regCloseKey(h)
+    var rs = Win32.regReadString(h, id)
+    if rs.errorCode != 0 { return "" }
+    return rs.value
+}
+
+export func setAutostart(string id, string name, string cmd): bool {
+    if id == "" or cmd == "" { return false }
+    var k = Win32.regOpenKey(Win32.HKEY_CURRENT_USER, _RUN_KEY, Win32.KEY_ALL_ACCESS)
+    if k.errorCode != 0 {
+        // Run 键理论上必存在；万一没有就建一个（HKLM 的那份不碰 ⇒ 不需要管理员 ✓）
+        var c = Win32.regCreateKey(Win32.HKEY_CURRENT_USER, _RUN_KEY, Win32.KEY_ALL_ACCESS)
+        if c.errorCode != 0 { return false }
+        Ptr h2 = c.handle
+        defer Win32.regCloseKey(h2)    // 在 if 块里 ⇒ 块退出时关 ✓
+        return Win32.regWriteString(h2, id, cmd) == 0
+    }
+    Ptr h = k.handle
+    defer Win32.regCloseKey(h)
+    return Win32.regWriteString(h, id, cmd) == 0
+}
+
+export func removeAutostart(string id): bool {
+    if id == "" { return false }
+    var k = Win32.regOpenKey(Win32.HKEY_CURRENT_USER, _RUN_KEY, Win32.KEY_ALL_ACCESS)
+    if k.errorCode != 0 { return true }          // 键都打不开 ⇒ 本来就没有自启项（目标已达成 ✓）
+    Ptr h = k.handle
+    defer Win32.regCloseKey(h)
+    var rs = Win32.regReadString(h, id)
+    if rs.errorCode != 0 { return true }     // 本来就没有 ⇒ 目标已达成 ✓
+    return Win32.regDeleteValue(h, id) == 0
+}
+
+// ==================== 最近使用的文件 ====================
+
+// `%APPDATA%\Microsoft\Windows\Recent` 里是 `.lnk` 快捷方式
+//   ⇒ 去掉扩展名即为"最近打开过的文件名"✓（**按 mtime 由新到旧** ✓ —— dirs.stat 带 mtime ✓）
+export func recentFiles(int max): Array[string] {
+    string dir = configDir() + "\\Microsoft\\Windows\\Recent"
+    Array[string] paths = []
+    Array[int] mtimes = []
+
+    if not dirs.exists(dir) { return paths }
+    try {
+        var names = dirs.listdir(dir)
+        for names to n {
+            if strings.to_lower(dirs.extname(n)) != ".lnk" { continue }
+            string full = dirs.join(dir, n)
+            int mt = 0
+            try {
+                var st = dirs.stat(full)
+                mt = st.mtime
+            } catch e { mt = 0 }
+            paths.add(strings.replace(n, ".lnk", ""))
+            mtimes.add(mt)
+        }
+    } catch e { return paths }
+
+    _sortByTimeDesc(paths, mtimes)
+    return _cap(paths, max)
+}
+
+// 与 times 平行的简单降序排序（数组内联排序：元素少，冒泡够用 ✓）
+//   ⚠ 形参名别叫 times：会与**模块名** times 撞车 ⇒ 被解析成模块（报"模块未导入"✗ 指不到病因）
+func _sortByTimeDesc(Array[string] paths, Array[int] mts) {
+    int n = paths.len()
+    int i = 0
+    while (i < n) {
+        int j = 0
+        while (j + 1 < n - i) {
+            if mts[j] < mts[j + 1] {
+                // ⚠ 声明语句**必须单独占行**（`string tp = a b = c` 报"声明语句后期望换行"✗）
+                string tp = paths[j]
+                string tp2 = paths[j + 1]
+                paths[j] = tp2
+                paths[j + 1] = tp
+
+                int tt = mts[j]
+                int tt2 = mts[j + 1]
+                mts[j] = tt2
+                mts[j + 1] = tt
+            }
+            j++
+        }
+        i++
+    }
+}
+
+func _cap(Array[string] src, int max): Array[string] {
+    if max <= 0 { return src }
+    Array[string] out = []
+    int i = 0
+    while (i < src.len() and i < max) {
+        out.add(src[i])
+        i++
+    }
+    return out
+}

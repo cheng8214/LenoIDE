@@ -1,0 +1,401 @@
+// Win32.leno — LenoWin32 统一入口模块
+// Windows 系统 API 封装：桌面截屏、全局热键、进程管理、注册表操作等
+// 非 Windows 平台无法使用
+// ★ 下面这些 `w32_*.leno` 是**裸文件名**导入 ⇒ 走全局搜索路径（`leno_module/<包>/lib/` 按包名
+//   逐个加入）**先到先得**：别的包 lib/ 里有同名文件就会把本包的文件顶掉 ✗
+//   （2026-09-26 实测踩过：LenoHack/lib 下有三个一字不差的陈旧副本 w32_process / w32_hotkey /
+//     w32_message，字母序在前 ⇒ 连**本文件**的 import 都拿到陈旧那份，新加的 exePath() 看不见 ——
+//     已删副本 ✓。这里再添同名文件前，先确认全局唯一；否则改用 `./w32_xxx.leno` 相对路径钉死 sibling ✓）
+import "w32_capture.leno" as cap
+import "w32_process.leno" as proc
+import "w32_reg.leno" as reg
+import "w32_hotkey.leno" as hotkey
+import "w32_message.leno" as msg
+import "w32_clipboard.leno" as cb
+import "./w32_shell.leno" as shell   // 磁盘空间/回收站（./ 钉死 sibling，防全局同名顶掉 ✓）
+import "./w32_sys.leno" as sysinfo   // 系统信息/提权/进程路径/Shell 打开/通知（★ 2026-10-15 加 ✓）
+
+// 注册表结果类型：引入后用裸名给下面的转发函数标注返回类型
+// （与 Web.leno 的 use net.(Response, HttpClient, Session) 同一写法）
+use reg.(OpenKeyResult, CreateKeyResult, ReadStringResult,
+         ReadDwordResult, ReadQwordResult, EnumSubKeysResult, EnumValuesResult,
+         RegValueInfo)
+// ★ 2026-09-28 补 `RegValueInfo`：`enumValues()` 返回的 `values` 是**无类型 Array** ⇒
+//   应用侧要读元素成员（如 `v.name`）就得先 `as RegValueInfo` 收窄 ⇒ 类型必须能名字化 ✓
+//   （此前只转出 EnumValuesResult ⇒ 应用里只能 `_str(v.name)` 之类动态访问，
+//     实测被检查器推成 `Ptr` 而报"Ptr 不支持属性访问" ✗）
+
+// ── OS 守卫 ──
+export func _is_supported(): bool { return _os() == "windows" }
+
+// ==================== 桌面截屏 ====================
+
+export func captureScreen(): Dict {
+    if not _is_supported() {
+        print("[LenoWin32] 桌面截屏仅支持 Windows")
+        return {}
+    }
+    return cap.captureScreen()
+}
+
+// ==================== 全局热键 ====================
+
+// 注册全局热键（hwnd=null 时为线程级热键）
+export func registerHotKey(int id, int mod, int vk): bool {
+    if not _is_supported() {
+        print("[LenoWin32] 全局热键仅支持 Windows")
+        return false
+    }
+    return hotkey.register(null, id, mod, vk)
+}
+
+export func unregisterHotKey(int id): bool {
+    if not _is_supported() {
+        print("[LenoWin32] 全局热键仅支持 Windows")
+        return false
+    }
+    return hotkey.unregister(null, id)
+}
+
+// 修饰键常量（透传）
+export const HOTKEY_MOD_ALT     = hotkey.MOD_ALT
+export const HOTKEY_MOD_CONTROL = hotkey.MOD_CONTROL
+export const HOTKEY_MOD_SHIFT   = hotkey.MOD_SHIFT
+export const HOTKEY_MOD_WIN     = hotkey.MOD_WIN
+export const HOTKEY_MOD_NOREPEAT = hotkey.MOD_NOREPEAT
+
+// 消息常量
+export const WM_HOTKEY = msg.WM_HOTKEY
+
+// 等待热键（阻塞）
+export func waitHotKey(): int {
+    if not _is_supported() { return -1 }
+    var m = msg.allocMsg()
+    var ret = msg.waitHotkey(m)  // >0=有消息, 0=WM_QUIT, -1=错误
+    var id = -1
+    if ret > 0 {
+        id = msg.msgWParam(m)   // wParam = 注册时的 id
+    }
+    msg.freeMsg(m)
+    return id
+}
+
+// 消息工具（用于非阻塞热键轮询）
+export func allocMsg(): Ptr[u8]       { return msg.allocMsg() }
+export func freeMsg(Ptr[u8] m)        { msg.freeMsg(m) }
+export func msgMessage(Ptr[u8] m): int { return msg.msgMessage(m) }
+export func msgWParam(Ptr[u8] m): int  { return msg.msgWParam(m) }
+export func peekMessage(Ptr[u8] m, bool remove): int { return msg.peekMessage(m, remove) }
+export func getMessage(Ptr[u8] m): int       { return msg.getMessage(m) }
+export func dispatchMsg(Ptr[u8] m)           { msg.dispatchMsg(m) }
+export func isKeyDown(int vk): bool          { return msg.isKeyDown(vk) }
+
+// 虚拟键码
+export const VK_SHIFT   = msg.VK_SHIFT
+export const VK_CONTROL = msg.VK_CONTROL
+
+// ==================== 剪贴板 ====================
+
+// 将 BGRA 像素数据以 DIB 格式写入剪贴板（可直接粘贴到微信/QQ/PS）
+export func copyToClipboard(Ptr[u8] pixels, int w, int h): bool {
+    if not _is_supported() { return false }
+    return cb.setBitmap(pixels, w, h)
+}
+
+// ★ 2026-12-18 修：同时写 CF_HDROP（DROPFILES 已按标准修正）+ CF_DIB + image/png。
+//   WorkBuddy 读文件列表拿到真实 PNG 文件、网页/Electron 读 PNG 字节直接内联贴图、
+//   微信/QQ/PS 读 DIB —— 三条路径都能贴 ✓
+// pngData 为 PNG 文件原始字节串；传 "" 则只写 CF_HDROP + CF_DIB
+export func copyToClipboardAndFile(Ptr[u8] pixels, int w, int h, Array[string] paths, string pngData = ""): bool {
+    if not _is_supported() { return false }
+    return cb.setBitmapAndFile(pixels, w, h, paths, pngData)
+}
+
+// 只写文件列表（CF_HDROP）
+export func copyFileList(Array[string] paths): bool {
+    if not _is_supported() { return false }
+    return cb.setFileList(paths)
+}
+
+// ==================== 进程管理 ====================
+// 便捷函数，完整 API 请直接 import "w32_process.leno" as proc
+
+// 获取当前进程 PID
+export func getCurrentPid():int {
+    if not _is_supported() { return 0 }
+    return proc.getCurrentPid()
+}
+
+// 当前进程 exe 的完整路径（UTF-8 ✓，中文路径不乱码）
+// 常用于"开机自启"（注册表 Run 键里要写命令行 ✓）与"重启自己" ✓
+export func exePath(): string {
+    if not _is_supported() { return "" }
+    return proc.exePath()
+}
+
+// 获取进程列表
+export func listProcesses(): Dict {
+    if not _is_supported() { return {processes: [], errorCode: -1} }
+    var pm = new proc.StandardProcessManager()
+    return pm.listProcesses()
+}
+
+// 根据名称查找进程
+export func findProcess(string name): Dict {
+    if not _is_supported() { return {found: false, pid: 0} }
+    var pm = new proc.StandardProcessManager()
+    return pm.findByName(name)
+}
+
+// 终止进程
+export func terminateProcess(int pid): Dict {
+    if not _is_supported() { return {success: false, errorCode: -1} }
+    var pm = new proc.StandardProcessManager()
+    return pm.terminate(pid)
+}
+
+// 检查进程是否存在
+export func processExists(int pid):bool {
+    if not _is_supported() { return false }
+    var pm = new proc.StandardProcessManager()
+    return pm.exists(pid)
+}
+
+// 获取进程内存信息（KB 单位）
+export func getProcessMemory(int pid): Dict[string, int] {
+    if not _is_supported() { return {workingSet: 0, peakWorkingSet: 0, errorCode: -1} }
+    return proc.getProcessMemory(pid)
+}
+
+// ==================== 注册表操作 ====================
+// 便捷函数，完整 API 请直接 import "w32_reg.leno" as reg
+
+// HKEY 根键常量
+export var HKEY_CLASSES_ROOT   = reg.HKEY_CLASSES_ROOT
+export var HKEY_CURRENT_USER   = reg.HKEY_CURRENT_USER
+export var HKEY_LOCAL_MACHINE  = reg.HKEY_LOCAL_MACHINE
+export var HKEY_USERS          = reg.HKEY_USERS
+export var HKEY_CURRENT_CONFIG = reg.HKEY_CURRENT_CONFIG
+
+// 常用注册表访问权限（完整枚举请使用 reg.KeyAccess）
+export const KEY_READ       = 0x20019
+export const KEY_WRITE      = 0x20006
+export const KEY_ALL_ACCESS = 0xF003F
+
+// 打开注册表键
+export func regOpenKey(any hKey, string subKey, int samDesired): OpenKeyResult {
+    if not _is_supported() { return new reg.OpenKeyResult(handle = null, errorCode = -1) }
+    return reg.openKey(hKey, subKey, samDesired)
+}
+
+// 创建注册表键
+export func regCreateKey(any hKey, string subKey, int samDesired): CreateKeyResult {
+    if not _is_supported() { return new reg.CreateKeyResult(handle = null, errorCode = -1, created = false) }
+    return reg.createKey(hKey, subKey, samDesired)
+}
+
+// 关闭注册表键
+export func regCloseKey(Ptr hKey):int {
+    if not _is_supported() { return -1 }
+    return reg.closeKey(hKey)
+}
+
+// 删除注册表键
+export func regDeleteKey(any hKey, string subKey):int {
+    if not _is_supported() { return -1 }
+    return reg.deleteKey(hKey, subKey)
+}
+
+// 读取字符串值
+export func regReadString(Ptr hKey, string valueName): ReadStringResult {
+    if not _is_supported() { return new reg.ReadStringResult(value = "", errorCode = -1) }
+    return reg.readString(hKey, valueName)
+}
+
+// 读取 DWORD 值
+export func regReadDword(Ptr hKey, string valueName): ReadDwordResult {
+    if not _is_supported() { return new reg.ReadDwordResult(value = 0, errorCode = -1) }
+    return reg.readDword(hKey, valueName)
+}
+
+// 读取 QWORD 值
+export func regReadQword(Ptr hKey, string valueName): ReadQwordResult {
+    if not _is_supported() { return new reg.ReadQwordResult(value = 0, errorCode = -1) }
+    return reg.readQword(hKey, valueName)
+}
+
+// 写入字符串值
+export func regWriteString(Ptr hKey, string valueName, string value):int {
+    if not _is_supported() { return -1 }
+    return reg.writeString(hKey, valueName, value)
+}
+
+// 写入 DWORD 值
+export func regWriteDword(Ptr hKey, string valueName, int value):int {
+    if not _is_supported() { return -1 }
+    return reg.writeDword(hKey, valueName, value)
+}
+
+// 写入 QWORD 值
+export func regWriteQword(Ptr hKey, string valueName, int value):int {
+    if not _is_supported() { return -1 }
+    return reg.writeQword(hKey, valueName, value)
+}
+
+// 删除值
+export func regDeleteValue(Ptr hKey, string valueName):int {
+    if not _is_supported() { return -1 }
+    return reg.deleteValue(hKey, valueName)
+}
+
+// 检查键是否存在
+export func regKeyExists(any hKey, string subKey):bool {
+    if not _is_supported() { return false }
+    return reg.keyExists(hKey, subKey)
+}
+
+// 检查值是否存在
+export func regValueExists(Ptr hKey, string valueName):bool {
+    if not _is_supported() { return false }
+    return reg.valueExists(hKey, valueName)
+}
+
+// 递归删除键
+export func regDeleteKeyRecursive(any hKey, string subKey):int {
+    if not _is_supported() { return -1 }
+    return reg.deleteKeyRecursive(hKey, subKey)
+}
+
+// 枚举子键
+export func regEnumSubKeys(Ptr hKey): EnumSubKeysResult {
+    if not _is_supported() { return new reg.EnumSubKeysResult(subKeys = [], errorCode = -1) }
+    return reg.enumSubKeys(hKey)
+}
+
+// 枚举值
+export func regEnumValues(Ptr hKey): EnumValuesResult {
+    if not _is_supported() { return new reg.EnumValuesResult(values = [], errorCode = -1) }
+    return reg.enumValues(hKey)
+}
+
+// 错误码转可读字符串
+export func regErrorToString(int errorCode):string {
+    return reg.errorToString(errorCode)
+}
+
+// ==================== 磁盘空间 / 回收站（Shell） ====================
+
+// 磁盘容量（root 形如 "C:\\"）；返回 {ok:bool, total:int, free:int}（字节）
+export func diskSpace(string root): Dict {
+    if not _is_supported() { return {ok: false, total: 0, free: 0} }
+    return shell.diskSpace(root)
+}
+
+// 卷信息（卷标 / 文件系统 / 驱动器类型 / 序列号）；不返回容量（那是 diskSpace 的事）
+//   ⇒ {ok, root, label, fsType, serial, driveType, kind}，kind ∈ removable/fixed/network/cdrom/ram/unknown
+export func volumeInfo(string root): Dict {
+    if not _is_supported() { return {ok: false, root: root, label: "", fsType: "", serial: 0, driveType: 0, kind: "unknown"} }
+    return shell.volumeInfo(root)
+}
+
+// 文件图标（RGBA 像素）：{ok, w, h, pixels:Array[int]}；small=true ⇒ 16×16，否则 32×32
+//   ⚠ 只对**存在的文件**有效（目录 / 不存在的路径实测拿不到 hIcon）⇒ 失败一律 ok=false
+export func fileIcon(string path, bool small = false): Dict {
+    if not _is_supported() { return {ok: false, w: 0, h: 0, pixels: []} }
+    return shell.fileIcon(path, small)
+}
+
+// 清空回收站（默认无确认/无进度/无声；空回收站也返回 true）
+export func emptyRecycleBin(int flags = 7): bool {
+    if not _is_supported() { return false }
+    return shell.emptyRecycleBin(flags)
+}
+
+// 删除进回收站（FOF_ALLOWUNDO）；返回 {ok:bool, count:int, aborted:bool}
+export func deleteToRecycleBin(Array[string] paths): Dict {
+    if not _is_supported() { return {ok: false, count: 0, aborted: false} }
+    return shell.deleteToRecycleBin(paths)
+}
+
+// ==================== 系统信息 / 提权 / 桌面集成 ====================
+// ★ 2026-10-15 加：这批是 **LenoSys 的 Windows 后端**（build/leno_module/LenoSys/lib/sys_win.leno）
+//   要用的直连 API —— 那一边**刻意不 import ffi**（见其文件头：不碰手写 ABI 结构 ⇒
+//   没有"结构体布局错了静默崩"的风险）⇒ 声明只能落在本模块 ✓
+// ⚠ 与上面的进程/注册表不同：这些**只**给 LenoSys 用（不是"给应用直接调"的通用包装）✓
+//   门面仍是 `Sys.sysInfo()` / `Sys.isElevated()` / `Sys.processPath()` / `Sys.openWith()` ✓
+
+// 物理内存（KB）：{ok, totalKb, availKb}（取不到 ⇒ ok=false，**不要**把 0 当成"没内存" ✗）
+export func memoryKb(): Dict {
+    if not _is_supported() { return {ok: false, totalKb: 0, availKb: 0} }
+    return sysinfo.memoryKb()
+}
+
+// 开机以来秒数（⚠ 含睡眠时间）；取不到 ⇒ -1
+export func uptimeSec(): int {
+    if not _is_supported() { return -1 }
+    return sysinfo.uptimeSec()
+}
+
+// CPU 累计时间（毫秒，开机以来）：{ok, idle, total}；kernel 含 idle，total = kernel + user
+//   ⇒ 调用方两次采样求差算使用率（本函数不保存状态 ✓）
+export func cpuTimes(): Dict {
+    if not _is_supported() { return {ok: false, idle: 0, total: 0} }
+    return sysinfo.cpuTimes()
+}
+
+// 主机名（系统 API 的答案，不是环境变量 ✓）；取不到 ⇒ ""
+export func computerName(): string {
+    if not _is_supported() { return "" }
+    return sysinfo.computerName()
+}
+
+// 当前登录用户名（不含域）；取不到 ⇒ ""
+export func userName(): string {
+    if not _is_supported() { return "" }
+    return sysinfo.userName()
+}
+
+// 逻辑处理器数；取不到 ⇒ 0
+export func cpuCount(): int {
+    if not _is_supported() { return 0 }
+    return sysinfo.cpuCount()
+}
+
+// 当前**前台窗口**属于哪个进程（0 = 取不到）
+//   用途：验证"唤起已有窗口"是否真的生效 —— 调完 `_instance_activate()` 后问一句
+//   "前台窗口的 pid 是不是那个应用"就能**机器判定**（assert\test_single_instance.leno 就是这么验的 ✓）
+export func foregroundWindowPid(): int {
+    if not _is_supported() { return 0 }
+    return sysinfo.foregroundWindowPid()
+}
+
+// 当前进程是否**已提权**（令牌的 TokenElevation ✓ —— 不是"用户名是不是 Administrator" ✗）
+export func isElevated(): bool {
+    if not _is_supported() { return false }
+    return sysinfo.isElevated()
+}
+
+// 指定 pid 的 exe 全路径（取不到 ⇒ ""，不猜 ✓）
+export func processPath(int pid): string {
+    if not _is_supported() { return "" }
+    return sysinfo.processPath(pid)
+}
+
+// 用系统默认程序打开文件/目录/URI（true = 已交给 Shell，**不等于**程序起来了 ✓）
+//   ⚠ 不用 `cmd /c start "" x`：start 对 `&`/`|`/`^` 与引号有坑 ✗
+export func shellOpen(string path): bool {
+    if not _is_supported() { return false }
+    return sysinfo.shellOpen(path)
+}
+
+// 弹一条通知气泡（标题必填；true = 已登记到通知区域 ✓）
+export func notify(string title, string body): bool {
+    if not _is_supported() { return false }
+    return sysinfo.notify(title, body)
+}
+
+// 隐藏本进程控制台窗口（后台常驻工具用；没有控制台时返回 false ✓）
+export func hideConsole(): bool {
+    if not _is_supported() { return false }
+    return sysinfo.hideConsole()
+}

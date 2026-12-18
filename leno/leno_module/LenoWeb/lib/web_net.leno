@@ -1,0 +1,1769 @@
+// web_net.leno — LenoWeb HTTP 客户端（libcurl 高级封装）
+// 提供 Response/HttpClient 及 GET/POST/PUT/DELETE 等请求能力
+import maths
+import ffi
+import jsons
+import files
+import strings
+import times
+import dirs          // downloadResume 要先建父目录（B2：不建的话 files.write 会抛异常中断整个程序）
+import "web_curl_core.leno" as core
+import "web_charset.leno" as charsets
+// 重新导出核心类型
+use core.(curl, Code, Opt, Info, Global, HttpVersion, SslVersion)
+
+// 回调函数签名
+cfunc WriteCb(Ptr data, i32 size, i32 nmemb, Ptr userdata): i32
+cfunc HeaderCb(Ptr data, i32 size, i32 nmemb, Ptr userdata): i32
+// ★ 2026-11-13：读回调（上传用）—— libcurl 按块来取 body，避免 POSTFIELDS 大 body 慢发
+cfunc ReadCb(Ptr data, i32 size, i32 nmemb, Ptr userdata): i32
+
+// ==================== libcurl 全局初始化：模块加载时做一次 ====================
+// ⚠ `curl_global_init` 是 libcurl 文档明确标注的**非线程安全**函数，而原实现在
+//   `HttpClient.init()` 里每个客户端都调一次 ⇒ 多线程并发建客户端时会并发进入
+//   libcurl 的全局初始化（8 线程并发抓取实测：响应正文偶发为空）。
+//   放到模块初始化（单线程，且早于任何 threads.start / 任何请求）做一次即可：
+//   模块级变量初始化可以调用函数（实证可行），且这里返回 int、不涉及 clib 类型。
+int _g_curlGlobalReady = core.globalInit(Global.ALL)
+
+// ==================== 响应累加器（每个客户端一份） ====================
+// libcurl 的 write_callback 拿不到 Response 对象，必须靠"回调 + 外部状态"收集数据。
+//
+// 早先的实现用模块级全局 `Response? _currentResp`，但**模块级全局在多线程间是共享的**
+// （`ObjModule.globals` 不随 `threads.start()` 深拷贝，见
+//  LenoDocsSrc/site/archive/多线程struct与模块全局变量问题记录.html）⇒ 两个线程同时请求会互相覆盖响应体（串台）。
+//
+// 现在改为：每个 HttpClient 在 init() 里建自己的累加器，由**闭包捕获**交给回调
+// （2026-10-06 实测：ffi.callback 支持闭包，可捕获并回写 struct 实例；实例赋值是共享语义）。
+// 语义与 Python 的 requests.Session 对齐：
+//   · 每线程各用各的 client（或直接用模块级 get()，内部每次新建 client）⇒ 线程安全 ✓
+//   · 同一个 client 跨线程共用 ⇒ 和 requests.Session 一样不安全（用户责任）
+//
+// 另一个顺带的收益：分块累加（结束时 join 一次）替代 `body = body + chunk`
+// ⇒ 大响应体从 O(n²) 拷贝降到 O(n)。
+struct _RespAcc {
+    Array[string] bodyChunks
+    Array[string] headerChunks
+    int bodyBytes = 0
+
+    func reset() {
+        bodyChunks = []
+        headerChunks = []
+        bodyBytes = 0
+    }
+    func body(): string { return strings.join(bodyChunks, "") }
+    func headers(): string { return strings.join(headerChunks, "") }
+}
+
+// 写盘通道（2026-10-31）：让 curl 的写回调**直接把字节写进文件**，正文不进内存。
+//   ⚠ 为什么包一层 `_Sink` 而不是直接用 `File?` 字段：写回调是 `init()` 里创建的闭包，
+//     它按值捕获字段当时的值 —— 直接捕获 `File?` 会永久是 null ✗；
+//     捕获一个"容器对象"再读它的 `.f`，就能随赋值生效 ✓（与 `_acc` 同一手法）
+struct _Sink {
+    File? f = null
+    int written = 0      // 本片已写入的字节数（fetchToFile 靠它回报进度 ✓）
+}
+
+// 从 `Content-Range: bytes 0-1048575/5678901` 里取总长（5678901）；拿不到返回 0
+//   ⚠ 口径成套：`byte_find` 给字节位置 ⇒ 切片也走 `byte_slice` + `byte_len`
+//     （`len()` 是字符数，见 docs/语言与框架问题 L4 ✓）
+func _parseTotalFromRange(string cr): int {
+    if cr == "" { return 0 }
+    int slash = strings.byte_find(cr, "/", 0)
+    if slash < 0 { return 0 }
+    string tail = strings.byte_slice(cr, slash + 1, cr.byte_len() - 1).trim()
+    if tail == "" or tail == "*" { return 0 }
+    try { return _int(tail) } catch e { return 0 }
+}
+
+// 写回调的实际动作（只做"读字节 + 存块"，不碰任何全局状态）
+func _accAppendBody(_RespAcc acc, Ptr data, int total): int {
+    if total <= 0 { return 0 }
+    acc.bodyChunks.add(ffi.read_string_n(data, 0, total))
+    acc.bodyBytes = acc.bodyBytes + total
+    return total
+}
+
+// header 回调的实际动作
+func _accAppendHeader(_RespAcc acc, Ptr data, int total): int {
+    if total <= 0 { return 0 }
+    acc.headerChunks.add(ffi.read_string_n(data, 0, total))
+    return total
+}
+
+// ==================== Response 响应结构 ====================
+// 封装 HTTP 响应数据
+export struct Response {
+    // 初值与本结构 reset() 里的赋值保持一致（消 [字段未初始化] 警告，语义不变）
+    int statusCode = 0             // HTTP 状态码（200, 404, 500 等）
+    string body = ""               // 响应体（**已按探测到的字符集转成 UTF-8**）
+    string _raw = ""               // 响应体原始字节（未转码；下划线开头 = 内部字段）
+    string charset = ""            // 探测到的字符集（小写；"" = 未声明且无法推断）
+    string headers = ""            // 响应头（原始文本）
+    string effectiveUrl = ""       // 最终 URL（可能经重定向后变化）
+    int totalSize = 0              // 下载数据**字节**数
+    float totalTime = 0.0          // 总耗时（秒）
+    float connectTime = 0.0        // 连接耗时（秒）
+    float downloadSpeed = 0.0      // 下载速度（字节/秒）
+    string contentType = ""        // 内容类型
+    string error = ""              // 错误信息（如果有）
+    int curlCode = 0               // libcurl 结果码
+
+    // 重置响应
+    func reset() {
+        statusCode = 0
+        body = ""
+        _raw = ""
+        charset = ""
+        headers = ""
+        effectiveUrl = ""
+        totalSize = 0
+        totalTime = 0.0
+        connectTime = 0.0
+        downloadSpeed = 0.0
+        contentType = ""
+        error = ""
+        curlCode = Code.OK
+    }
+
+    // 原始字节（未做字符集转码）—— 下载二进制/落盘时必须用它，不能用 body
+    func rawBody(): string { return _raw }
+
+    // body 是否经历过字符集转码
+    func wasDecoded(): bool { return body != _raw }
+
+    // 按"已探测的字符集"把 body 重新取成字节（等价 rawBody，语义更直白）
+    func bytes(): string { return _raw }
+
+
+    // 判断是否成功（2xx 状态码）
+    func ok(): bool { return statusCode >= 200 and statusCode < 300 }
+    func isRedirect(): bool { return statusCode >= 300 and statusCode < 400 }
+    func isClientError(): bool { return statusCode >= 400 and statusCode < 500 }
+    func isServerError(): bool { return statusCode >= 500 and statusCode < 600 }
+    func isError(): bool { return statusCode >= 400 }
+
+    // 解析响应体为 JSON 字典
+    // 适用于响应是 JSON 对象的场景
+    // 返回 Dict 类型，可直接用 ["key"] 或 .key 访问
+    func json(): Dict {
+        return jsons.decode(body) as Dict
+    }
+
+    // 按名字获取响应头值（大小写不敏感），不存在返回空串
+    // 例：r.getHeader("content-type")
+    func getHeader(string name): string {
+        string lower = name.to_lower()
+        int pos = 0
+        int n = headers.len()
+        while pos < n {
+            int eol = strings.find(headers.slice(pos, n - 1), "\n")
+            int lineEnd = n
+            if eol >= 0 {
+                lineEnd = pos + eol
+            }
+            string line = headers.slice(pos, lineEnd - 1)
+            // 去掉行尾 \r
+            if line.ends_with("\r") {
+                line = line.slice(0, line.len() - 2)
+            }
+            int colon = strings.find(line, ":")
+            if colon >= 0 {
+                string hname = line.slice(0, colon - 1).to_lower()
+                if hname == lower {
+                    string hval = line.slice(colon + 1, line.len()).trim()
+                    return hval
+                }
+            }
+            if eol < 0 {
+                break
+            }
+            pos = lineEnd + 1
+        }
+        return ""
+    }
+
+    // 转为可读字符串
+    func str(): string {
+        string s = "HTTP " + statusCode + " (" + effectiveUrl + ")\n"
+        s = s + "  Content-Type: " + contentType + "\n"
+        if charset != "" {
+            s = s + "  Charset: " + charset
+            if wasDecoded() { s = s + " (已转码为 UTF-8)" }
+            s = s + "\n"
+        }
+        s = s + "  Size: " + totalSize + " bytes\n"
+        s = s + "  Time: " + totalTime + "s (" + downloadSpeed + " bytes/s)\n"
+        if error != "" {
+            s = s + "  Error: " + error + "\n"
+        }
+        return s
+    }
+}
+
+// ==================== HttpClient 客户端 ====================
+// 封装 libcurl easy handle，支持 GET/POST/PUT/DELETE 等
+export struct HttpClient {
+    Ptr[u8] handle          // curl_easy handle
+    bool ok = false         // 是否初始化成功（显式初值，消 [字段未初始化] 警告）
+    string _lastError = ""  // 最近错误信息
+    int _timeoutMs = 30000  // 当前总超时限（毫秒）。下载期间会临时放宽、用完按它恢复（见 downloadResume）
+    // 请求头：**自己留一份**。libcurl 的 CURLOPT_HTTPHEADER 是"整表替换"、不追加
+    //   ⇒ 要能"补一个头"就必须在本地维护列表（见 replaceHeaders / addHeaders）。
+    Array[string] _headers = []
+    pri Ptr[u8] _slist = null  // _headers 对应的 curl_slist（换表时释放旧表；close/reset 收尾）
+    pri Ptr[u8] writeCb        // 写回调
+    pri Ptr[u8] headerCb       // header 回调
+    pri _RespAcc _acc          // 本客户端专属的响应累加器（闭包捕获 ⇒ 无全局态）
+    // 落盘通道（2026-10-31）：非 null 时写回调把字节直接写进文件，正文不进内存
+    //   大文件分片下载（Aria 的 fetch_url）原来每片要在内存里造 3 份 1MB
+    //   （64 个小块 + join 出的 _raw + 转码出的 body）⇒ 105 片下来几百 MB ✗
+    // ⚠ 必须是可空字段（struct 字段默认值只能是常量）⇒ 在 init() 里 new，
+    //   且在**创建写回调之前**赋好，闭包才能捕获到那个非空对象 ✓
+    pri _Sink? _sink = null
+    // 最近一次 fetchToFile 的总文件大小（从 Content-Range 解析；0 = 未知）
+    pri int _lastTotal = 0
+
+    // 初始化客户端
+    func init(): bool {
+        // ⚠ 这里**不要**再调 core.globalInit：curl_global_init 非线程安全，
+        //   已上提到本模块加载时做一次（见文件顶部 _g_curlGlobalReady）。
+        handle = core.easyInit()
+        ok = handle != null
+        if not ok {
+            _lastError = "curl_easy_init failed"
+            return false
+        }
+        // ★ Android：libcurl 没有编译期默认 CA 路径，系统也不给 app 用系统 CA
+        //   ⇒ 不设 CAINFO 时任何 https 都会报 CURLE_PEER_FAILED_VERIFICATION(60)。
+        //   caBundle() 在 android 上把 /system/etc/security/cacerts/*.0 拼成
+        //   一个 PEM 落到临时目录并缓存；其它平台返回 ""，这里什么都不做（保持原行为）。
+        var caPath = core.caBundle()
+        if caPath != "" { core.setopt_str(handle, Opt.CAINFO, caPath) }
+        // 每个客户端一套回调 + 累加器：闭包捕获 _acc ⇒ 不再依赖模块级全局（多线程安全）
+        _acc = new _RespAcc()
+        _sink = new _Sink()
+        _Sink mySink = _sink          // 非空局部引用 ⇒ 闭包捕获它（字段改了也不影响这个引用 ✓）
+        writeCb = ffi.callback(func(Ptr data, int size, int nmemb, Ptr ud): int {
+            int total = size * nmemb
+            // 走"落盘通道"时不进内存（大文件下载专用，见 fetchToFile ✓）
+            var sinkFile = mySink.f
+            if sinkFile != null {
+                try {
+                    sinkFile.write(ffi.read_string_n(data, 0, total))
+                    mySink.written = mySink.written + total
+                } catch eW {
+                    return 0          // 返回 0 = 让 curl 中止并报写入错误（比静默丢数据好 ✓）
+                }
+                return total
+            }
+            return _accAppendBody(_acc, data, total)
+        }, WriteCb)
+        headerCb = ffi.callback(func(Ptr data, int size, int nmemb, Ptr ud): int {
+            return _accAppendHeader(_acc, data, size * nmemb)
+        }, HeaderCb)
+        // 设置默认选项
+        core.setopt_int(handle, Opt.NOPROGRESS, 1)
+        core.setopt_int(handle, Opt.FOLLOWLOCATION, 1)
+        core.setopt_int(handle, Opt.MAXREDIRS, 10)
+        core.setopt_str(handle, Opt.USERAGENT, "LenoNet/1.0")
+        _timeoutMs = 30000
+        core.setopt_int(handle, Opt.TIMEOUT_MS, _timeoutMs)
+        core.setopt_int(handle, Opt.CONNECTTIMEOUT_MS, 10000)
+        core.setopt_str(handle, Opt.ACCEPT_ENCODING, "")
+        // ★ 2026-11-13：**关 Nagle**（curl.exe 默认就关，WebNet 一直漏设）。
+        //   不关的后果：POST 几 MB 的 body 被 Nagle + 延迟 ACK 拖成龟速 ——
+        //   同一台服务端实测 2MB：WebNet 16.5s / curl.exe 289ms（差 50 倍 ✗），
+        //   部署工具传 4.5MB 要 28 秒。加上之后回到百毫秒级 ✓
+        int rcNod = core.setopt_int(handle, Opt.TCP_NODELAY, 1)
+        if _env("CURL_DBG") != null { print("[curl] TCP_NODELAY rc=" + _str(rcNod)) }
+        return ok
+    }
+
+    // 关闭客户端
+    // ⚠ 必须同时 ffi.free 两个回调：ffi.callback 同时存活上限 **256 个**，
+    //   而模块级 `get()` 每次请求都会 createClient()（2 个回调）⇒ 不释放的话
+    //   跑到第 128 次请求就会因回调耗尽而失败（原先 close() 只清 handle，属隐性泄漏）。
+    func close() {
+        // 落盘通道必须断开：否则下次请求的字节会继续往这个（已关闭的）文件写 ✓
+        var sk = _sink
+        if sk != null { sk.f = null }
+        // ★ 2026-10-25：回调是 ffi.callback 造的 trampoline，**不是** ffi.malloc 的指针 ⇒
+        //   原来这里调 ffi.free 是错的（对象/槽位根本没释放，只是白调一次）；
+        //   正确接口是 ffi.free_callback：释放槽位后 GC 才能回收 trampoline ✓
+        if writeCb != null { ffi.free_callback(writeCb); writeCb = null }
+        if headerCb != null { ffi.free_callback(headerCb); headerCb = null }
+        // slist 是**我们自己**用 curl_slist_append 造的（libcurl 不接管所有权）⇒ 必须显式释放，
+        //   否则每个客户端漏一份头表（配合 _applyHeaders 的"换表即释放"，整体不漏 ✓）
+        if _slist != null { core.slistFreeAll(_slist); _slist = null }
+        if not ok { return }
+        core.easyCleanup(handle)
+        handle = null; ok = false
+    }
+
+    // 重置所有选项到默认值（回调与累加器不受影响：它们由闭包持有，不依赖 curl 的选项）
+    func reset() {
+        if not ok { return }
+        core.easyReset(handle)
+        // easyReset 后 handle **不再引用**任何 slist ⇒ 这时释放才安全（顺序不能反，否则 use-after-free）
+        if _slist != null { core.slistFreeAll(_slist); _slist = null }
+        _headers = []
+        _acc.reset()
+        // 重新设置默认选项
+        core.setopt_int(handle, Opt.NOPROGRESS, 1)
+        core.setopt_int(handle, Opt.FOLLOWLOCATION, 1)
+        core.setopt_int(handle, Opt.MAXREDIRS, 10)
+        core.setopt_str(handle, Opt.USERAGENT, "LenoNet/1.0")
+        _timeoutMs = 30000
+        core.setopt_int(handle, Opt.TIMEOUT_MS, _timeoutMs)
+        core.setopt_int(handle, Opt.CONNECTTIMEOUT_MS, 10000)
+        core.setopt_str(handle, Opt.ACCEPT_ENCODING, "")
+        // ★ 2026-11-13：**关 Nagle**（curl.exe 默认就关，WebNet 一直漏设）。
+        //   不关的后果：POST 几 MB 的 body 被 Nagle + 延迟 ACK 拖成龟速 ——
+        //   同一台服务端实测 2MB：WebNet 16.5s / curl.exe 289ms（差 50 倍 ✗），
+        //   部署工具传 4.5MB 要 28 秒。加上之后回到百毫秒级 ✓
+        int rcNod = core.setopt_int(handle, Opt.TCP_NODELAY, 1)
+        if _env("CURL_DBG") != null { print("[curl] TCP_NODELAY rc=" + _str(rcNod)) }
+    }
+
+    // ==================== 设置选项 ====================
+
+    // 设置超时（毫秒）
+    func setTimeout(int ms): int {
+        if not ok { return Code.FAILED_INIT }
+        _timeoutMs = ms   // 记下来：下载期间会临时放宽，用完按这个值恢复
+        return core.setopt_int(handle, Opt.TIMEOUT_MS, ms)
+    }
+
+    // 设置连接超时（毫秒）
+    func setConnectTimeout(int ms): int {
+        if not ok { return Code.FAILED_INIT }
+        return core.setopt_int(handle, Opt.CONNECTTIMEOUT_MS, ms)
+    }
+
+    // 设置 User-Agent
+    func setUserAgent(string ua): int {
+        if not ok { return Code.FAILED_INIT }
+        return core.setopt_str(handle, Opt.USERAGENT, ua)
+    }
+
+    // 设置跟随重定向
+    func setFollowRedirect(bool follow, int maxRedirects = 10): int {
+        if not ok { return Code.FAILED_INIT }
+        int f = if follow then 1 else 0
+        core.setopt_int(handle, Opt.FOLLOWLOCATION, f)
+        if follow { return core.setopt_int(handle, Opt.MAXREDIRS, maxRedirects) }
+        return Code.OK
+    }
+
+    // 设置 SSL 验证（默认为 true，自签名证书时可设为 false）
+    func setSSLVerify(bool verifyPeer, bool verifyHost = true): int {
+        if not ok { return Code.FAILED_INIT }
+        int p = if verifyPeer then 1 else 0
+        int h = if verifyHost then 2 else 0
+        core.setopt_int(handle, Opt.SSL_VERIFYPEER, p)
+        return core.setopt_int(handle, Opt.SSL_VERIFYHOST, h)
+    }
+
+    // 设置 HTTP 版本
+    func setHttpVersion(int version): int {
+        if not ok { return Code.FAILED_INIT }
+        return core.setopt_int(handle, Opt.HTTP_VERSION, version)
+    }
+
+    // 设置代理
+    func setProxy(string proxy): int {
+        if not ok { return Code.FAILED_INIT }
+        return core.setopt_str(handle, Opt.PROXY, proxy)
+    }
+
+    // 设置认证信息（用户名:密码）
+    func setCredentials(string user, string pass): int {
+        if not ok { return Code.FAILED_INIT }
+        string creds = user + ":" + pass
+        return core.setopt_str(handle, Opt.USERPWD, creds)
+    }
+
+    // ==================== 请求头：替换 vs 追加 ====================
+    //
+    // ⚠ 历史坑（2026-09-18 实测，2026-10-07 更名）：旧名 `setHeaders` 实际是**替换**语义
+    //   （内部 = CURLOPT_HTTPHEADER，整表换掉、**不追加**），但名字读起来像"设置/补充"。
+    //   于是有人分两次调用去"补 Referer"⇒ 前一批头（Authorization / Content-Type /
+    //   x-device-id）被**静默覆盖** ⇒ 服务端回业务码 1001「not able to authenticate you」，
+    //   现象极像"token 过期"，排查方向被带偏。
+    //   ⇒ 现在拆成两个"名字即语义"的 API：`replaceHeaders`（整表换）+ `addHeaders`（追加）。
+
+    // 内部：把 _headers 整表刷到 handle 上（libcurl 只认整表 ⇒ 每次重建 slist）
+    pri func _applyHeaders(): int {
+        if not ok { return Code.FAILED_INIT }
+        Ptr[u8] slist = null
+        for _headers.len() to i {
+            slist = core.slistAppend(slist, _headers[i])
+        }
+        if slist == null {
+            // 空表：**不碰 handle**。它可能仍引用着旧的 slist，这里释放旧表 = use-after-free ✗
+            //   （真要把已设的头清干净，目前请重建客户端 —— 空表极罕见，不值得为它引风险。）
+            return Code.OK
+        }
+        int rc = core.setopt_ptr(handle, Opt.HTTPHEADER, slist)
+        // setopt 之后 handle 已指向**新表** ⇒ 旧表不再被引用，释放它（否则每改一次头就漏一份）
+        if _slist != null { core.slistFreeAll(_slist) }
+        _slist = slist
+        return rc
+    }
+
+    // **替换**全部请求头（= CURLOPT_HTTPHEADER，整表换掉）。要设多个头就**一次给全**。
+    func replaceHeaders(Array[string] headers): int {
+        _headers = []
+        for headers to h { _headers.add(h) }
+        return _applyHeaders()
+    }
+
+    // **追加**请求头（保留已设的）。想"补一个头"用这个 —— 别拿 replaceHeaders 调两次（会覆盖）✓
+    func addHeaders(Array[string] headers): int {
+        for headers to h { _headers.add(h) }
+        return _applyHeaders()
+    }
+
+    // 回读当前请求头（自检/诊断用）
+    func headers(): Array[string] { return _headers }
+
+    // 设置 verbose 模式
+    func setVerbose(bool verbose): int {
+        if not ok { return Code.FAILED_INIT }
+        int v = if verbose then 1 else 0
+        return core.setopt_int(handle, Opt.VERBOSE, v)
+    }
+
+    // 设置自定义请求方法
+    func setCustomRequest(string method): int {
+        if not ok { return Code.FAILED_INIT }
+        return core.setopt_str(handle, Opt.CUSTOMREQUEST, method)
+    }
+
+    // 设置 CA 证书路径
+    func setCAInfo(string path): int {
+        if not ok { return Code.FAILED_INIT }
+        return core.setopt_str(handle, Opt.CAINFO, path)
+    }
+
+    // ---- TLS 指纹相关（反爬基础）----
+    // 这三个都**如实返回是否被接受**：返回 false = 当前 libcurl（TLS 后端/版本）不支持该选项。
+    // ⚠ 只改套件/曲线顺序**不等于**伪装成 Chrome：真正的 JA3/JA4 还包含扩展顺序、
+    //   曲线列表、ALPN 等，需要换成 curl-impersonate 版 libcurl（见 README「反爬基础」）。
+    func setCipherList(string list): bool {
+        if not ok { return false }
+        return core.setopt_str(handle, Opt.SSL_CIPHER_LIST, list) == Code.OK
+    }
+
+    func setTls13Ciphers(string list): bool {
+        if not ok { return false }
+        return core.setopt_str(handle, Opt.TLS13_CIPHERS, list) == Code.OK
+    }
+
+    func setEcCurves(string list): bool {
+        if not ok { return false }
+        return core.setopt_str(handle, Opt.SSL_EC_CURVES, list) == Code.OK
+    }
+
+    // 一键设成"浏览器式"请求头（**含顺序**）。ua 传 "" ⇒ 用 chromeUA()
+    // ⚠ 不含 Accept-Encoding：建客户端时已设 `ACCEPT_ENCODING = ""`，让 libcurl
+    //   按**自身实际支持**的编码声明并自动解压；这里硬写 br/zstd 会在后端不支持时
+    //   把正文弄成一堆二进制（详见 README「反爬基础」）。
+    func setBrowserHeaders(string ua = "", string lang = "zh-CN,zh;q=0.9,en;q=0.8"): int {
+        string realUA = ua
+        if realUA == "" { realUA = chromeUA() }
+        return replaceHeaders(browserHeaders(realUA, lang))
+    }
+
+    // 断点续传起始偏移：设了它 libcurl 会发 `Range: bytes=N-` 并要求服务端回 206。
+    // 服务端不支持时本次请求以 CURLE_RANGE_ERROR(33) 失败（调用方据此回退整体重下）。
+    //
+    // ⚠ 必须用 **32 位** 的 RESUME_FROM，不能用 RESUME_FROM_LARGE：
+    //   后者要 64 位 `curl_off_t`，而 FFI 通道（core.setopt_int）只传 32 位 ⇒ 高 32 位
+    //   不受控，libcurl 发出去的 `Range: bytes=<被污染的偏移>-` 不是我们要的，服务端
+    //   回 200/416 ⇒ downloadAttempt 判定失败或走整体覆盖写。
+    //   后果很隐蔽：**最终文件永远正确，但"续传"其实每次都在重下整个文件**。
+    //   2026-10-07 在 B 站 CDN 实测：裸 Range 头得到 206、只下 1.35MB/1.48s，
+    //   而 downloadResume 花 2.85s ≈ 完整 2.69MB 的耗时。本地测试服务端不校验这点
+    //   ⇒ 单测一直是绿的（盲区）。
+    //   代价：偏移上限 2^31-1（2GB）；更大体积请改成分片下载。
+    func setResumeFrom(int offset): int {
+        if not ok { return Code.FAILED_INIT }
+        return core.setopt_int(handle, Opt.RESUME_FROM, offset)
+    }
+
+    // ==================== 执行请求 ====================
+
+    // 执行通用请求（内部使用）
+    // method: GET/POST/PUT/DELETE 等
+    // url: 请求 URL
+    // body: POST/PUT 请求体（GET 传 ""）
+    pri func doRequest(string method, string url, string body): Response {
+        Response resp = new Response()
+        resp.reset()
+        if not ok {
+            resp.error = "Client not initialized"
+            resp.curlCode = Code.FAILED_INIT
+            return resp
+        }
+
+        // 清空本客户端的累加器（回调写入这里，不再有模块级全局）
+        _acc.reset()
+        // 大 body 上传用的读回调（perform 之后必须 free_callback，否则槽位会漏）
+        Ptr[u8] rcb = null
+
+        // 设置 URL
+        core.setopt_str(handle, Opt.URL, url)
+
+        // 设置方法
+        // ★ 同一个 client 可能被复用：先把"上传模式"清掉，否则上一次大 POST 开的
+        //   UPLOAD 会残留到这次 GET/PUT 上（libcurl 会按上传语义发请求 ✗）
+        core.setopt_int(handle, Opt.UPLOAD, 0)
+        switch method {
+            case "HEAD" {
+                core.setopt_int(handle, Opt.NOBODY, 1)
+            }
+            case "GET" {
+                core.setopt_int(handle, Opt.HTTPGET, 1)
+                core.setopt_int(handle, Opt.NOBODY, 0)
+            }
+            case "POST" {
+                core.setopt_int(handle, Opt.POST, 1)
+                core.setopt_int(handle, Opt.UPLOAD, 0)
+                if body != "" {
+                    int blen = body.byte_len()
+                    // ★ 2026-11-13：>64KB 的 body 改走 **read 回调**（libcurl 按 16KB 来取）。
+                    //   原来一律用 CURLOPT_POSTFIELDS：在这个 libcurl 8.21.0 构建上传 2MB 会退化成
+                    //   11.8 秒（174 KB/s，服务端日志显示要到第 11.8 秒才收到 body）；
+                    //   同一份数据 100KB 28ms / 512KB 289ms / 1MB 2.2s / 2MB 11.9s ⇒ 超线性 ✗
+                    //   换 read 回调后恢复正常（实测 <300ms，见 docs 记录）。
+                    //   ⚠ 长度必须显式给 INFILESIZE，否则 libcurl 改用 chunked、服务端还要 dechunk
+                    if blen > 65536 {
+                        string src = body
+                        var off = [0]
+                        rcb = ffi.callback(func(Ptr buf, int size, int nmemb, Ptr ud): int {
+                            int want = size * nmemb
+                            int left = src.byte_len() - off[0]
+                            if left <= 0 { return 0 }
+                            int n = if want < left then want else left
+                            // 用 write_bytes（memcpy 语义）；逐字节 write_byte 会慢到没法用 ✗
+                            ffi.write_bytes(buf, 0, src.byte_slice(off[0], off[0] + n - 1))
+                            off[0] = off[0] + n
+                            return n
+                        }, ReadCb)
+                        core.setopt_int(handle, Opt.UPLOAD, 1)
+                        core.setopt_str(handle, Opt.CUSTOMREQUEST, "POST")
+                        core.setopt_int(handle, Opt.INFILESIZE, blen)
+                        core.setopt_ptr(handle, Opt.READFUNCTION, rcb)
+                    } else {
+                        core.setopt_str(handle, Opt.POSTFIELDS, body)
+                        // 只设 POSTFIELDS 时 libcurl 按 strlen 算长度 ⇒ 二进制会在第一个 \0 处截断 ✗
+                        core.setopt_int(handle, Opt.POSTFIELDSIZE, blen)
+                    }
+                }
+            }
+            default {
+                // PUT/DELETE/PATCH 等
+                core.setopt_str(handle, Opt.CUSTOMREQUEST, method)
+                if body != "" {
+                    core.setopt_str(handle, Opt.POSTFIELDS, body)
+                    core.setopt_int(handle, Opt.POSTFIELDSIZE, body.byte_len())   // 同上：二进制安全 ✓
+                }
+            }
+        }
+
+        // 设置写回调和 header 回调（闭包已捕获本客户端的 _acc）
+        core.setopt_ptr(handle, Opt.WRITEFUNCTION, writeCb)
+        core.setopt_ptr(handle, Opt.HEADERFUNCTION, headerCb)
+
+        var out = _perform(resp)
+        // 回调槽位有限（ffi.callback 同时存活上限 256）⇒ 读完请求必须归还 ✓
+        if rcb != null { ffi.free_callback(rcb) }
+        return out
+    }
+
+    // 执行 + 填充响应（所有请求路径共用；含字符集探测与转码）
+    pri func _perform(Response resp): Response {
+        int rc = core.perform(handle)
+        resp.curlCode = rc
+        if rc != Code.OK {
+            resp.error = core.easyStrerror(rc)
+        }
+        resp.statusCode = core.getinfo_int(handle, Info.RESPONSE_CODE)
+        resp.effectiveUrl = core.getinfo_str(handle, Info.EFFECTIVE_URL)
+        resp.totalTime = core.getinfo_double(handle, Info.TOTAL_TIME)
+        resp.connectTime = core.getinfo_double(handle, Info.CONNECT_TIME)
+        resp.downloadSpeed = core.getinfo_double(handle, Info.SPEED_DOWNLOAD)
+        resp.contentType = core.getinfo_str(handle, Info.CONTENT_TYPE)
+        resp.headers = _acc.headers()
+        resp._raw = _acc.body()
+        resp.totalSize = _acc.bodyBytes
+        if _env("CURL_DBG") != null {
+            print("[curl] pre=" + _str(core.getinfo_double(handle, Info.PRETRANSFER_TIME)) +
+                  " start=" + _str(core.getinfo_double(handle, Info.STARTTRANSFER_TIME)) +
+                  " total=" + _str(resp.totalTime) +
+                  " up=" + _str(core.getinfo_double(handle, Info.SIZE_UPLOAD)) +
+                  " upSpeed=" + _str(core.getinfo_double(handle, Info.SPEED_UPLOAD)))
+        }
+        _applyCharset(resp)
+        return resp
+    }
+
+    // ==================== multipart/form-data 上传 ====================
+    // 文件上传（登录 / 发布 / 换头像类接口大量使用）。
+    // 直接组装 CURLOPT_MIMEPOST（libcurl 官方推荐的 MIME API），不再走已弃用的 HTTPPOST。
+    // 用法：client.postMultipart(url, [ formField("user","abc"), formFile("avatar","a.png") ])
+    pri func doMultipart(string method, string url, Array[MimeField] parts): Response {
+        Response resp = new Response()
+        resp.reset()
+        if not ok {
+            resp.error = "Client not initialized"
+            resp.curlCode = Code.FAILED_INIT
+            return resp
+        }
+        _acc.reset()
+        core.setopt_str(handle, Opt.URL, url)
+        core.setopt_int(handle, Opt.HTTPGET, 0)
+        core.setopt_int(handle, Opt.NOBODY, 0)
+        core.setopt_int(handle, Opt.POST, 1)
+        if method != "POST" {
+            core.setopt_str(handle, Opt.CUSTOMREQUEST, method)
+        }
+        core.setopt_ptr(handle, Opt.WRITEFUNCTION, writeCb)
+        core.setopt_ptr(handle, Opt.HEADERFUNCTION, headerCb)
+
+        Ptr[u8] mime = core.mimeInit(handle)
+        if mime == null {
+            resp.error = "curl_mime_init failed"
+            return resp
+        }
+        for parts.len() to i {
+            _mimeAddPart(mime, parts[i])
+        }
+        core.setopt_ptr(handle, Opt.MIMEPOST, mime)
+        Response out = _perform(resp)
+        core.mimeFree(mime)
+        return out
+    }
+
+    // POST multipart/form-data
+    func postMultipart(string url, Array[MimeField] parts): Response {
+        return doMultipart("POST", url, parts)
+    }
+
+    // PUT multipart/form-data
+    func putMultipart(string url, Array[MimeField] parts): Response {
+        return doMultipart("PUT", url, parts)
+    }
+
+    // GET 请求
+    // 分片下载一片**直接落盘**（2026-10-31）：正文不进内存，内存与片大小同级。
+    //   path 以追加模式打开 ⇒ 调用方按顺序给 offset 即可拼成完整文件。
+    //   为什么需要它：普通 get() 每片要在内存里造 3 份 1MB
+    //   （curl 的 64 个小块 + join 出的 _raw + 转码出的 body），
+    //   一首 110MB 无损 = 105 片 ⇒ 几百 MB 垃圾堆在堆里，GC 跟不上就爆 ✗
+    //   ⚠ 返回 false 时调用方应停止（可能是网络失败，也可能是写盘失败）
+    // 返回本片写入的字节数；-1 = 失败（网络/写盘）。
+    //   文件总大小用 `fullSize()` 取（从 Content-Range 解析）——
+    //   sink 模式下 `_acc` 不累积 ⇒ `Response.totalSize` 恒为 0，不能拿它算进度 ✓
+    func fetchToFile(string url, string path, int offset, int length): int {
+        if not ok { return -1 }
+        var sk = _sink
+        if sk == null { return -1 }
+        // 打不开就让它抛（调用方的 try/catch 会报"打开输出文件失败"并带路径 ✓）
+        File f = files.open(path, "ab")
+        // 两个 defer 是 LIFO：先 f.close()，再清 sk.f ✓
+        defer sk.f = null
+        defer f.close()
+        sk.f = f
+        sk.written = 0
+        replaceHeaders(["Range: bytes=" + _str(offset) + "-" + _str(offset + length - 1)])
+        var r = get(url)
+        if not r.ok() { return -1 }
+        _lastTotal = _parseTotalFromRange(r.getHeader("Content-Range"))
+        return sk.written
+    }
+
+    // 最近一次 fetchToFile 得到的**文件总大小**（0 = 服务端没给 Content-Range）
+    func fullSize(): int { return _lastTotal }
+
+    func get(string url): Response {
+        return doRequest("GET", url, "")
+    }
+
+    // POST 请求（字符串 body）
+    func post(string url, string body): Response {
+        return doRequest("POST", url, body)
+    }
+
+    // POST JSON 请求
+    func postJson(string url, string json): Response {
+        if not ok {
+            Response resp = new Response()
+            resp.error = "Client not initialized"
+            return resp
+        }
+        core.setopt_str(handle, Opt.CUSTOMREQUEST, "")
+        Ptr[u8] slist = null
+        slist = core.slistAppend(slist, "Content-Type: application/json")
+        core.setopt_ptr(handle, Opt.HTTPHEADER, slist)
+        Response resp = doRequest("POST", url, json)
+        if slist != null { core.slistFreeAll(slist) }
+        return resp
+    }
+
+    // PUT 请求
+    func put(string url, string body): Response {
+        return doRequest("PUT", url, body)
+    }
+
+    // DELETE 请求
+    func del(string url): Response {
+        return doRequest("DELETE", url, "")
+    }
+
+    // PATCH 请求
+    func patch(string url, string body): Response {
+        return doRequest("PATCH", url, body)
+    }
+
+    // HEAD 请求（只获取 header，不获取 body）
+    func head(string url): Response {
+        if not ok {
+            Response resp = new Response()
+            resp.error = "Client not initialized"
+            return resp
+        }
+        return doRequest("HEAD", url, "")
+    }
+
+    // ==================== 便捷方法 ====================
+
+    // 设置 Cookie
+    func setCookie(string cookie): int {
+        if not ok { return Code.FAILED_INIT }
+        return core.setopt_str(handle, Opt.COOKIE, cookie)
+    }
+
+    // 设置 Cookie 文件
+    func setCookieFile(string file): int {
+        if not ok { return Code.FAILED_INIT }
+        return core.setopt_str(handle, Opt.COOKIEFILE, file)
+    }
+
+    // 设置 Cookie 保存文件
+    func setCookieJar(string file): int {
+        if not ok { return Code.FAILED_INIT }
+        return core.setopt_str(handle, Opt.COOKIEJAR, file)
+    }
+
+    // 设置 Bearer Token 认证
+    // ⚠ 改走 replaceHeaders ⇒ 与 _headers 保持同一份状态（原实现自己造 slist 直接 setopt：
+    //   既绕过了 _headers（随后 addHeaders 会把 Authorization 冲掉），那份 slist 也从不释放）。
+    //   语义不变，仍是**整表替换** ✓
+    func setBearerToken(string token): int {
+        Array[string] hs = []
+        hs.add("Authorization: Bearer " + token)
+        return replaceHeaders(hs)
+    }
+
+    // 获取句柄
+    func getHandle(): Ptr[u8] { return handle }
+
+    // 是否有效
+    func isOk(): bool { return ok }
+
+    // 获取最近错误
+    func lastError(): string { return _lastError }
+
+    // ==================== 断点续传下载 ====================
+
+    // 单次下载尝试：offset > 0 ⇒ 带 Range 续传（追加写）；offset == 0 ⇒ 整体覆盖写。
+    // 返回最终文件字节数；失败返回 -1（原因写进 _lastError，用 lastError() 取）。
+    pri func downloadAttempt(string url, string savePath, int offset): int {
+        // ⚠ 复用的 handle 会**留住**上一次的选项：续传过之后必须显式清零，
+        //   否则后续请求会莫名其妙带上 `Range:` 头（服务端回 206，正文只剩半截）。
+        setResumeFrom(offset)
+        Response r = get(url)
+        if r.curlCode != Code.OK {
+            // 旧实现只 `return -1`，连"超时(28) / 服务端不支持 Range(33) / 写盘失败(23)"
+            // 都看不出来，排查时只能靠猜（2026-10-07 实战踩过）。现在留下 curlCode + 错误串。
+            _lastError = "下载中断 curlCode=" + _str(r.curlCode) + "：" + r.error
+            return -1
+        }
+        if not r.ok() {
+            _lastError = "下载被拒 HTTP " + _str(r.statusCode)
+            return -1
+        }
+        string raw = r.rawBody()
+        if offset > 0 and r.statusCode == 206 {
+            // 服务端确实只给了剩余部分 ⇒ 追加
+            var f = files.open(savePath, "ab")
+            f.write(raw)
+            f.close()
+        } else {
+            // 200：服务端忽略了 Range（或本来就没要续传）⇒ 整体覆盖写，
+            //      否则文件会变成"前半段 + 全量"这种垃圾
+            files.write(savePath, raw)
+        }
+        return _fileSize(savePath)
+    }
+
+    // 断点续传下载：本地已有部分就只取剩余字节；服务端不支持 Range 时自动整体重下。
+    // 成功返回文件最终字节数，失败返回 -1（原因见 lastError()）。
+    //
+    // ⚠ 下载与普通请求的**超时语义不同**，这是本函数必须自己管超时的原因：
+    //   普通请求要「总时限」（TIMEOUT_MS）防止对端挂死；而下载必须用「**低速**超时」——
+    //   只要还在持续收数据就不该被掐断。
+    //   实测（2026-10-07，Audius 音频流）：7MB 的曲子耗 26s，恰好压在默认 30s 总时限内侥幸成功；
+    //   同一批 28min/60min 级的音轨（几十~上百 MB）**全部失败**且只返回 -1，
+    //   看着像"网络不通"，其实是总时限把正常下载掐断了。
+    //   现在：下载期间取消总时限，改用「平均速度 < 1 字节/秒 且持续 60 秒」判死。
+    func downloadResume(string url, string savePath): int {
+        int savedTimeout = _timeoutMs
+        core.setopt_int(handle, Opt.TIMEOUT_MS, 0)          // 0 = 不设总时限
+        core.setopt_int(handle, Opt.LOW_SPEED_LIMIT, 1)     // 平均速度下限（字节/秒）
+        core.setopt_int(handle, Opt.LOW_SPEED_TIME, 60)     // 低于下限持续 60s ⇒ 判定断流
+
+        // ⚠ 目标**父目录不存在**时，下游 `files.write` 是**抛异常**（打栈 + 中断整个程序），
+        //   而本函数的契约是"失败返回 -1"（实录 B2：实现与文档口径不一致）。
+        //   这里先把父目录建出来 —— 这是调用方最想要的（"存到 downloads/x.flac" 不该
+        //   要求调用方自己先 mkdir）；若连目录都建不出来，属"真的没法写"，
+        //   后续 write 仍会抛，交由调用方处理（不在库里吞掉）。
+        string parent = dirs.dirname(savePath)
+        if parent != "" and not dirs.exists(parent) {
+            dirs.mkdir_p(parent)
+        }
+
+        int result = -1
+        int have = _fileSize(savePath)
+        int total = -1
+        if have > 0 {
+            Response hr = head(url)
+            if hr.ok() { total = _digitsToInt(hr.getHeader("content-length")) }
+            if total == have { result = have }            // 已完整 ⇒ 不必再下
+            if total > 0 and have > total { have = 0 }    // 本地比远端还大 ⇒ 文件坏了，重下
+        }
+        if result < 0 and have > 0 {
+            int got = downloadAttempt(url, savePath, have)
+            if got >= 0 { result = _verifySize(got, total) }
+            // 续传失败（服务端不支持 Range / 偏移已失效）⇒ 落到下面整体重下
+        }
+        if result < 0 {
+            int got2 = downloadAttempt(url, savePath, 0)
+            if got2 >= 0 { result = _verifySize(got2, total) }
+        }
+
+        // 恢复成普通请求的超时语义（单出口 ⇒ 无论走哪条路都恢复，不污染后续请求）
+        core.setopt_int(handle, Opt.TIMEOUT_MS, savedTimeout)
+        core.setopt_int(handle, Opt.LOW_SPEED_LIMIT, 0)     // 0 = 关闭低速检测
+        core.setopt_int(handle, Opt.LOW_SPEED_TIME, 0)
+        return result
+    }
+}
+
+// ==================== 字符集后处理 ====================
+
+// 探测响应体字符集并把 resp.body 统一成 UTF-8；原始字节留在 resp._raw。
+// 只在**确实探测到非 UTF-8** 时才转换 ⇒ 图片/压缩包等二进制响应保持原字节不动。
+// 典型场景：GBK 中文站（无声明）⇒ detect 落到系统 ANSI 兜底 = "gbk" ⇒ 转码 ⇒ 不再乱码。
+func _applyCharset(Response resp) {
+    if resp._raw == "" {
+        resp.charset = ""
+        return
+    }
+    string cs = charsets.detect(resp._raw, resp.contentType)
+    resp.charset = cs
+    // decode 自己处理三种情况：""/未知 ⇒ 原样；utf-8 ⇒ 仅去 BOM；已知编码 ⇒ 转码
+    resp.body = charsets.decode(resp._raw, cs)
+}
+
+// ==================== multipart 表单字段 ====================
+
+export struct MimeField {
+    string name = ""
+    string value = ""        // 文本字段的值，或文件字段的磁盘路径
+    bool isFile = false
+    string fileName = ""     // 上传时的文件名（空 ⇒ 用路径末段）
+    string mimeType = ""     // 如 "image/png"（空 ⇒ libcurl 按后缀猜）
+}
+
+// 文本字段（等价 <input type="text" name=...>）
+export func formField(string name, string value): MimeField {
+    MimeField f = new MimeField()
+    f.name = name
+    f.value = value
+    return f
+}
+
+// 文件字段（等价 <input type="file" name=...>）
+export func formFile(string name, string filePath, string fileName = "", string mimeType = ""): MimeField {
+    MimeField f = new MimeField()
+    f.name = name
+    f.value = filePath
+    f.isFile = true
+    f.fileName = fileName
+    f.mimeType = mimeType
+    return f
+}
+
+// 把一个 MimeField 挂到 mime 句柄上
+func _mimeAddPart(Ptr[u8] mime, MimeField f) {
+    Ptr[u8] part = core.mimeAddPart(mime)
+    if part == null { return }
+    core.mimeName(part, f.name)
+    if f.isFile {
+        core.mimeFileData(part, f.value)                    // 由 libcurl 自己读盘，流式发送
+        if f.fileName != "" { core.mimeFileName(part, f.fileName) }
+        if f.mimeType != "" { core.mimeType(part, f.mimeType) }
+    } else {
+        core.mimeData(part, f.value, f.value.byte_len())    // 显式给字节数（不依赖 strlen 语义）
+    }
+}
+
+// ==================== 工厂函数 ====================
+
+// 创建 HTTP 客户端
+export func createClient(): HttpClient {
+    HttpClient c = new HttpClient()
+    c.init()
+    return c
+}
+
+// ==================== 重试请求 ====================
+
+// 带重试的 GET 请求：失败时重试 retries 次，每次间隔 delayMs 毫秒
+export func getWithRetry(string url, int retries, int delayMs): Response {
+    HttpClient c = createClient()
+    Response r = c.get(url)
+    int attempt = 0
+    while not r.ok() and attempt < retries {
+        attempt++
+        sleep(delayMs)
+        r = c.get(url)
+    }
+    c.close()
+    return r
+}
+
+// 带重试的 POST 请求
+export func postWithRetry(string url, string body, int retries, int delayMs): Response {
+    HttpClient c = createClient()
+    Response r = c.post(url, body)
+    int attempt = 0
+    while not r.ok() and attempt < retries {
+        attempt++
+        sleep(delayMs)
+        r = c.post(url, body)
+    }
+    c.close()
+    return r
+}
+
+// ==================== 文件下载 ====================
+
+// 下载 URL 到本地文件，成功返回写入的**字节**数，失败返回 -1
+// ⚠ 落盘必须用原始字节（rawBody），不能用 body：
+//   body 可能已被按字符集转码成 UTF-8（那是给文本解析用的），
+//   拿它写盘会把 GBK 文件写成 UTF-8、把图片/压缩包等二进制写坏。
+export func download(string url, string savePath): int {
+    HttpClient c = createClient()
+    Response r = c.get(url)
+    c.close()
+    if r.ok() {
+        string raw = r.rawBody()
+        files.write(savePath, raw)
+        return raw.byte_len()
+    }
+    return -1
+}
+
+// ==================== 断点续传下载 ====================
+
+// 本地文件大小（不存在 / 打不开 ⇒ 0）
+func _fileSize(string path): int {
+    if not files.exists(path) { return 0 }
+    var f = null
+    try {
+        f = files.open(path, "rb")
+    } catch e {
+        return 0
+    }
+    if f == null { return 0 }
+    int n = f.len()
+    f.close()
+    return n
+}
+
+// 全是数字才转 int，否则 -1（响应头里什么脏值都可能有）
+func _digitsToInt(string s): int {
+    if s == "" { return -1 }
+    int v = 0
+    for s.byte_len() to i {
+        var b = s.byte(i)
+        if b is int {
+            if b < 48 or b > 57 { return -1 }
+            v = v * 10 + (b - 48)
+        }
+    }
+    return v
+}
+
+// 远端资源总大小：HEAD 取 Content-Length；取不到（chunked / 不支持 HEAD）返回 -1
+// ⚠ 这个 `-1` 是"未知"，不是错误 ⇒ 调用方必须区分对待（未知时不做完整性校验）
+export func remoteSize(string url): int {
+    HttpClient c = createClient()
+    Response r = c.head(url)
+    c.close()
+    if not r.ok() { return -1 }
+    return _digitsToInt(r.getHeader("content-length"))
+}
+
+func _verifySize(int got, int total): int {
+    if total > 0 and got != total { return -1 }   // 总量已知却对不上 ⇒ 认为失败
+    return got
+}
+
+// 断点续传下载（模块级便捷版：内部建 / 销客户端）
+// 典型用法：大文件分次下载、断网后重跑同一段代码即可接着下。
+export func downloadResume(string url, string savePath): int {
+    HttpClient c = createClient()
+    int n = c.downloadResume(url, savePath)
+    c.close()
+    return n
+}
+
+// ==================== 反爬基础：浏览器式请求头 ====================
+//
+// 只解决"看起来不像脚本"这一层。要真正对抗风控，光换头是不够的（见 README「反爬基础」）。
+
+// 常见桌面 Chrome 的 UA。
+// ⚠ 版本号会随时间"变旧"：长期跑建议定期更新，或从配置读（这里只给一个合理默认）。
+export func chromeUA(): string {
+    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+}
+
+// 浏览器式请求头，**有序**数组（libcurl 按 slist 顺序发出，风控会看顺序）。
+// 顺序对齐 Chrome 的导航请求：UA → Accept → Accept-Language → Upgrade-Insecure-Requests
+//   → Sec-Fetch-* → Cache-Control → Connection。
+// ⚠ 有意**不含** Accept-Encoding：`HttpClient.init()` 里设的是 `ACCEPT_ENCODING = ""`，
+//   由 libcurl 按**自身实际支持**的编码声明并自动解压。硬写 "gzip, deflate, br" 在
+//   后端没有 brotli 时会收到解不开的正文（静默乱码）⇒ 交给 libcurl 才是对的。
+export func browserHeaders(string ua, string lang): Array[string] {
+    return [
+        "User-Agent: " + ua,
+        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language: " + lang,
+        "Upgrade-Insecure-Requests: 1",
+        "Sec-Fetch-Dest: document",
+        "Sec-Fetch-Mode: navigate",
+        "Sec-Fetch-Site: none",
+        "Sec-Fetch-User: ?1",
+        "Cache-Control: max-age=0",
+        "Connection: keep-alive"
+    ]
+}
+
+// 用浏览器头做一次性 GET（独立客户端，不共享 cookie）
+export func getWithBrowserHeaders(string url, string ua = ""): Response {
+    HttpClient c = createClient()
+    c.setBrowserHeaders(ua)
+    Response r = c.get(url)
+    c.close()
+    return r
+}
+
+// 走指定代理做一次性 GET（proxy 传 "" ⇒ 直连）
+export func getVia(string url, string proxy): Response {
+    HttpClient c = createClient()
+    if proxy != "" { c.setProxy(proxy) }
+    Response r = c.get(url)
+    c.close()
+    return r
+}
+
+// ==================== 反爬基础：代理池 ====================
+//
+// 单 IP 高频抓取是最容易命中的特征，所以要多 IP 轮换。但"只轮询"不够：
+// 坏代理若一直留在轮换里，**每次轮到它都要等一个超时**，一个坏 IP 就能把整体吞吐拖死。
+// 所以池子做两件事：轮询 + **失败冷却**（连续失败达阈值临时踢出，到点自动放回 ——
+// 代理也可能只是临时抽风）；`remove` 才是永久剔除（被封）。
+//
+// ⚠ 与 HttpClient 同口径：**不要跨线程共用一个池**（内部无锁）。多线程请各建各的池。
+
+// 单个代理的小账本
+export struct ProxyStats {
+    string proxy = ""
+    int ok = 0
+    int fail = 0
+    int streak_fail = 0      // 连续失败数（成功即清零）
+    int cool_until_ms = 0    // 冷却截止时刻（毫秒；0 = 可用）
+}
+
+export struct ProxyPool {
+    Array[ProxyStats] items
+    int cursor = 0
+    int fail_threshold = 3   // 连续失败几次算坏
+    int cool_ms = 60000      // 冷却时长（毫秒）
+    int rotations = 0        // 已轮换次数（观测用：够不够"每个请求换一个"一眼可见）
+
+    // 取下一个**可用**代理；全在冷却中 ⇒ 返回 ""（调用方据此决定退避还是直连）
+    func next(): string {
+        int n = items.len()
+        if n == 0 { return "" }
+        int now = _nowMs()
+        for 0:n-1 to step {
+            int i = (cursor + step) % n
+            if items[i].cool_until_ms <= now {
+                cursor = (i + 1) % n
+                rotations++
+                return items[i].proxy
+            }
+        }
+        return ""
+    }
+
+    func reportOk(string proxy) {
+        int i = indexOf(proxy)
+        if i < 0 { return }
+        items[i].ok = items[i].ok + 1
+        items[i].streak_fail = 0
+        items[i].cool_until_ms = 0
+    }
+
+    func reportFail(string proxy) {
+        int i = indexOf(proxy)
+        if i < 0 { return }
+        items[i].fail = items[i].fail + 1
+        items[i].streak_fail = items[i].streak_fail + 1
+        if items[i].streak_fail >= fail_threshold {
+            items[i].cool_until_ms = _nowMs() + cool_ms
+            items[i].streak_fail = 0
+        }
+    }
+
+    // 立刻冷却刚用过的代理（服务端明确 403/429 时，比"等连续失败"反应更快）
+    func coolDown(string proxy, int ms) {
+        int i = indexOf(proxy)
+        if i < 0 { return }
+        items[i].cool_until_ms = _nowMs() + ms
+        items[i].streak_fail = 0
+    }
+
+    func add(string proxy) {
+        if proxy == "" { return }
+        if indexOf(proxy) >= 0 { return }
+        ProxyStats st = new ProxyStats()
+        st.proxy = proxy
+        items.add(st)
+    }
+
+    // 永久剔除（代理被封/已下线）
+    func remove(string proxy) {
+        int i = indexOf(proxy)
+        if i < 0 { return }
+        items.remove(i)
+        if cursor >= items.len() { cursor = 0 }
+    }
+
+    func indexOf(string proxy): int {
+        for items.len() to i {
+            if items[i].proxy == proxy { return i }
+        }
+        return -1
+    }
+
+    func size(): int {
+        return items.len()
+    }
+
+    // 当前可用（未在冷却）的代理数
+    func available(): int {
+        int now = _nowMs()
+        int n = 0
+        for items.len() to i {
+            if items[i].cool_until_ms <= now { n = n + 1 }
+        }
+        return n
+    }
+
+    func stats(): Array[ProxyStats] {
+        return items
+    }
+}
+
+// 建池（proxies 形如 "http://127.0.0.1:8080" / "socks5h://host:1080"）
+export func createProxyPool(Array[string] proxies, int fail_threshold = 3, int cool_ms = 60000): ProxyPool {
+    ProxyPool p = new ProxyPool()
+    p.fail_threshold = fail_threshold
+    p.cool_ms = cool_ms
+    for proxies.len() to i { p.add(proxies[i]) }
+    return p
+}
+
+// 从文件建池：一行一个；支持 `#` 注释与空行、行尾空白；文件不存在 ⇒ 返回**空池**（不抛错）
+export func proxyPoolFromFile(string path, int fail_threshold = 3, int cool_ms = 60000): ProxyPool {
+    ProxyPool p = new ProxyPool()
+    p.fail_threshold = fail_threshold
+    p.cool_ms = cool_ms
+    if not files.exists(path) { return p }
+    string text = files.read(path)
+    var lines = strings.split(text, "\n")
+    for lines.len() to i {
+        string ln = strings.trim(lines[i])
+        if ln == "" { continue }
+        if strings.starts_with(ln, "#") { continue }
+        p.add(ln)
+    }
+    return p
+}
+
+func _nowMs(): int {
+    return _int(times.ms())
+}
+
+// ==================== 并发批抓（curl_multi 多路复用） ====================
+//
+// 为什么用 curl_multi 而不是线程池：
+//   ① 多路复用是 libcurl 的原生能力 —— N 个请求在**同一个线程**上同时飞行。
+//      没有锁、没有 VM-per-thread（★ 2026-10-12：TH2 已撤"入口必须是当前文件的函数"的
+//      旧限制，模块函数可以直接作线程入口 ⇒ 库理论上也能自己开线程；但 curl_multi 仍是
+//      首选，理由就是同线程 + 无锁 ✓。见 LenoDocsSrc/site/线程并发能力修复追踪.html 的 TH2）。
+//   ② 回调都在调用线程上执行 ⇒ 与现有"每个客户端一个累加器 + 闭包捕获"的模型天然兼容。
+//      （旧注释曾写"库函数自己起不了线程 ⇒ 线程池在库里根本做不出来"，已随 TH2 作废 ✓）
+// ⚠ multi 句柄**不是线程安全的**：一次批抓一个句柄，不要把同一个 multi 跨线程共用。
+//   同一批里每个 easy 句柄各自独立（各自的累加器、各自的两个回调）⇒ 互不串台。
+
+// 一条批抓结果。results 按**输入顺序**返回（不是完成顺序）⇒ 可直接和 urls 对齐。
+export struct BatchResult {
+    int index = 0
+    string url = ""
+    Response resp
+}
+
+// 一趟请求的运行时状态
+struct _MultiJob {
+    int index = 0
+    string url = ""
+    Ptr[u8] handle = null
+    Ptr writeCb = null
+    Ptr headerCb = null
+    _RespAcc acc
+}
+
+// CURLMsg 的字段偏移（x64；curl.h 的 `struct CURLMsg`）：
+//   0 = msg（int，CURLMSG_DONE = 1） / 8 = easy_handle / 16 = data.result
+func _msgKind(Ptr[u8] msg): int { return ffi.read_int(msg, 0) }
+func _msgEasy(Ptr[u8] msg): Ptr[u8] { return ffi.read_ptr(msg, 8) }
+func _msgResult(Ptr[u8] msg): int { return ffi.read_int(msg, 16) }
+
+func _findJob(Array[_MultiJob] jobs, Ptr[u8] easy): int {
+    int want = ffi.ptr_to_int(easy)
+    for jobs.len() to i {
+        if jobs[i].handle != null and ffi.ptr_to_int(jobs[i].handle) == want { return i }
+    }
+    return -1
+}
+
+// 起一个 easy 句柄并挂进 multi（handle 建不出来时返回的对象 handle 为 null，调用方自行报错）
+func _startJob(Ptr[u8] multi, int index, string url, string ua, string proxy, int timeoutMs): _MultiJob {
+    _MultiJob j = new _MultiJob()
+    j.index = index
+    j.url = url
+    j.handle = core.easyInit()
+    if j.handle == null { return j }
+    _RespAcc acc = new _RespAcc()
+    j.acc = acc
+    j.writeCb = ffi.callback(func(Ptr data, int size, int nmemb, Ptr ud): int {
+        return _accAppendBody(acc, data, size * nmemb)
+    }, WriteCb)
+    j.headerCb = ffi.callback(func(Ptr data, int size, int nmemb, Ptr ud): int {
+        return _accAppendHeader(acc, data, size * nmemb)
+    }, HeaderCb)
+    core.setopt_ptr(j.handle, Opt.WRITEFUNCTION, j.writeCb)
+    core.setopt_ptr(j.handle, Opt.HEADERFUNCTION, j.headerCb)
+    core.setopt_str(j.handle, Opt.URL, url)
+    core.setopt_int(j.handle, Opt.HTTPGET, 1)
+    core.setopt_int(j.handle, Opt.NOPROGRESS, 1)
+    core.setopt_int(j.handle, Opt.FOLLOWLOCATION, 1)
+    core.setopt_int(j.handle, Opt.MAXREDIRS, 10)
+    core.setopt_str(j.handle, Opt.ACCEPT_ENCODING, "")
+    core.setopt_int(j.handle, Opt.TIMEOUT_MS, timeoutMs)
+    core.setopt_int(j.handle, Opt.CONNECTTIMEOUT_MS, timeoutMs)
+    if ua != "" { core.setopt_str(j.handle, Opt.USERAGENT, ua) }
+    if proxy != "" { core.setopt_str(j.handle, Opt.PROXY, proxy) }
+    core.multiAdd(multi, j.handle)
+    return j
+}
+
+// 把一趟结果收成 BatchResult（与 HttpClient._perform 同一套字段 + 字符集转码）
+func _finishJob(_MultiJob j, int curlResult): BatchResult {
+    BatchResult br = new BatchResult()
+    br.index = j.index
+    br.url = j.url
+    Response resp = new Response()
+    resp.reset()
+    resp.curlCode = curlResult
+    if curlResult != Code.OK { resp.error = core.easyStrerror(curlResult) }
+    resp.statusCode = core.getinfo_int(j.handle, Info.RESPONSE_CODE)
+    resp.effectiveUrl = core.getinfo_str(j.handle, Info.EFFECTIVE_URL)
+    resp.totalTime = core.getinfo_double(j.handle, Info.TOTAL_TIME)
+    resp.contentType = core.getinfo_str(j.handle, Info.CONTENT_TYPE)
+    resp.headers = j.acc.headers()
+    resp._raw = j.acc.body()
+    resp.totalSize = j.acc.bodyBytes
+    _applyCharset(resp)
+    br.resp = resp
+    return br
+}
+
+func _freeJob(_MultiJob j) {
+    if j.handle != null { core.easyCleanup(j.handle) }
+    // ⚠ 回调必须释放：ffi.callback 同时存活上限 256 个，一批 100 条就是 200 个
+    //   ★ 2026-10-31 修：这里原来调的是 `ffi.free` —— 对 **ffi.callback 造出来的 trampoline
+    //     是无效的**（它不是 ffi.malloc 的指针），槽位根本没回收 ⇒ `fetchAll` 每跑一批
+    //     就漏 N×2 个槽位，几批之后整个进程（含其它线程）都报"回调数量已达上限" ✗
+    //     正确接口是 `ffi.free_callback`（与 close() 那边一致 ✓）
+    if j.writeCb != null { ffi.free_callback(j.writeCb) }
+    if j.headerCb != null { ffi.free_callback(j.headerCb) }
+}
+
+// 并发批抓。结果按**输入顺序**返回；每条的 resp.error 非空即该条失败（其余条不受影响）。
+// concurrency 是同时在飞的请求数（建议 4~16：再高对单站点是压力，且容易触发风控）。
+export func fetchAll(Array[string] urls, int concurrency = 8, string userAgent = "",
+                     string proxy = "", int timeoutMs = 30000): Array[BatchResult] {
+    int n = urls.len()
+    Array[BatchResult] out = []
+    if n == 0 { return out }
+    concurrency = maths.maxi(concurrency, 1)
+    Ptr[u8] multi = core.multiInit()
+    if multi == null {
+        for n to i {
+            BatchResult bad = new BatchResult()
+            bad.index = i
+            bad.url = urls[i]
+            bad.resp = new Response()
+            bad.resp.error = "curl_multi_init 失败"
+            out.add(bad)
+        }
+        return out
+    }
+    Ptr[u8] runningP = ffi.malloc(8)
+    Ptr[u8] msgsP = ffi.malloc(8)
+    Array[_MultiJob] jobs = []
+    int nextIdx = 0
+    int alive = 0
+    while nextIdx < n and alive < concurrency {
+        _MultiJob j0 = _startJob(multi, nextIdx, urls[nextIdx], userAgent, proxy, timeoutMs)
+        if j0.handle == null {
+            BatchResult bad = new BatchResult()
+            bad.index = nextIdx
+            bad.url = urls[nextIdx]
+            bad.resp = new Response()
+            bad.resp.error = "curl_easy_init 失败"
+            out.add(bad)
+        } else {
+            jobs.add(j0)
+            alive++
+        }
+        nextIdx++
+    }
+    // 主循环：驱动 → 收完成消息 → 立刻补入新请求（保持满并发）。
+    // 终止性由每条请求的 TIMEOUT_MS 保证（外面还有 guard 兜底）。
+    int guard = 0
+    while alive > 0 and guard < 1000000 {
+        guard++
+        core.multiPerform(multi, runningP)
+        for 0:100000 to _ {
+            Ptr[u8] msg = core.multiInfoRead(multi, msgsP)
+            if msg == null { break }
+            if _msgKind(msg) != 1 { continue }   // 只认 CURLMSG_DONE
+            int jobIdx = _findJob(jobs, _msgEasy(msg))
+            if jobIdx < 0 { continue }
+            _MultiJob j = jobs[jobIdx]
+            int res = _msgResult(msg)
+            core.multiRemove(multi, j.handle)
+            out.add(_finishJob(j, res))
+            _freeJob(j)
+            jobs.remove(jobIdx)
+            alive--
+            if nextIdx < n {
+                _MultiJob nj = _startJob(multi, nextIdx, urls[nextIdx], userAgent, proxy, timeoutMs)
+                if nj.handle == null {
+                    BatchResult bad = new BatchResult()
+                    bad.index = nextIdx
+                    bad.url = urls[nextIdx]
+                    bad.resp = new Response()
+                    bad.resp.error = "curl_easy_init 失败"
+                    out.add(bad)
+                } else {
+                    jobs.add(nj)
+                    alive++
+                }
+                nextIdx++
+            }
+        }
+        if alive == 0 { break }
+        core.multiWait(multi, 200)
+    }
+    // 兜底：guard 用尽时把还在飞的收掉（否则句柄与回调泄漏）
+    for jobs.len() to k {
+        _MultiJob j = jobs[k]
+        core.multiRemove(multi, j.handle)
+        BatchResult bad = new BatchResult()
+        bad.index = j.index
+        bad.url = j.url
+        bad.resp = new Response()
+        bad.resp.error = "批抓未完成（内部保护退出）"
+        out.add(bad)
+        _freeJob(j)
+    }
+    core.multiCleanup(multi)
+    ffi.free(runningP)
+    ffi.free(msgsP)
+    return _byIndex(out)
+}
+
+// 按输入下标排序（完成顺序 ≠ 输入顺序），插入排序即可（批大小通常几十到几百）
+func _byIndex(Array[BatchResult] src): Array[BatchResult] {
+    Array[BatchResult] out = []
+    for src.len() to i {
+        BatchResult cur = src[i]
+        int pos = out.len()
+        for 0:out.len()-1 to k {
+            if out[k].index > cur.index {
+                pos = k
+                break
+            }
+        }
+        out.insert(pos, cur)
+    }
+    return out
+}
+
+// ==================== Session 会话 ====================
+// 仿 requests.Session：复用一个 HttpClient 实例，
+// 跨多个请求保持 cookie / 连接 / 认证等状态。
+
+export struct Session {
+    HttpClient c        // 复用的客户端（保持 cookie/连接状态）
+    Dict headers        // 持久化默认请求头（键值对）
+    ProxyPool? pool = null   // 挂了代理池 ⇒ 每次请求自动轮换（见 sessionSetProxyPool）
+    string last_proxy = ""      // 最近一次请求实际用的代理（供 sessionReport* 上报）
+    bool pool_exhausted = false // 最近一次取代理时池子全在冷却 ⇒ 调用方据此退避/直连
+}
+
+// 创建会话
+export func createSession(): Session {
+    Session s = new Session()
+    s.c = createClient()
+    return s
+}
+
+// 关闭会话（释放底层句柄）
+export func sessionClose(Session s) {
+    if s.c.ok {
+        s.c.close()
+    }
+}
+
+// 给会话挂代理池：之后**每个** sessionXxx 请求都会自动换一个代理。
+// 轮换点就在 _sessionPrepare（所有 sessionXxx 的第一句）——单一落点，不会漏。
+export func sessionSetProxyPool(Session s, ProxyPool pool) {
+    s.pool = pool
+}
+
+// 上报本次请求结果：ok=false 计入该代理的失败数（连续失败达阈值自动冷却）
+export func sessionReportResult(Session s, bool ok) {
+    if s.pool == null { return }
+    if s.last_proxy == "" { return }
+    if ok {
+        s.pool.reportOk(s.last_proxy)
+    } else {
+        s.pool.reportFail(s.last_proxy)
+    }
+}
+
+// 主动冷却刚用过的代理（服务端明确 403/429 时用，比等连续失败反应快）
+export func sessionCoolDownProxy(Session s, int ms) {
+    if s.pool == null { return }
+    if s.last_proxy == "" { return }
+    s.pool.coolDown(s.last_proxy, ms)
+}
+
+// 每个 sessionXxx 请求前的统一准备：**代理轮换 + 持久化 headers**。
+// ⚠ 名字从 _sessionApplyHeaders 改过来就是因为它不只应用 headers 了；
+//   保持"所有 sessionXxx 都先调它"这个不变式，代理轮换才不会漏掉某个动词。
+func _sessionPrepare(Session s) {
+    // ① 代理轮换：取下一个可用代理。池子空/全在冷却 ⇒ 保持现状并把标志立起来，
+    //    **不**在这里偷偷直连（那会暴露真实 IP，比失败更糟）。
+    if s.pool != null and s.pool.size() > 0 {
+        string p = s.pool.next()
+        if p != "" {
+            s.c.setProxy(p)
+            s.last_proxy = p
+            s.pool_exhausted = false
+        } else {
+            s.pool_exhausted = true
+        }
+    }
+    // ② 持久化默认 headers
+    var keys = s.headers.keys()
+    if keys.len() == 0 {
+        return
+    }
+    Array[string] hdrs = []
+    for keys to k {
+        var v = s.headers[k]
+        if v is string {
+            hdrs.add(k + ": " + v)
+        }
+    }
+    s.c.replaceHeaders(hdrs)
+}
+
+// 会话 GET
+export func sessionGet(Session s, string url): Response {
+    _sessionPrepare(s)
+    return s.c.get(url)
+}
+
+// 会话 POST
+export func sessionPost(Session s, string url, string body): Response {
+    _sessionPrepare(s)
+    return s.c.post(url, body)
+}
+
+// 会话 POST JSON
+export func sessionPostJson(Session s, string url, string json): Response {
+    _sessionPrepare(s)
+    return s.c.postJson(url, json)
+}
+
+// 会话 PUT
+export func sessionPut(Session s, string url, string body): Response {
+    _sessionPrepare(s)
+    return s.c.put(url, body)
+}
+
+// 会话 DELETE
+export func sessionDel(Session s, string url): Response {
+    _sessionPrepare(s)
+    return s.c.del(url)
+}
+
+// 会话 PATCH
+export func sessionPatch(Session s, string url, string body): Response {
+    _sessionPrepare(s)
+    return s.c.patch(url, body)
+}
+
+// 会话 HEAD
+export func sessionHead(Session s, string url): Response {
+    _sessionPrepare(s)
+    return s.c.head(url)
+}
+
+// 会话 POST multipart/form-data（保持 cookie / 连接复用）
+export func sessionPostMultipart(Session s, string url, Array[MimeField] parts): Response {
+    _sessionPrepare(s)
+    return s.c.postMultipart(url, parts)
+}
+
+// 设置持久化默认请求头（会持续应用到后续请求）
+export func sessionSetHeader(Session s, string name, string value) {
+    s.headers[name] = value
+}
+
+// 设置会话 Cookie
+export func sessionSetCookie(Session s, string cookie) {
+    s.c.setCookie(cookie)
+}
+
+// 设置会话认证
+export func sessionSetCredentials(Session s, string user, string pass) {
+    s.c.setCredentials(user, pass)
+}
+
+// 设置会话超时（毫秒）
+export func sessionSetTimeout(Session s, int ms) {
+    s.c.setTimeout(ms)
+}
+
+// 设置会话代理
+export func sessionSetProxy(Session s, string proxy) {
+    s.c.setProxy(proxy)
+}
+
+// 从 cookie 文件加载会话 cookie（下次请求时生效）
+// 注意：必须设置 COOKIEFILE 才会启用 libcurl 的 cookie 引擎
+export func sessionLoadCookies(Session s, string cookieFile): int {
+    return s.c.setCookieFile(cookieFile)
+}
+
+// 把会话 cookie 保存到文件（需同时设置 COOKIEFILE + COOKIEJAR，
+// 调用 sessionClose 后写入；下次重建 session 可恢复）
+export func sessionSaveCookies(Session s, string cookieFile): int {
+    int r1 = s.c.setCookieFile(cookieFile)
+    if r1 != 0 {
+        return r1
+    }
+    return s.c.setCookieJar(cookieFile)
+}
+
+// ==================== 便捷函数 ====================
+
+// GET 请求（便捷接口，自动创建/销毁客户端）
+export func get(string url): Response {
+    HttpClient c = createClient()
+    Response resp = c.get(url)
+    c.close()
+    return resp
+}
+
+// POST 请求
+export func post(string url, string body): Response {
+    HttpClient c = createClient()
+    Response resp = c.post(url, body)
+    c.close()
+    return resp
+}
+
+// POST JSON 请求
+export func postJson(string url, string json): Response {
+    HttpClient c = createClient()
+    Response resp = c.postJson(url, json)
+    c.close()
+    return resp
+}
+
+// POST JSON（自动把 Dict 序列化为 JSON body，仿 requests.post(json=...))
+export func postJSON(string url, Dict data): Response {
+    string json = jsons.encode(data)
+    HttpClient c = createClient()
+    Response resp = c.postJson(url, json)
+    c.close()
+    return resp
+}
+
+// Session POST JSON（自动序列化 Dict）
+export func sessionPostJSON(Session s, string url, Dict data): Response {
+    string json = jsons.encode(data)
+    _sessionPrepare(s)
+    return s.c.postJson(url, json)
+}
+
+// PUT 请求
+export func put(string url, string body): Response {
+    HttpClient c = createClient()
+    Response resp = c.put(url, body)
+    c.close()
+    return resp
+}
+
+// PATCH 请求
+export func patch(string url, string body): Response {
+    HttpClient c = createClient()
+    Response resp = c.patch(url, body)
+    c.close()
+    return resp
+}
+
+// DELETE 请求
+export func del(string url): Response {
+    HttpClient c = createClient()
+    Response resp = c.del(url)
+    c.close()
+    return resp
+}
+
+// ==================== multipart/form-data 便捷函数 ====================
+
+// POST multipart/form-data（文件上传）
+export func postMultipart(string url, Array[MimeField] parts): Response {
+    HttpClient c = createClient()
+    Response resp = c.postMultipart(url, parts)
+    c.close()
+    return resp
+}
+
+// PUT multipart/form-data
+export func putMultipart(string url, Array[MimeField] parts): Response {
+    HttpClient c = createClient()
+    Response resp = c.putMultipart(url, parts)
+    c.close()
+    return resp
+}
+
+// ==================== 表单/查询编码 ====================
+
+// 将字典编码为 URL 表单格式
+// 例: {name: "张三", age: 25} -> "name=%E5%BC%A0%E4%B8%89&age=25"
+export func formEncode(Dict data): string {
+    string result = ""
+    bool first = true
+    for data to key, value {
+        if not first { result = result + "&" }
+        first = false
+        result = result + urlEncode(_str(key)) + "=" + urlEncode(_str(value))
+    }
+    return result
+}
+
+// 将字典编码为 URL 查询参数
+// 例: {page: 1, size: 10} -> "?page=1&size=10"
+// 如果字典为空，返回空字符串（不带 ?）
+export func buildQuery(Dict params): string {
+    string encoded = formEncode(params)
+    if encoded == "" { return "" }
+    return "?" + encoded
+}
+
+// GET 请求（带查询参数）
+// 自动将 params 字典编码为 query string 拼接到 url
+export func getWithParams(string url, Dict params): Response {
+    string query = buildQuery(params)
+    return get(url + query)
+}
+
+// POST 表单请求（application/x-www-form-urlencoded）
+// 自动将 data 字典编码为表单格式
+export func postForm(string url, Dict data): Response {
+    string body = formEncode(data)
+    HttpClient c = createClient()
+    Ptr[u8] slist = null
+    slist = core.slistAppend(slist, "Content-Type: application/x-www-form-urlencoded")
+    core.setopt_ptr(c.getHandle(), Opt.HTTPHEADER, slist)
+    Response resp = c.post(url, body)
+    if slist != null { core.slistFreeAll(slist) }
+    c.close()
+    return resp
+}
+
+// URL 编码
+export func urlEncode(string url): string {
+    Ptr[u8] handle = core.easyInit()
+    if handle == null { return url }
+    string result = core.escape(handle, url)
+    core.easyCleanup(handle)
+    return result
+}
+
+// URL 解码
+export func urlDecode(string url): string {
+    Ptr[u8] handle = core.easyInit()
+    if handle == null { return url }
+    string result = core.unescape(handle, url)
+    core.easyCleanup(handle)
+    return result
+}
+
+// 获取 libcurl 版本
+export func version(): string { return core.version() }
+
+// 全局初始化
+export func globalInit(int flags = 3): int { return core.globalInit(flags) }
+
+// 全局清理
+export func globalCleanup() { core.globalCleanup() }

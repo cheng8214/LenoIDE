@@ -1,0 +1,1043 @@
+// sdl_card.leno — 卡片控件（图片 + 标题 + 副标题 + 角标 + **可挂子控件的内容区**）
+//
+// 为什么需要它（框架缺口 ✓，2026-10-13）：
+//   「图 + 文」的小单元此前只能用 Panel 拼 —— **拼不出来** ✗：
+//   Panel 的子控件走**窗口绝对坐标**，而 `Panel.set_pos()` 只挪自己（见 sdl_panel.leno）⇒
+//   一旦被 GridLayout / ScrollView 摆位（它们只会 `set_pos` 卡片本身），
+//   卡片里的图片与文字**原地不动** ⇒ 全糊在一起 ✗。
+//   ⇒ 卡片这种"整体移动的最小单元"只能自己实现 Widget（本控件就是它 ✓）
+//
+// 用法：
+//   var card = SDL3.createCard({w:180, h:310, image_path: path,
+//       title: "暗夜追凶", subtitle: "2024 / 悬疑", badge: "8.7", badge_pos: 0})
+//   grid.add(card, {align: 3})                 // 网格里撑满格子
+//   card.on_click(func() { openDetail() })
+//
+//   // 容器化（v2 ✓）：图片下方挂一行自己的控件（按钮/进度/开关都行）
+//   var bar = SDL3.createHBox({pad_x:0, pad_y:0, spacing:6})
+//   bar.add(SDL3.createButton({text:"播放", w:56, h:24}), {basis:56, align:1})
+//   card.set_content(bar)
+//   card.set_selected(true)
+//
+// 设计文档：`LenoDocsSrc/site/LenoSDL3_Card卡片控件设计文档.html`（尺寸模型 / 状态优先级 / 裁剪预算都在那）
+//
+// 四条不变式（改本文件时必须守住）：
+//   ① 图片永不挤掉文字与内容区（见 layout() 的 maxIH ✓）
+//   ② **整卡每帧 0 次 pushClipRect、0 次 malloc**（图片溢出一律靠**源矩形裁切**解决 ✓；
+//      这正是"裁剪过多会闪"那条记录（LenoDocsSrc/site/LenoSDL3_裁剪过多导致闪烁排查记录.html）的正解 ✓）
+//   ③ `hover_lift` 只影响绘制，不改 x/y（hit-test 与布局容器的 set_pos 都不能被污染 ✓）
+//   ④ **圆角图片（`image_radius>0`）每帧 0 次离屏合成** —— 必须走 `rrTex` 缓存 ✓
+//      （现合成的代价是"关裁剪 + 切 render target + `SDL_RenderClear` + 贴回" ✗；
+//        每帧每卡一次 = 每帧 22 次 Clear ⇒ 真机实测**卡片闪烁** ✓，见上面的排查记录 §7.1 ✓
+//        换图/变尺寸/换半径/换着色才重建 ⇒ 稳态每帧只是贴一张普通纹理 ✓）
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import maths          // 像素取整统一走 maths.roundi（2026-11-01）
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import "sdl_font.leno" as fnt; use fnt.Font
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_core.leno" as core; use core.(SystemCursor, SDL_Rect, SDL_FRect, sdl3)
+import "sdl_widget.leno" as wgt; use wgt.(Widget, Tickable, HitTest, Visible)
+import "sdl_layout.leno" as lay    // 内容控件的窗口句柄下发（passWindowHandle ✓）
+import "sdl_image.leno" as img
+import "sdl_tooltip.leno" as tip
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+use theme.Color
+import "sdl_menu.leno" as menu; use menu.MenuBar   // 右键上下文菜单（菜单本体共用 sdl_menu ✓）
+import strings
+import "sdl_animator.leno" as ani; use ani.Tween   // hover 抬起/底色渐变（与 Tab/ComboBox 共用 ✓）
+
+
+// 角标规格（多角标 ✓）：opts 里用 Dict 描述，进控件时**只转一次**成结构体（不是每帧转 ✗）
+//   键与主角标 opts 同名同义：`text` / `pos`(0 右上 1 左上 2 左下 3 右下) / `size` / `bg` / `color` / `icon`
+//   不传的键 ⇒ 回落到主角标的对应值（`badge_size` / `badge_bg` / `badge_color`）✓
+struct BadgeSpec {
+    string text = ""
+    int pos = 0
+    float size = 0.0            // 0 = 用主角标字号
+    Color bg = 0                // 0 = 用主角标底色
+    Color color = 0             // 0 = 用主角标文字色
+    string icon = ""
+    Ptr[u8]? tex                // 图标纹理（懒加载 ✓）
+    string loaded = ""
+    Font? f                     // 字号字体（按 spec 各自缓存 ✓ —— 多角标可以各用各的字号）
+    float fSize = 0.0           // 上面那个字体对应的字号
+}
+
+export struct Card impl Widget, HitTest, Themeable, Tickable, Visible {
+    // ★ 2026-11-27：转发每帧推进给内容控件（卡片里可能放表格/列表）
+    func tick(float dt): bool {
+        var c = _content
+        if c is Tickable => tk { return tk.tick(dt) }
+        return false
+    }
+
+    // ==================== 关联常量 ====================
+    const MODE_ASPECT_FIT  = 0   // 保持比例，完整显示（可能留边）
+    const MODE_STRETCH     = 1   // 拉伸填满
+    const MODE_ASPECT_FILL = 2   // 覆盖填满（源矩形裁切；海报墙默认 ✓）
+
+    const BADGE_RT = 0           // 角标位置：右上 / 左上 / 左下 / 右下
+    const BADGE_LT = 1
+    const BADGE_LB = 2
+    const BADGE_RB = 3
+
+    const ALIGN_LEFT   = 0       // 文本对齐（与 Label 同名同值 ✓）
+    const ALIGN_CENTER = 1
+    const ALIGN_RIGHT  = 2
+
+    // ==================== 位置尺寸 ====================
+    float x = 0.0, y = 0.0
+    float _w = 180.0, _h = 310.0
+    bool autoH = false           // true ⇒ get_h() 由内容反算（图片+文字+内容区 ✓）
+
+    // ==================== 内容 ====================
+    string title = ""
+    string subtitle = ""
+    string badge = ""             // 角标文字（空 = 不画；评分/时长/新片都放这 ✓）
+
+    // ==================== 图片 ====================
+    pri string imagePath = ""
+    pri Ptr[u8]? tex                  // 图片纹理（懒加载）
+    pri bool ownTex = true            // false = 别人共享给我的纹理 ⇒ dispose 不释放 ✓
+    pri string loadedPath = ""        // 已加载的路径（避免重复加载/失败重试 ✓）
+    pri float natW = 0.0, natH = 0.0  // 图片原始尺寸（算裁切/缩放用 ✓）
+    pri int imgMode = MODE_ASPECT_FILL
+    pri float imgH = 0.0              // 图片区高度（0 = 按 imgAspect 算 ✓）
+    pri float imgAspect = 1.45        // 图片区高/宽（1.45 ≈ 2:3 竖版海报 ✓）
+    pri Color tint = -1               // 图片着色（-1 = 不着色）
+    pri Color imgBg = 0               // 图片区底色（留边/加载失败时露出 ✓）
+    pri float pad = 0.0               // 图片区与卡片边的内边距
+    pri float imgRadius = 0.0         // 图片**自身**圆角（0 = 方角；>0 走「图 × 圆角蒙版」合成 ✓）
+    // ★ 2026-10-13：圆角图片的**合成缓存**（`image_radius>0` 时才用 ✓）
+    //   为什么必须缓存：合成一次 = 关裁剪 + 切 render target + `SDL_RenderClear` + 贴回 ✗
+    //     ⇒ 不缓存就是"**每帧每卡一次**"（海报墙 22 张卡 ⇒ 每帧 22 次 ✗；而窗口层自己的注释写着
+    //       D3D 后端上 `SDL_RenderClear` 会出现「短暂黑闪」⇒ 鼠标一动就整帧重绘、**卡片在闪** ✓）
+    //     ⇒ 缓存之后：稳态**每帧只贴一张普通纹理**（0 次切 target、0 次 Clear ✓）
+    //   命中判据（任一变化才重建 ✓）：源纹理 / 裁切源矩形 / 目标尺寸 / 半径 / 着色
+    //   持有与释放：本卡自建自销（`drop_rr` ✓；`clear_tex`/`dispose` 会连带清掉 ✓）
+    pri Ptr[u8]? rrTex = null         // 合成结果（缓存 ✓）
+    pri Ptr[u8]? rrKeySrc = null      // 缓存对应的**源纹理**（换图即失效 ✓）
+    pri int rrKeyTint = -2            // 缓存对应的着色（-1 = 不着色 ✓）
+    pri float rkW = 0.0, rkH = 0.0, rkR = 0.0
+    pri float rkSX = 0.0, rkSY = 0.0, rkSW = 0.0, rkSH = 0.0
+    pri bool rrOff = false            // 环境不支持（软件渲染器）⇒ 永久回落方角，不再每帧重试 ✗
+    // 源/目标矩形：**分配一次、每帧复用** ⇒ 每帧零 malloc（不变式 ② ✓）
+    //   ⚠ 纹理绘制必须用 **SDL_FRect**（`SDL_RenderTexture` 的 src/dst 是浮点矩形 ✓）：
+    //     v2 首版拿 SDL_Rect（i32）传进去 ⇒ 字节被当成浮点解释 ⇒ 图片整片画不出来 ✗（实测抓到 ✓）
+    //     而 `pushClipRect` 要的是 **SDL_Rect**（`SDL_SetRenderClipRect` 是整型 ✓）⇒ 两者分开存 ✓
+    pri SDL_FRect? srectF
+    pri SDL_FRect? drectF
+    pri SDL_Rect? crect
+
+    // ==================== 文本 ====================
+    pri float titleSize = 14.0
+    pri float subSize = 12.0
+    pri bool titleBold = true
+    pri int txtAlign = ALIGN_LEFT
+    pri float titleLineH = 0.0, subLineH = 0.0    // 行高缓存（脏了才重量 ⇒ 每帧 0 次测量 ✓）
+    pri bool metricsDirty = true
+    // 省略号缓存 **两槽**（标题/副标题各一）：v1 单槽会让两者每帧互相踢缓存 ✗
+    pri string ck0 = "\x01"; pri float cm0 = -1.0; pri string co0 = ""
+    pri string ck1 = "\x01"; pri float cm1 = -1.0; pri string co1 = ""
+
+    // ==================== 角标（支持多个 ✓）====================
+    pri float badgeSize = 12.0
+    pri int badgePos = BADGE_RT
+    pri string badgeIcon = ""         // 可选小图标（白色形状 + tint ✓）
+    pri Ptr[u8]? badgeTex
+    pri string badgeLoaded = ""
+    pri Array[BadgeSpec] badges = []  // 规格表：`badge` 是第 0 个，`badges` 追加其后（同角标自动错位 ✓）
+
+    // ==================== 内容区（容器化 ✓）====================
+    pri Widget? _content
+    pri float contentH = 0.0          // 内容区高度（0 = 占满剩余 ✓）
+    pri float contentPad = 8.0        // 内容区与卡片边的内边距
+    pri Color contentBg = 0           // 内容区底色（0 = 不画 ✓）
+    pri bool contentClip = false      // 是否裁剪内容区（**默认关**：裁一次 = 一次 flush ✓）
+    pri bool clickThrough = false     // true ⇒ 内容区内的点击也触发整卡 on_click
+    pri float gap = 7.0               // 图片 ↔ 文字 ↔ 内容区 的间距
+
+    // ==================== 右键上下文菜单（2026-10-13 补 ✓ 框架缺口）====================
+    //   为什么补：`Card` 原来**只有 on_click** ✗ —— 而"媒体库/商品墙/文件卡片"最常用的
+    //   「右键 → 播放 / 收藏 / 详情 / 复制片名」根本挂不上（此前只有 Table / TreeView / ListBox 有 ✓）。
+    //   实现照 `sdl_table.leno` / `sdl_listbox.leno` 那套**原样搬**（同一范式，三处同名同义 ✓）：
+    //     · 菜单本体共用 `sdl_menu.leno`（弹出 / 命中 / 关闭 / 边界夹紧都由它管 ✓）
+    //     · 绘制由窗口第二遍 `menu.renderContextMenus` 按窗口隔离统一画 ✓
+    //     · 窗口尺寸：菜单自己按句柄查（见 `sdl_menu.clampRect`）⇒ 卡片嵌在网格里也不用额外下发 ✓
+    //   ⚠ 用起来跟 ListBox 一样：`addContextItem({label,id})` + `on_context_select(func(id){…})` ✓
+    pri MenuBar? ctxMenu
+    pri int ctxMenuH = -1                 // 菜单句柄（-1 = 还没建）
+    pri bool ctxMenuEnabled = true
+    pri func(string):void onCtxSelect
+    pri func():void onCtxWillOpen
+    pri Ptr[u8]? ctxHwnd                   // 所属窗口句柄（句柄先到、菜单后建 ⇒ 得先存着 ✓）
+
+    // 懒建（**只建一次** ⇒ 必须判空：`set()` 可以被反复调用 —— 详情页的大海报就反复 set ✗，
+    //   不判空的话每 set 一次就往全局注册表塞一个菜单 ✗）
+    //   ⚠ 不在 `set()` 里建：22 张卡各留一个没人用的 MenuBar 是纯浪费 ⇒ 只在**真要用**时建
+    //     （`addContextItem` / 右键）✓ 句柄若已先到，这里补下发给它 ✓
+    pri func ensure_ctx_menu() {
+        if ctxMenu == null {
+            ctxMenu = menu.createMenuBar({})
+            ctxMenuH = ctxMenu.addContextMenu("card_ctx")
+            ctxMenu.on_select(func(string m, string id) { if onCtxSelect != null { onCtxSelect(id) } })
+            menu.registerContextMenu(ctxMenu)
+        }
+        if ctxHwnd != null { ctxMenu.setWindowHandle(ctxHwnd) }
+    }
+
+    // ==================== 状态 ====================
+    pri bool selected = false
+    // ⚠ 标量字段必须显式初值（否则默认 null，参与运算会直接报错 —— 见编译器 W017 ✓）
+    pri Color selectedColor = 0
+    pri Color bdrSelColor = 0
+    pri Color bgColor = 0
+    pri Color hovColor = 0
+    pri Color prColor = 0             // 0 = 自动（hover 再暗一档 ✓）
+    pri Color bdrColor = 0
+    pri Color titleColor = 0
+    pri Color subColor = 0
+    pri Color badgeBg = 0
+    pri Color badgeColor = 0
+    pri float radius = 10.0
+    pri bool showBorder = false
+    // 纯容器模式（2026-10-28）：不排图、不排标题/副标题，**整个内边距内区域就是内容区** ✓
+    //   为什么要它：主流框架（Flutter Material `Card` / Compose `Card` / Ant Design `Card`）
+    //   里的卡都是"表面 + 内容随便放"，而本控件原来把"图 + 标题 + 副标题"写死在布局里
+    //   ⇒ 稍复杂的设计（图上叠按钮、三行文字、标题在图上）就只能绕开控件手搭 ✗
+    //   `bare: true` 时本控件只提供：圆角背景 / hover 抬起 / 点击 / 右键菜单 / 角标 / 裁剪 ✓
+    pri bool bare = false
+    pri int cursor = SystemCursor.POINTER
+    pri float hoverLift = 0.0         // 悬停时**视觉**上移像素（不改 x/y ✓）
+    // ★ 2026-11-27：hover 抬起/底色**渐变**（0..1，约 150ms）——
+    //   以前 `hover` 一变就瞬移 `hoverLift` 像素、底色也瞬换 ⇒ 鼠标扫过一排卡片时"啪啪"跳 ✗
+    pri Tween hoverA
+    pri func():void onClick
+    bool hover = false
+    pri bool pressed = false
+    pri bool wasHover = false
+    bool enabled = true, visible = true, _loaded = false
+    string tipText = ""               // 悬停提示（字段不能叫 `tip` —— 本文件已把 tip 用作模块别名 ✓）
+    pri Font? fTitle
+    pri Font? fSub
+    pri Font? fBadge
+    pri Ptr[u8]? hwnd                 // 所属窗口句柄（下发给内容控件用 ✓）
+
+    // 布局结果缓存：`layout()` 每帧填一次，`process`/`render` 共用（零分配、不重复算 ✓）
+    pri float _ix = 0.0, _iy = 0.0, _iw = 0.0, _ih = 0.0   // 图片区
+    pri float _ty = 0.0                                     // 文字块起始 y
+    pri float _cx = 0.0, _cy = 0.0, _cw = 0.0, _ch = 0.0   // 内容区
+
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        bgColor = th.bgAlt
+        hovColor = theme.brighten(th.bgAlt, 14)
+        bdrColor = th.border
+        titleColor = th.txt
+        subColor = th.txtDim
+        selectedColor = th.bgSel
+        bdrSelColor = th.accent
+        badgeBg = #000000B0              // 半透明底 ⇒ 压在图上也看得清 ✓
+        badgeColor = #F5C451FF            // 金色分数 ✓
+        x = opts.get("x", 0)
+        y = opts.get("y", 0)
+        _w = opts.get("w", 180)
+        _h = opts.get("h", 310)
+        autoH = opts.get("auto_h", false)
+        // 纯容器模式：只有圆角背景/hover/点击/菜单/角标，内部完全交给 set_content（见字段注释 ✓）
+        bare = opts.get("bare", false)
+        title = opts.get("title", "")
+        subtitle = opts.get("subtitle", "")
+        badge = opts.get("badge", "")
+        imagePath = opts.get("image_path", "")
+        imgMode = opts.get("image_mode", MODE_ASPECT_FILL)
+        imgH = opts.get("image_h", 0.0)
+        imgAspect = opts.get("image_aspect", 1.45)
+        radius = opts.get("radius", 10.0)
+        pad = opts.get("pad", 0.0)
+        imgRadius = opts.get("image_radius", 0.0)
+        gap = opts.get("gap", 7.0)
+        titleSize = opts.get("title_size", 14.0)
+        subSize = opts.get("subtitle_size", 12.0)
+        titleBold = opts.get("title_bold", true)
+        txtAlign = opts.get("text_align", ALIGN_LEFT)
+        badgeSize = opts.get("badge_size", 12.0)
+        badgePos = opts.get("badge_pos", BADGE_RT)
+        badgeIcon = opts.get("badge_icon", "")
+        contentH = opts.get("content_h", 0.0)
+        contentPad = opts.get("content_pad", 8.0)
+        contentClip = opts.get("content_clip", false)
+        clickThrough = opts.get("content_click_through", false)
+        selected = opts.get("selected", false)
+        hoverLift = opts.get("hover_lift", 0.0)
+        if opts.get("bg_color") is Color => t { bgColor = t }
+        if opts.get("hover_color") is Color => t { hovColor = t }
+        if opts.get("pressed_color") is Color => t { prColor = t }
+        if opts.get("border_color") is Color => t { bdrColor = t }
+        if opts.get("border_selected_color") is Color => t { bdrSelColor = t }
+        if opts.get("sel_color") is Color => t { selectedColor = t }
+        if opts.get("text_color") is Color => t { titleColor = t }
+        if opts.get("subtitle_color") is Color => t { subColor = t }
+        if opts.get("badge_bg") is Color => t { badgeBg = t }
+        if opts.get("badge_color") is Color => t { badgeColor = t }
+        if opts.get("image_tint") is Color => t { tint = t }
+        if opts.get("image_bg") is Color => t { imgBg = t }
+        if opts.get("content_bg") is Color => t { contentBg = t }
+        showBorder = opts.get("border", false)
+        cursor = opts.get("cursor", SystemCursor.POINTER)
+        enabled = opts.get("enabled", true)
+        visible = opts.get("visible", true)
+        tipText = opts.get("tip", "")
+        clear_tex()                  // ★ A2：二次 set = 换卡 ⇒ 旧纹理**当场释放**（v1 漏过 ✓）
+        clear_badges()               // 角标规格表重建（含图标纹理释放 ✓）
+        // 多角标：`badge` 是第 0 个（主角标），`badges` 追加其后 ✓
+        if badge != "" or badgeIcon != "" {
+            // ★ 2026-10-13 **M11 已修** ⇒ 原来"不能写 `new BadgeSpec(text = badge, …)`"这条**不再成立** ✓
+            //   真因是**方法体改写器的 switch 白名单漏了 `AST_STRUCT_INIT`** ⇒ `new X(键=值)` 的**值**
+            //   整段被 `default:` 静默跳过 ⇒ 值里的裸字段名没被改写成 `self.字段` ⇒ 报"未定义变量" ✗。
+            //   现在**直接写裸名就行** ✓（`var b = new BadgeSpec(text = badge, …)` ✓）。
+            //   ⚠ 它**从来不是**"self 被切成 X"：X 有同名字段时也照样响亮报错、不会静默取值 ✓
+            //   （6 条边界 + 真因见 LenoDocsSrc/site/语言摩擦与隐式契约清单.html 的 M11 ✓）
+            //   ↓ 下面这段"先 new 再逐字段赋值"**保留无妨**（等价写法），但**不再是必须的** ✓
+            BadgeSpec b0 = new BadgeSpec()
+            b0.text = badge
+            b0.pos = badgePos
+            b0.size = badgeSize
+            b0.bg = badgeBg
+            b0.color = badgeColor
+            b0.icon = badgeIcon
+            badges.add(b0)
+        }
+        var bs = opts.get("badges")
+        if bs is Array[Dict] {
+            for 0 : bs.len() - 1 to i {
+                BadgeSpec sp = parse_badge(bs[i])
+                badges.add(sp)
+            }
+        }
+        metricsDirty = true
+        ck0 = "\x01"; ck1 = "\x01"
+        _loaded = true
+    }
+
+    // Dict → BadgeSpec（未给的键回落到主角标值 ✓）
+    //   ⚠ `is Color => 绑定` 是**语句**形式，不能塞进表达式里当三元用 ✗ ⇒ 先给默认再逐项覆盖 ✓
+    pri func parse_badge(Dict o): BadgeSpec {
+        BadgeSpec s = new BadgeSpec()
+        s.text = o.get("text", "")
+        s.pos = o.get("pos", badgePos)
+        s.size = o.get("size", badgeSize)
+        s.icon = o.get("icon", "")
+        s.bg = badgeBg
+        s.color = badgeColor
+        if o.get("bg") is Color => c { s.bg = c }
+        if o.get("color") is Color => c2 { s.color = c2 }
+        return s
+    }
+
+    // ==================== 纹理所有权 ====================
+    pri func clear_tex() {
+        if tex != null and ownTex { core.lib().SDL_DestroyTexture(tex) }
+        tex = null; ownTex = true        // 下次 set_image 又是自己的 ✓
+        loadedPath = ""
+        natW = 0.0; natH = 0.0
+        drop_rr()                        // ★ 换图 ⇒ 圆角合成缓存**必须一起作废** ✗（否则贴的是旧图 ✓）
+    }
+
+    // ★ 2026-10-13：释放**圆角合成缓存**（换图 / 半径变 / 尺寸变重建前 / dispose ✓）
+    //   ⚠ 不能"重建时直接覆盖指针"：旧纹理不释放就是**泄漏** ✗（一张 299×210 ≈ 250KB ✓）
+    pri func drop_rr() {
+        if rrTex != null { core.lib().SDL_DestroyTexture(rrTex) }
+        rrTex = null; rrKeySrc = null; rrKeyTint = -2
+        rkW = 0.0; rkH = 0.0; rkR = 0.0
+        rkSX = 0.0; rkSY = 0.0; rkSW = 0.0; rkSH = 0.0
+    }
+
+    // ==================== 设置方法 ====================
+    func set_title(string t) { title = t; metricsDirty = true; ck0 = "\x01" }
+    func set_subtitle(string t) { subtitle = t; metricsDirty = true; ck1 = "\x01" }
+    func set_badge(string b) {
+        badge = b
+        if badges.len() == 0 {
+            if b != "" {
+                BadgeSpec s = new BadgeSpec()
+                s.text = b
+                s.pos = badgePos
+                s.size = badgeSize
+                s.bg = badgeBg
+                s.color = badgeColor
+                s.icon = badgeIcon
+                badges.add(s)
+            }
+        } else {
+            badges[0].text = b
+        }
+    }
+    // 追加一个角标（吃与 `badges` 元素同名的键 ✓）；同一角标上多个会自动**沿边错位** ✓
+    func add_badge(Dict o) { badges.add(parse_badge(o)) }
+    func clear_badges() {
+        for 0 : badges.len() - 1 to i {
+            if badges[i].tex != null { core.lib().SDL_DestroyTexture(badges[i].tex) }
+        }
+        badges = []
+        badge = ""
+        if badgeTex != null { core.lib().SDL_DestroyTexture(badgeTex) }; badgeTex = null
+        badgeLoaded = ""
+    }
+    func set_image(string path) {
+        clear_tex()
+        imagePath = path
+    }
+    // 直接挂一张**已有纹理**（多卡共享同一张图 ⇒ 只解码一次 ✓）；
+    //   own=false ⇒ 本卡只借用，`dispose` 不释放它（谁建谁释放 ✓）
+    func set_texture(Ptr[u8] t, bool own) {
+        clear_tex()
+        imagePath = ""
+        tex = t
+        ownTex = own
+        if t != null {            // 借用时不查原图尺寸 ⇒ 退化按图片区拉伸（调用方可用 image_h 控高 ✓）
+            loadedPath = "\x02shared"
+        }
+    }
+    // ==================== 运行时 setter（网格 ⇄ 列表切换这类场景必需 ✓）====================
+    //   凡影响**布局**的都要请求重绘；字号类还要把字体与行高缓存一并失效 ✓
+    func set_image_aspect(float a) { imgAspect = a; core.markFrameRedraw() }
+    func set_image_h(float h) { imgH = h; core.markFrameRedraw() }
+    func set_image_mode(int m) { imgMode = m; core.markFrameRedraw() }
+    func set_image_radius(float r) { if r != imgRadius { drop_rr() }; imgRadius = r; core.markFrameRedraw() }
+    func set_pad(float p) { pad = p; core.markFrameRedraw() }
+    func set_gap(float g) { gap = g; core.markFrameRedraw() }
+    func set_text_align(int a) { txtAlign = a; core.markFrameRedraw() }
+    func set_radius(float r) { radius = r; core.markFrameRedraw() }
+    func set_hover_lift(float v) { hoverLift = v; core.markFrameRedraw() }
+    func set_content_h(float h) { contentH = h; core.markFrameRedraw() }
+    func set_content_pad(float p) { contentPad = p; core.markFrameRedraw() }
+    func set_bg_color(Color c) { bgColor = c; core.markFrameRedraw() }
+    func set_hover_color(Color c) { hovColor = c; core.markFrameRedraw() }
+    func set_selected_color(Color c) { selectedColor = c; core.markFrameRedraw() }
+    func set_border(bool b) { showBorder = b; core.markFrameRedraw() }
+    // 纯容器模式开关（运行时切换）：内部布局不再有图/字，全给 set_content ✓
+    func set_bare(bool b) { if b != bare { bare = b; metricsDirty = true }; core.markFrameRedraw() }
+    func is_bare(): bool { return bare }
+    func set_tip(string t) { tipText = t }
+    func set_auto_h(bool v) { autoH = v }
+    func set_badge_pos(int p) { badgePos = p; if badges.len() > 0 { badges[0].pos = p } }
+    func set_badge_size(float s) { badgeSize = s; release_fonts(); core.markFrameRedraw() }
+    func set_title_size(float s) { titleSize = s; release_fonts(); core.markFrameRedraw() }
+    func set_subtitle_size(float s) { subSize = s; release_fonts(); core.markFrameRedraw() }
+    // 释放三支字体 + 让行高/省略号缓存失效（字号改了必须走这里 ✓）
+    pri func release_fonts() {
+        if fTitle != null and fTitle.ok { fnt.releaseFont(fTitle) }; fTitle = null
+        if fSub != null and fSub.ok { fnt.releaseFont(fSub) }; fSub = null
+        if fBadge != null and fBadge.ok { fnt.releaseFont(fBadge) }; fBadge = null
+        metricsDirty = true
+        ck0 = "\x01"; ck1 = "\x01"
+    }
+
+    func set_enabled(bool e) { enabled = e }
+    func set_visible(bool v) { visible = v }
+    func is_visible(): bool { return visible }
+    func on_click(func():void cb) { onClick = cb }
+
+    // ==================== 状态 ====================
+    func set_selected(bool v) { if selected != v { selected = v; core.markFrameRedraw() } }
+    func is_selected(): bool { return selected }
+    func is_hover(): bool { return hover }
+    // 悬停渐变进度（0 = 完全未悬停、1 = 完全抬起/高亮）—— 自测断言用
+    func get_hover_anim(): float { return hoverA.value() }
+    func is_pressed(): bool { return pressed }
+
+    // ==================== 右键上下文菜单 API（与 ListBox / Table **同名同义** ✓ 应用层照写就熟）====================
+    // 记录所属窗口句柄（菜单要按窗口隔离绘制 ✓ 见 menu.renderContextMenus ✓）
+    //   ⚠ 菜单还没建时**只存字段**、不急着建（见 ensure_ctx_menu 的说明 ✓）
+    func set_window_handle(Ptr[u8] hwnd) { ctxHwnd = hwnd; ctxMenu?.setWindowHandle(hwnd) }
+    func set_window_size(int ww, int hh) { ctxMenu?.setWindowSize(ww, hh) }   // 兜底：菜单自己也会按句柄查 ✓
+    func on_window_resize(int ww, int hh) { set_window_size(ww, hh) }
+    func set_context_menu_enabled(bool en) { ctxMenuEnabled = en }
+    func is_context_menu_enabled(): bool { return ctxMenuEnabled }
+    // 追加一项，返回项在菜单内的索引（可用于挂子菜单 ✓）
+    func addContextItem(Dict opts): int {
+        ensure_ctx_menu()
+        if ctxMenuH < 0 { return -1 }
+        return ctxMenu.addContextItem(ctxMenuH, opts)
+    }
+    func addContextSeparator() {
+        if ctxMenu != null and ctxMenuH >= 0 { ctxMenu.addContextSeparator(ctxMenuH) }
+    }
+    func clearContextItems() {
+        if ctxMenu != null and ctxMenuH >= 0 { ctxMenu.clearContextItems(ctxMenuH) }
+    }
+    func get_context_menu(): MenuBar? { return ctxMenu }
+    func get_context_menu_handle(): int { return ctxMenuH }
+    func is_context_menu_open(): bool { return ctxMenu != null and ctxMenu.isOpen() }
+    // 回调：`id` = 被点菜单项的 id（哪张卡由应用自己的闭包记着 ⇒ 不必回传行号 ✓）
+    func on_context_select(func(string):void cb) { onCtxSelect = cb }
+    // 弹出**之前**调一次 ⇒ 应用层在这里按当前卡重建菜单项（有/无收藏各不同 ✓，ListBox 同款 ✓）
+    func on_context_will_open(func():void cb) { onCtxWillOpen = cb }
+
+    // 在光标处弹出（照 ListBox 的 `open_ctx_menu` ✓）
+    pri func open_ctx_menu(float mx, float my, int keyMod) {
+        ensure_ctx_menu()
+        if onCtxWillOpen != null { onCtxWillOpen() }          // 应用层重建菜单项 ✓
+        if ctxMenu == null or ctxMenuH < 0 { return }
+        if ctxMenu.contextItemCount(ctxMenuH) == 0 { return }  // 一个有效项都没有 ⇒ 不弹（免得留条横线 ✗）
+        ctxMenu.openContext(ctxMenuH, mx, my)
+    }
+
+    // ==================== 容器化（v2 ✓）====================
+    func set_content(Widget c): Widget {
+        _content = c
+        metricsDirty = true
+        if c != null and hwnd != null { lay.passWindowHandle(c, hwnd) }
+        core.markFrameRedraw()
+        return c
+    }
+    func clear_content() { _content = null; metricsDirty = true; core.markFrameRedraw() }
+    func content_widget(): Widget? {
+        var c = _content
+        if c is Widget { return c }
+        return null
+    }
+    // 内容区几何 [x, y, w, h]（**窗口绝对坐标** ✓）：外部做命中测试 / 往内容区锚弹层 / 自测都要用
+    //   （查询用 ⇒ 每次调用重新 layout，保证是当前值 ✓）
+    func content_rect(): Array[float] {
+        layout()
+        Array[float] r = []
+        r.add(_cx); r.add(_cy); r.add(_cw); r.add(_ch)
+        return r
+    }
+    // 窗口句柄下发：记下自己，并转交给内容控件（卡内 Edit 的 IME 定位要用 ✓）
+    func _bind_window(Ptr[u8] h) {
+        hwnd = h
+        var c = _content
+        if c is Widget { lay.passWindowHandle(c, h) }
+    }
+    // 把内容控件摆到内容区（`process` 与 `render` 都调 ⇒ 跟着卡片滚/动 ✓，同 Panel.syncLayoutChild）
+    pri func sync_content() {
+        var c = _content
+        if c is Widget {
+            c.set_pos(_cx, _cy)
+            c.set_size(_cw, _ch)
+        }
+    }
+    pri func in_content(float mx, float my): bool {
+        if _content == null { return false }
+        return mx >= _cx and mx <= _cx + _cw and my >= _cy and my <= _cy + _ch
+    }
+
+    // ==================== 尺寸 / 命中 ====================
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    func get_w(): float { return _w }
+    func get_h(): float {
+        if autoH { return measure_h() }
+        return _h
+    }
+    // 自然高（auto_h / 容器测量用 ✓）：图片 + 文字块 + 内容区 + 内边距
+    func measure_h(): float {
+        // 纯容器：自然高 = 内边距×2 + 内容高（没给 content_h 就用 0，由调用方定卡高 ✓）
+        if bare {
+            float total = contentPad * 2.0
+            if contentH > 0.0 { total = total + contentH }
+            return total
+        }
+        ensure_font()
+        measure_metrics()
+        // 与 layout() 的 textH **同一公式**（这里曾写成三分支链，只有标题没副标题时会算成 0 ✗）
+        float textH = 0.0
+        if title != "" { textH = titleLineH + 2.0 }
+        if subtitle != "" { textH = textH + subLineH }
+        float iw = _w - 2.0 * pad
+        float ih = imgH
+        bool hasImage = imagePath != "" or tex != null
+        if not hasImage { ih = 0.0 }
+        eif ih <= 0.0 { ih = iw * imgAspect }
+        float total = pad + ih + (if ih > 0.0 then gap else 0.0) + textH + pad
+        if contentH > 0.0 { total = total + gap + contentH }
+        else if _content != null { total = total + gap + 24.0 }
+        return total
+    }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { _w = sw; _h = sh }
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + _w and my >= y and my <= y + _h
+    }
+
+    // ==================== 资源 ====================
+    pri func ensure_font() {
+        if fTitle == null or not fTitle.ok {
+            if fTitle != null and fTitle.ok { fnt.releaseFont(fTitle) }
+            // ★ 2026-12-09：申请字体时就带样式，不能拿到共享 Font 再 setStyle，
+            //   否则同路径同字号的菜单/页签也会跟着变粗（用户实测"字体全变样"）✗
+            fTitle = fnt.acquireFontAuto(titleSize, if titleBold then fnt.STYLE_BOLD else 0)
+            metricsDirty = true
+        }
+        if fSub == null or not fSub.ok { fSub = fnt.acquireFontAuto(subSize); metricsDirty = true }
+        if fBadge == null or not fBadge.ok { fBadge = fnt.acquireFontAuto(badgeSize) }
+    }
+    pri func fonts_ok(): bool {
+        return fTitle != null and fTitle.ok and fSub != null and fSub.ok and fBadge != null and fBadge.ok
+    }
+    // 行高缓存：只在脏时量（文本/字号变了才脏 ⇒ 每帧 0 次 measureString ✓）
+    pri func measure_metrics() {
+        if not metricsDirty or not fonts_ok() { return }
+        titleLineH = 0.0; subLineH = 0.0
+        if title != "" { var[float, float](_m0, _m1) = fTitle.measureString("Ag"); titleLineH = _m1 }
+        if subtitle != "" { var[float, float](_m2, _m3) = fSub.measureString("Ag"); subLineH = _m3 }
+        metricsDirty = false
+    }
+    // 懒加载图片纹理（需要有效渲染器）
+    pri func ensure_tex(Renderer r) {
+        if imagePath != "" and tex == null and loadedPath != imagePath {
+            tex = img.loadTexture(r.handle, imagePath)
+            ownTex = true
+            loadedPath = imagePath
+            if tex != null {
+                var[float, float](nw, nh) = r.getTextureSize(tex)
+                natW = nw; natH = nh
+            }
+        }
+        if badgeIcon != "" and badgeTex == null and badgeLoaded != badgeIcon {
+            badgeTex = img.loadTexture(r.handle, badgeIcon)
+            badgeLoaded = badgeIcon
+        }
+        // 多角标图标：每个规格各自懒加载 ✓（结构体是引用语义 ⇒ 写回这张表就行 ✓）
+        for 0 : badges.len() - 1 to i {
+            string ic = badges[i].icon
+            if ic != "" and badges[i].tex == null and badges[i].loaded != ic {
+                badges[i].tex = img.loadTexture(r.handle, ic)
+                badges[i].loaded = ic
+            }
+        }
+    }
+
+    // 超宽时裁到能放下并加省略号（二分找最长可容纳前缀 ✓）
+    pri func meas_w(string t, bool big): float {
+        if big { var[float, float](w0, _a) = fTitle.measureString(t); return w0 }
+        var[float, float](w1, _b) = fSub.measureString(t)
+        return w1
+    }
+    pri func ellipsize(string t, float maxW, bool big): string {
+        if t == "" or maxW <= 8.0 { return t }
+        if meas_w(t, big) <= maxW { return t }
+        int n = strings.len(t)
+        int lo = 1, hi = n, best = 0
+        while lo <= hi {
+            int mid = (lo + hi) / 2
+            string cand = strings.take(t, 0, mid) + "…"
+            if meas_w(cand, big) <= maxW { best = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        if best <= 0 { return "" }
+        return strings.take(t, 0, best) + "…"
+    }
+    // 两槽缓存：标题/副标题各一槽 ⇒ 不会互相踢（A3 的修法 ✓）
+    pri func fit(string t, float maxW, bool big): string {
+        if big {
+            if ck0 == t and cm0 == maxW { return co0 }
+            string o0 = ellipsize(t, maxW, true)
+            ck0 = t; cm0 = maxW; co0 = o0
+            return o0
+        }
+        if ck1 == t and cm1 == maxW { return co1 }
+        string o1 = ellipsize(t, maxW, false)
+        ck1 = t; cm1 = maxW; co1 = o1
+        return o1
+    }
+
+    // ==================== 布局（不变式 ①）====================
+    pri func layout() {
+        // 纯容器模式：不排图 / 不排字，内边距内全部给内容区（见 bare 字段的说明 ✓）
+        if bare {
+            _ix = x + pad
+            _iy = y + pad
+            _iw = 0.0
+            _ih = 0.0
+            _ty = y + pad
+            _cx = x + contentPad
+            _cy = y + contentPad
+            _cw = _w - 2.0 * contentPad
+            _ch = if contentH > 0.0 then contentH else _h - 2.0 * contentPad
+            if _ch < 0.0 { _ch = 0.0 }
+            if _cw < 0.0 { _cw = 0.0 }
+            return
+        }
+        measure_metrics()
+        float textH = 0.0
+        if title != "" { textH = textH + titleLineH + 2.0 }
+        if subtitle != "" { textH = textH + subLineH }
+        // 底部预留：文字块 + 内容区（有内容但没给 content_h ⇒ 至少留 24px ✓）
+        float needBottom = textH + 12.0
+        if contentH > 0.0 { needBottom = needBottom + gap + contentH + contentPad }
+        else if _content != null { needBottom = needBottom + gap + contentPad + 24.0 }
+
+        float iw = _w - 2.0 * pad
+        float ih = imgH
+        // ★ 2026-12-09 修：没有图片（也没 set_texture）时不能再按 imgAspect 虚拟占位，
+        //   否则小卡片里 ih 被 needBottom 压到 60px，标题/副标题落到卡片底部甚至溢出 ✗
+        //   用户 OneWindow 的三个统计卡实测"字偏下"⇒ 无图 ⇒ 图片区高度直接 0 ✓
+        bool hasImage = imagePath != "" or tex != null
+        if not hasImage { ih = 0.0 }
+        eif ih <= 0.0 { ih = iw * imgAspect }
+        float maxIH = _h - needBottom
+        if maxIH < 16.0 { maxIH = _h * 0.5 }
+        if ih > maxIH { ih = maxIH }          // ★ 图片让位，文字/内容永不被挤掉 ✓
+        if iw < 1.0 or ih < 1.0 { iw = 0.0; ih = 0.0 }
+
+        _ix = x + pad
+        _iy = y + pad
+        _iw = iw
+        _ih = ih
+        _ty = _iy + ih + (if ih > 0.0 then gap else 0.0)
+        _cx = x + contentPad
+        _cy = _ty + textH
+        _cw = _w - 2.0 * contentPad
+        if contentH > 0.0 { _ch = contentH } else { _ch = y + _h - contentPad - _cy }
+        if _ch < 0.0 { _ch = 0.0 }
+        if _cw < 0.0 { _cw = 0.0 }
+    }
+
+    // ==================== 交互 ====================
+    func process(Event ev) {
+        if not _loaded or not visible { return }
+        if not enabled { hover = false; pressed = false; return }
+        layout()
+        sync_content()
+        var[float, float](mx, my) = ev.mousePos()
+        if ev.isMouseWheel() { mx = ev.wheelMouseX(); my = ev.wheelMouseY() }
+
+        // ★ 右键菜单已展开：事件**先**交菜单（选择 / 关闭由菜单自身负责 ✓）
+        //   ⚠ 必须排在下面那句"弹层捕获"**之前** ✗✗ —— 菜单打开时它自己也算一个弹层 ✓，
+        //     先判捕获就会把菜单自己的事件全吃掉 ⇒ 菜单能弹、却点不动 ✗（照 ListBox 的顺序 ✓）
+        if ctxMenuEnabled and ctxMenu != null and ctxMenu.isOpen() {
+            if ev.isMouseButtonDown() and ev.mouseButton() == 3 {
+                ctxMenu.close()                          // 再右击一次 ⇒ 关上并按新位置重开 ✓
+                if contains(mx, my) { open_ctx_menu(mx, my, ev.keyMod()) }
+                return
+            }
+            ctxMenu.process(ev)
+            return
+        }
+        if core.inPopupCapture(mx, my) { return }
+
+        bool inside = contains(mx, my)
+        bool inBody = inside and not in_content(mx, my)     // "卡片本体"= 不含内容区
+        // 子控件先拿事件（卡内按钮/开关优先 ✓）
+        var c = _content
+        if c is Widget { c.process(ev) }
+
+        if ev.isMouseMotion() {
+            wasHover = hover
+            hover = inside
+            // ★ 2026-11-17 晚：局部重绘已删除 ⇒ 退回整窗重绘（跨窗口收益由 F4 分窗重绘承担）
+            if hover != wasHover {
+                hoverA.set_target(if hover then 1.0 else 0.0)   // 抬起/底色渐变的目标 ✓
+                core.markFrameRedraw()
+            } else { core.markFrameMotion() }
+            if cursor >= 0 and hover { core.requestCursor(cursor) }
+            if hover and tipText != "" { tip.tipReport(tipText, mx, my) }
+        }
+        if ev.isMouseButtonDown() and inside {
+            // ★ 右键：弹上下文菜单（默认无预置项 ⇒ 应用层在 on_context_will_open 里按当前卡重建 ✓）
+            //   ⚠ 必须**先于**左键分支 ✗ —— 否则右键会顺带触发整卡 on_click（"打开详情"）✗
+            if ctxMenuEnabled and ev.mouseButton() == 3 {
+                open_ctx_menu(mx, my, ev.keyMod())
+                return
+            }
+            // ★ 内容区是子控件的地盘：点卡内按钮不该顺带"打开详情" ✗（要穿透就 content_click_through:true ✓）
+            if inBody or clickThrough {
+                pressed = true
+                hover = true
+                core.markFrameRedraw()
+                if onClick != null { onClick() }
+            }
+        }
+        if ev.isMouseButtonUp() and pressed {
+            pressed = false
+            core.markFrameRedraw()
+        }
+    }
+
+    // ==================== 渲染 ====================
+    func render(Renderer r) {
+        if not _loaded or not visible { return }
+        ensure_font()
+        if not fonts_ok() { return }
+        ensure_tex(r)
+        layout()
+        sync_content()
+
+        // 绘制坐标（hover_lift 只动绘制，不动 x/y ✓ 不变式 ③）
+        //   ★ 2026-11-27：抬起量按 `hoverA` 渐变（0→1），移出时自然落回，不再瞬移 ✓
+        if hoverA.pump() { core.requestRedraw() }
+        float ht = hoverA.value()
+        float vy = y - hoverLift * ht
+
+        // ① 卡片底（颜色优先级：selected → pressed → hover → 正常；禁用另走混背景 ✓）
+        //   hover 的底色也从 bgColor 渐变到 hovColor（ht=1 时与老的 `bg = hovColor` 等价 ✓）
+        Color bg = bgColor
+        if not enabled { bg = theme.mixbg(bgColor, theme.getTheme().bg, 60) }
+        else if selected { bg = selectedColor }
+        else if pressed { bg = if prColor != 0 then prColor else theme.darken(hovColor, 10) }
+        //   `mixhl`：卡片底色透明（`bg_color: #00000000`）时走 alpha 淡入，
+        //   裸 mixbg 会先混成"半透明黑"⇒ hover 瞬间像黑块 ✗（见 theme.mixhl 注释）
+        else if hover or ht > 0.002 {
+            bg = theme.mixhl(bgColor, hovColor, ht)
+        }
+        r.setColor(bg)
+        r.fillRoundedRect(x, vy, _w, _h, radius)
+
+        float fud = vy - y        // 绘制偏移（角标/文字/内容区跟着走 ✓）
+
+        // ② 图片区（底色 + 图片）
+        if _iw >= 1.0 and _ih >= 1.0 {
+            if imgBg != 0 {
+                r.setColor(imgBg)
+                r.fillRect(_ix, _iy + fud, _iw, _ih)
+            }
+            if tex != null {
+                if tint >= 0 { r.setTextureColor(tex, tint) } else { r.setTextureColor(tex, #FFFFFFFF) }
+                r.setTextureAlpha(tex, 255)
+                if srectF == null { srectF = SDL_FRect.malloc() }
+                if drectF == null { drectF = SDL_FRect.malloc() }
+                bool whole = natW <= 0.0 or natH <= 0.0 or imgMode == MODE_STRETCH
+                Ptr[u8] srcPtr = null
+                if imgMode == MODE_ASPECT_FIT {
+                    float sc = _iw / natW
+                    if _ih / natH < sc { sc = _ih / natH }
+                    float dw = natW * sc, dh = natH * sc
+                    drectF.x = _ix + (_iw - dw) / 2.0
+                    drectF.y = _iy + fud + (_ih - dh) / 2.0
+                    drectF.w = dw; drectF.h = dh
+                } eif whole {
+                    drectF.x = _ix; drectF.y = _iy + fud
+                    drectF.w = _iw; drectF.h = _ih
+                } else {
+                    // 覆盖填满：**裁源**而不是裁屏 ⇒ 零 pushClipRect、零溢出（不变式 ② ✓）
+                    float sc = _iw / natW
+                    if _ih / natH > sc { sc = _ih / natH }
+                    float swf = _iw / sc, shf = _ih / sc
+                    if swf > natW { swf = natW }
+                    if shf > natH { shf = natH }
+                    srectF.x = (natW - swf) / 2.0
+                    srectF.y = (natH - shf) / 2.0
+                    srectF.w = swf; srectF.h = shf
+                    drectF.x = _ix; drectF.y = _iy + fud
+                    drectF.w = _iw; drectF.h = _ih
+                    srcPtr = srectF.to_ptr()
+                }
+                // 图片圆角（opt-in ✓）：走「图 × 圆角蒙版」合成 —— 但**结果要缓存** ✓
+                //   缓存前：每帧每卡一次合成 = 关裁剪 + 切 target + `SDL_RenderClear` + 贴回 ✗
+                //     （窗口自己的注释：D3D 后端上 `SDL_RenderClear` 会「短暂黑闪」✗）
+                //     ⇒ 实测症状：鼠标移过卡片触发整帧重绘时，**卡片区域在闪** ✓
+                //   缓存后：稳态每帧只是**贴一张普通纹理** ✓（0 次切 target / 0 次 Clear ✓）
+                if imgRadius > 0.0 {
+                    // 裁切源矩形（走"覆盖填满"时才有；其余为空 ⇒ 整幅 ✓）——它也是缓存键的一部分 ✓
+                    float sx = 0.0, sy = 0.0, sw = 0.0, sh = 0.0
+                    if srcPtr != null { sx = srectF.x; sy = srectF.y; sw = srectF.w; sh = srectF.h }
+                    int nw = maths.roundi(drectF.w)
+                    int nh = maths.roundi(drectF.h)
+                    bool hit = rrTex != null and rrKeySrc == tex and rrKeyTint == tint
+                            and rkW == drectF.w and rkH == drectF.h and rkR == imgRadius
+                            and rkSX == sx and rkSY == sy and rkSW == sw and rkSH == sh
+                    if not hit and not rrOff {
+                        // 尺寸变了 ⇒ 旧缓存尺寸不符：先释放（`compose` 不销毁别人的纹理 ✗ ⇒ 这里自己来 ✓）
+                        if rrTex != null {
+                            var[float, float](ow, oh) = r.getTextureSize(rrTex)
+                            if maths.roundi(ow) != nw or maths.roundi(oh) != nh { drop_rr() }
+                        }
+                        Ptr[u8] nt = r.composeRoundedTexture(rrTex, tex, srcPtr, nw, nh, imgRadius)
+                        if nt == null { rrOff = true; drop_rr() }      // 环境不支持 ⇒ 本卡永久回落方角 ✓
+                        else {
+                            rrTex = nt; rrKeySrc = tex; rrKeyTint = tint
+                            rkW = drectF.w; rkH = drectF.h; rkR = imgRadius
+                            rkSX = sx; rkSY = sy; rkSW = sw; rkSH = sh
+                        }
+                    }
+                    if rrTex != null { r.drawTextureRect(rrTex, null, drectF.to_ptr()) }
+                    else if srcPtr == null {
+                        // ★ 2026-12-16：圆角合成不可用时也走统一清晰绘制（无源裁切才可预缩放 ✓）
+                        Color ccR = if tint >= 0 then tint else #FFFFFFFF
+                        r.drawImageCrisp(tex, imagePath, drectF.x, drectF.y, drectF.w, drectF.h,
+                                         255, ccR)
+                    }
+                    else {
+                        Color ccR2 = if tint >= 0 then tint else #FFFFFFFF
+                        r.drawImageCrispRect(tex, imagePath, srectF.x, srectF.y, srectF.w, srectF.h,
+                                             drectF.x, drectF.y, drectF.w, drectF.h, 255, ccR2)
+                    }
+                }
+                else if srcPtr == null {
+                    // ★ 2026-12-16：aspectFit / stretch 无源裁切 ⇒ 统一清晰绘制（BOX 预缩放 + 像素对齐）
+                    Color ccC = if tint >= 0 then tint else #FFFFFFFF
+                    r.drawImageCrisp(tex, imagePath, drectF.x, drectF.y, drectF.w, drectF.h,
+                                     255, ccC)
+                }
+                else {
+                    // ★ 2026-12-16：aspectFill 裁源 ⇒ 带源裁切的统一清晰绘制
+                    Color ccF = if tint >= 0 then tint else #FFFFFFFF
+                    r.drawImageCrispRect(tex, imagePath, srectF.x, srectF.y, srectF.w, srectF.h,
+                                         drectF.x, drectF.y, drectF.w, drectF.h, 255, ccF)
+                }
+            }
+        }
+
+        // ③ 角标（**可多个** ✓：位置/字号/底色/图标各自可配；同一个角上自动沿边错位）
+        //    ⚠ 错位量用 4 个局部 float（不是每帧新建数组 ✗ —— 不变式 ② 的"零分配"）
+        if badges.len() > 0 {
+            float offRT = 0.0, offLT = 0.0, offLB = 0.0, offRB = 0.0
+            for 0 : badges.len() - 1 to i {
+                BadgeSpec b = badges[i]
+                if b.text == "" and b.tex == null { continue }
+                float bsz = if b.size > 0.0 then b.size else badgeSize
+                Color bbg = if b.bg != 0 then b.bg else badgeBg
+                Color bfg = if b.color != 0 then b.color else badgeColor
+                // 字号可以各不相同 ⇒ 字体按 spec 缓存（只在该字号首次出现时创建 ✓）
+                if b.f == null or not b.f.ok or b.fSize != bsz {
+                    if b.f != null and b.f.ok { fnt.releaseFont(b.f) }
+                    b.f = fnt.acquireFontAuto(bsz)
+                    b.fSize = bsz
+                }
+                if b.f == null or not b.f.ok { continue }
+                var[float, float](btw, bth) = b.f.measureString(b.text)
+                float icw = 0.0
+                if b.tex != null { icw = bth + 4.0 }
+                float pw = btw + icw + 14.0
+                float ph = bth + 8.0
+                float m = 6.0
+                float bx = _ix + _iw - pw - m - offRT
+                float by = _iy + fud + m
+                switch b.pos {
+                    case BADGE_LT {
+                        bx = _ix + m + offLT
+                        by = _iy + fud + m
+                        offLT = offLT + pw + 4.0
+                    }
+                    case BADGE_LB {
+                        bx = _ix + m + offLB
+                        by = _iy + fud + _ih - ph - m - offLB
+                        offLB = offLB + ph + 4.0
+                    }
+                    case BADGE_RB {
+                        bx = _ix + _iw - pw - m - offRB
+                        by = _iy + fud + _ih - ph - m - offRB
+                        offRB = offRB + ph + 4.0
+                    }
+                    default {
+                        offRT = offRT + pw + 4.0
+                    }
+                }
+                if bx < _ix { bx = _ix }
+                if by < _iy + fud { by = _iy + fud }
+                r.setColor(bbg)
+                r.fillRoundedRect(bx, by, pw, ph, ph / 2.0)
+                float tx0 = bx + 7.0
+                if b.tex != null {
+                    // ★ 2026-12-16：角标图标统一清晰绘制（预缩放 + 物理像素对齐）
+                    r.drawImageCrisp(b.tex, b.icon, tx0, by + 4.0, bth, bth, 255, bfg)
+                    tx0 = tx0 + icw
+                }
+                r.drawText(b.f, b.text, tx0, by + 4.0, bfg)
+            }
+        }
+
+        // ④ 标题 / 副标题（对齐可配 ✓）
+        //    ★ 每帧测量压到 0：`fit()` 命中 (文本, 上限宽) 缓存就直接返回；
+        //      宽度只在**需要居中/右对齐**时才量（默认左对齐一路零测量 ✓ —— 见不变式 ② 的 G5）
+        float maxTW = _w - 16.0
+        float ty = _ty + fud
+        if title != "" and not bare {
+            string ts = fit(title, maxTW, true)
+            float tx = x + 8.0
+            if txtAlign != ALIGN_LEFT {
+                var[float, float](t0w, _t0h) = fTitle.measureString(ts)
+                if txtAlign == ALIGN_CENTER { tx = x + (_w - t0w) / 2.0 }
+                else { tx = x + _w - 8.0 - t0w }
+            }
+            r.drawText(fTitle, ts, tx, ty, titleColor)
+            ty = ty + titleLineH + 2.0
+        }
+        if subtitle != "" and not bare {
+            string ss = fit(subtitle, maxTW, false)     // 超宽才加省略号；不超宽原样返回（走缓存 ✓）
+            float sx = x + 8.0
+            if txtAlign != ALIGN_LEFT {
+                var[float, float](s1w, _s1h) = fSub.measureString(ss)
+                if txtAlign == ALIGN_CENTER { sx = x + (_w - s1w) / 2.0 }
+                else { sx = x + _w - 8.0 - s1w }
+            }
+            r.drawText(fSub, ss, sx, ty, subColor)
+        }
+
+        // ⑤ 内容区（容器化 ✓）：底色 → 子控件（裁剪默认关：省一次 flush ✓）
+        if _content != null and _cw >= 1.0 and _ch >= 1.0 {
+            if contentBg != 0 {
+                r.setColor(contentBg)
+                r.fillRoundedRect(_cx, _cy + fud, _cw, _ch, 4.0)
+            }
+            if contentClip {
+                if crect == null { crect = SDL_Rect.malloc() }
+                float sy = _cy + fud
+                crect.x = _int(_cx); crect.y = _int(sy)
+                crect.w = _int(_cw) + 1; crect.h = _int(_ch) + 1
+                r.pushClipRect(crect.to_ptr())
+                var c = _content
+                c?.render(r)
+                r.popClipRect()
+            } else {
+                var c = _content
+                c?.render(r)
+            }
+        }
+
+        // ⑥ 边框（opt-in；selected 换强调色 ✓）
+        if showBorder {
+            Color bc = if selected then bdrSelColor else bdrColor
+            if hover or ht > 0.002 { bc = theme.mixhl(bc, theme.brighten(bc, 20), ht) }
+            r.setColor(bc)
+            r.drawRoundedRect(x, vy, _w, _h, radius)
+        }
+    }
+
+    func dispose() {
+        clear_tex()
+        // 角标：规格纹理 + 各自缓存的字号字体，一并释放 ✓
+        for 0 : badges.len() - 1 to i {
+            if badges[i].f != null and badges[i].f.ok { fnt.releaseFont(badges[i].f) }
+            badges[i].f = null
+        }
+        clear_badges()
+        if srectF != null { srectF.free() }; srectF = null
+        if drectF != null { drectF.free() }; drectF = null
+        if crect != null { crect.free() }; crect = null
+        if fTitle != null and fTitle.ok { fnt.releaseFont(fTitle) }; fTitle = null
+        if fSub != null and fSub.ok { fnt.releaseFont(fSub) }; fSub = null
+        if fBadge != null and fBadge.ok { fnt.releaseFont(fBadge) }; fBadge = null
+        var c = _content
+        if c is Widget { c.dispose() }
+        // 右键菜单：dispose 会把自己从**全局菜单注册表**摘除 ✓（否则窗口销毁后残留悬空 ✗）
+        ctxMenu?.dispose(); ctxMenu = null; ctxMenuH = -1
+    }
+
+    // ==================== 运行时主题切换 ====================
+    //   ★ 2026-10-13 补：**内容控件也要下钻** —— 卡片里常放一排按钮/信息条（媒体库卡片 ✓），
+    //     原来只刷了卡片自身 ⇒ 切主题后内容区仍是旧色 ✗
+    //     ⚠ `_content` 是 `pri` ✗（外部拿不到）⇒ 走 `lay.applyThemeChild` 这个**递归出口**，
+    //       类型表仍然只在 `sdl_window.leno` 一处 ✓（与 `setExtraPassResize` 同款 ✓）
+    func applyTheme(Theme t) {
+        bgColor = t.bgAlt
+        hovColor = theme.brighten(t.bgAlt, 14)
+        bdrColor = t.border
+        titleColor = t.txt
+        subColor = t.txtDim
+        selectedColor = t.bgSel
+        bdrSelColor = t.accent
+        var c = _content
+        if c is Widget { lay.applyThemeChild(c, t) }
+        core.markFrameRedraw()
+    }
+}
+
+// 工厂
+export func createCard(Dict opts): Card {
+    Card c = new Card(); c.set(opts); return c
+}

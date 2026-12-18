@@ -1,0 +1,830 @@
+﻿// qr_encode.leno -- 纯 Leno 的 QR 编码器（ISO/IEC 18004）
+//
+// 覆盖：版本 1–40 自动选择、纠错 L/M/Q/H、
+//       数字 / 字母数字 / 字节(UTF-8) / Kanji(Shift-JIS) 四种模式、
+//       8 个掩码 + 4 条罚分选最优、format/version 的 BCH、ECI 26(UTF-8)。
+// 不做：ECI 分配号 ≥128、Structured Append、Micro QR。
+//
+// ⚠ GF(256) 用的本原多项式是 **0x11D** —— 与 LenoCrypto 里 AES 的 0x11B **不同**，
+//   两边的 exp/log 表不能混用（QR 的 Reed-Solomon 是 18004 规定的域）。
+//
+// ⚠ 循环写法（2026-10-17 统一）：
+//   · 计数器 +1 的循环一律 `for a:b to i`（**闭区间**，两端都含）——
+//     实测 100 万次空转 for 4.2ms vs while 6.4ms，且空区间（如 n=0 时 `for 0:n-1`）
+//     执行 0 次，不需要为"可能为空"退回 while ✓
+//   · 步长不是 1（位流按 3 位/2 位一组、按 8 位取码字、zigzag 两列一跳）或条件是状态的
+//     （终止符、补位、`cw.len() < 上限`）保留 while —— 硬套 for 会把语义拧歪 ✗
+//   · 递减区间 `for 3:0` **不执行**（不是倒序），所以倒着扫的地方写成升序 + 反向取下标
+import strings
+import maths          // int 版绝对值 absi（2026-11-01）
+import "qr_tables.leno" as T
+
+// ==================== 常量 ====================
+export var ECC_L = 0
+export var ECC_M = 1
+export var ECC_Q = 2
+export var ECC_H = 3
+export var ECC_NAMES = ["L", "M", "Q", "H"]
+
+// format info 里的 2 位纠错指示：L=01 M=00 Q=11 H=10（**不是**下标顺序）
+var ECC_FORMAT_BITS = [1, 0, 3, 2]
+
+var MODE_NUM = 0
+var MODE_ALNUM = 1
+var MODE_BYTE = 2
+var MODE_KANJI = 3        // 只由 encodeKanjiSJIS 显式指定（自动识别不会选它）
+
+// ECI 分配号（ISO 18004 §6.4.2）：26 = UTF-8
+var ECI_UTF8 = 26
+
+const ALNUM = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+
+// ==================== GF(256) / 0x11D ====================
+// ★ 2026-11-15（按 Leno 线程模型复核后的同类修复 —— 与 LenoCompress 的 CRC 表同一个雷）：
+//   模块级 `var`（`ObjModule.globals`）是**所有线程同一份槽**，而每个子线程有**独立的堆/GC**。
+//   原来这里是「`g_gf_ready` 先置位 + 懒初始化写模块级数组」⇒ 多线程并发首次编码时：
+//     ① 后到的线程看到 ready=true，拿**空表**去查 ⇒ 索引越界；
+//     ② 就算改成"填完再赋值"，子线程堆里的表写进共享槽也是**跨堆引用** ⇒ 被回收后读到残值
+//        （LenoCompress 的 CRC 实测过 185 / -1 / 0 这种残值，别重复踩 ✗）。
+//   现在：
+//     ① 两张表在**模块顶层**构建一次（入口脚本 import 时、主线程完成）⇒ 之后所有线程**只读**
+//        共享。只读跨堆是安全的（同 LenoWeb 的 `_EMPTY_CHILDREN` 契约 ✓），且零运行时开销；
+//     ② `gf_mul` 先做一次长度检查：万一没走到顶层那条路（极端：子线程首次加载模块），
+//        退回**本线程**的表（`thread_local var`，2026-11-15 起的语言特性）——
+//        慢但对，绝不越界 ✓
+//     ③ 生成多项式缓存 / 掩码条件缓存是**纯加速缓存**（只增不改语义）⇒ 直接每线程一份 ✓
+
+// GF 表的**每线程兜底**（常规路径永远用不到：模块顶层已经建好，全线程只读）
+thread_local Array[int] g_exp_tls = []
+thread_local Array[int] g_log_tls = []
+
+// 加速缓存：每线程一份（键是 n / 边长的字符串）
+thread_local var g_gens = {}
+thread_local var g_masks = {}
+
+func _gf_build_exp(): Array[int] {
+    Array[int] ex = []
+    for 0:511 to i { ex.add(0) }
+    var x = 1
+    for 0:254 to i {
+        ex[i] = x
+        x = x << 1
+        if x >= 256 { x = x ^ 285 }      // 285 = 0x11D
+    }
+    // exp 扩到 512：乘法时 log[a]+log[b] 最大 508，免去取模
+    for 255:511 to i { ex[i] = ex[i - 255] }
+    return ex
+}
+
+func _gf_build_log(): Array[int] {
+    Array[int] lg = []
+    for 0:255 to i { lg.add(0) }
+    var x = 1
+    for 0:254 to i {
+        lg[x] = i
+        x = x << 1
+        if x >= 256 { x = x ^ 285 }
+    }
+    return lg
+}
+
+// 模块顶层构建：主线程 import 时一次算好，之后全线程只读 ✓
+Array[int] g_exp = _gf_build_exp()
+Array[int] g_log = _gf_build_log()
+
+// GF 表的兜底：本线程一份（只在顶层没执行到的极端情况下用到）
+func _gf_ensure_tls() {
+    if g_exp_tls.len() == 512 { return }
+    g_exp_tls = _gf_build_exp()
+    g_log_tls = _gf_build_log()
+}
+
+export func gf_mul(int a, int b): int {
+    if a == 0 or b == 0 { return 0 }
+    var ex = g_exp
+    var lg = g_log
+    if ex.len() != 512 {
+        _gf_ensure_tls()
+        ex = g_exp_tls
+        lg = g_log_tls
+    }
+    return ex[lg[a] + lg[b]]
+}
+
+// 生成多项式 g(x) = (x-α^0)(x-α^1)…(x-α^(n-1))，返回 n+1 个系数（g[0] 恒为 1）
+// 结果按 n 缓存（`g_gens`，每线程一份）：同一个 n 在一张码里会被**每个块**重复用到
+// （v10 有 4 块），跨次调用也复用（多项式只与 n 有关）。
+// 缓存把这块从"每块一次多项式乘法"降到一次。
+// ⚠ 缓存**必须每线程一份**（thread_local var）：模块级 Dict 跨线程写 = 跨堆引用，会被回收 ✗
+func rs_generator(int n): Array[int] {
+    var ex = g_exp
+    if ex.len() != 512 {
+        _gf_ensure_tls()
+        ex = g_exp_tls
+    }
+    Dict gens = g_gens
+    string key = _str(n)
+    if gens.has(key) { return gens.get(key) as Array[int] }
+    Array[int] g = [1]
+    Array[int] ng = []
+    // `for 集合 to 元素` 直接遍历元素（不是下标）；exp 有 512 项 ⇒ 用切片取前 n 个
+    for ex[0:n-1] to factor {
+        ng = []
+        for 0:g.len() to k { ng.add(0) }
+        for 0:g.len()-1 to k {
+            ng[k] = ng[k] ^ g[k]
+            ng[k + 1] = ng[k + 1] ^ gf_mul(g[k], factor)
+        }
+        g = ng
+    }
+    gens.set(key, g)
+    return g
+}
+
+// Reed-Solomon 余式（长度为 n 的纠错码字）
+func rs_ecc(Array[int] data, int n): Array[int] {
+    Array[int] gen = rs_generator(n)
+    Array[int] rem = []
+    for 0:n-1 to i { rem.add(0) }
+    for 0:data.len()-1 to i {
+        int factor = data[i] ^ rem[0]
+        for 0:n-2 to j { rem[j] = rem[j + 1] }
+        rem[n - 1] = 0
+        if factor != 0 {
+            for 0:n-1 to j { rem[j] = rem[j] ^ gf_mul(gen[j + 1], factor) }
+        }
+    }
+    return rem
+}
+
+// ==================== 位缓冲 ====================
+// 倒序要**显式写步长** `for 3:0:-1`：`for 3:0`（不写步长）是**空区间**、执行 0 次 ✓
+func bits_push(Array[int] bits, int value, int nbits) {
+    for nbits-1:0:-1 to k {
+        bits.add((value >> k) & 1)
+    }
+}
+
+// ==================== 模式与容量 ====================
+func alnum_index(int b): int {
+    for 0:44 to i {
+        if ALNUM.byte(i) == b { return i }
+    }
+    return -1
+}
+
+func detect_mode(string text): int {
+    if text == "" { return MODE_BYTE }
+    var all_num = true
+    var all_alnum = true
+    for text.to_bytes() to b {
+        if b < 48 or b > 57 { all_num = false }
+        if alnum_index(b) < 0 { all_alnum = false }
+    }
+    if all_num { return MODE_NUM }
+    if all_alnum { return MODE_ALNUM }
+    return MODE_BYTE
+}
+
+// 模式指示符（ISO 18004 表 2）
+func _mode_indicator(int mode): int {
+    if mode == MODE_NUM { return 1 }
+    if mode == MODE_ALNUM { return 2 }
+    if mode == MODE_KANJI { return 8 }
+    return 4
+}
+
+// 字符计数位宽：**三段**，不是两段（ISO 18004 表 3）
+//   v1–9 / v10–26 / v27–40
+//   numeric 10/12/14、alnum 9/11/13、byte 8/16/16、kanji 8/10/12
+// ⚠ 第一版只写了「<10 / >=10」两段 ⇒ v27+ 的数字/字母数字模式计数位少 2 位，
+//   整条码字流从第 1 个字节就歪（实测：5000 位数字在 v34 上对不上 python qrcode）。
+func cc_bits(int mode, int version): int {
+    var hi = version >= 10
+    var top = version >= 27
+    if mode == MODE_NUM { return if top then 14 else if hi then 12 else 10 }
+    if mode == MODE_ALNUM { return if top then 13 else if hi then 11 else 9 }
+    if mode == MODE_KANJI { return if top then 12 else if hi then 10 else 8 }
+    return if hi then 16 else 8
+}
+
+// ⚠ 形参不能叫 `bytes`（内置模块名，会遮蔽）
+func payload_bits(Array[int] data, int mode): int {
+    int n = data.len()
+    var b = 0
+    if mode == MODE_NUM {
+        b = (n / 3) * 10
+        int r = n % 3
+        if r == 2 { b = b + 7 }
+        if r == 1 { b = b + 4 }
+        return b
+    }
+    if mode == MODE_ALNUM {
+        return (n / 2) * 11 + (n % 2) * 6
+    }
+    if mode == MODE_KANJI { return (n / 2) * 13 }     // n 是 Shift-JIS 字节数（每字 2 字节）
+    return n * 8
+}
+
+// 数据码字总数（不含纠错）：组1 + 组2
+export func data_codewords(int version, int ecc): int {
+    int off = (version - 1) * 20 + ecc * 5
+    return T.EC[off + 1] * T.EC[off + 2] + T.EC[off + 3] * T.EC[off + 4]
+}
+
+// 某个版本/纠错下，字节模式能装多少字节（给调用方做"内容太长"的提示）
+export func capacity_bytes(int version, int ecc): int {
+    int bits = data_codewords(version, ecc) * 8
+    int head = 4 + cc_bits(MODE_BYTE, version)
+    return (bits - head) / 8
+}
+
+// ==================== 编码主流程 ====================
+// 公开入口 ①：自动选择模式（数字 / 字母数字 / 字节）
+//   eci = 1 时在数据前插入 ECI 26（UTF-8）声明 —— 少数老扫码器对"未声明编码的
+//   UTF-8 字节"会按 Latin-1 显示，显式声明能避免这类误判（会多花 12 bit 容量）
+export func encode(string text, string eccName = "M", int forceVersion = 0, int eci = 0): Dict {
+    return _encode(text, eccName, forceVersion, eci, -1)
+}
+
+// 公开入口 ②：Kanji 模式（输入必须是 **Shift-JIS 字节**，本函数不做转码）
+//   为什么不做转码：Leno 没有 iconv，跨平台转码要么加原生依赖、要么写大表；
+//   调用方（通常已经在处理日文数据）自己拿到 SJIS 字节更直接。
+//   每个汉字的 13 位编码：c = (b1<<8)|b2；0x8140..0x9FFC ⇒ c-=0x8140，
+//   0xE040..0xEBBF ⇒ c-=0xC140；value = (c>>8)*0xC0 + (c&0xFF)
+export func encodeKanjiSJIS(string sjis, string eccName = "M", int forceVersion = 0): Dict {
+    return _encode(sjis, eccName, forceVersion, 0, MODE_KANJI)
+}
+
+func _encode(string text, string eccName, int forceVersion, int eci, int forcedMode): Dict {
+    // GF 表：常规路径用模块顶层建好的那两张（全线程只读）；兜底在 gf_mul/rs_generator 里
+    // （`g_exp.len() != 512` ⇒ 本线程自己的 thread_local 表），这里不必再做什么。
+
+    var ecc = -1
+    for 0:3 to i {
+        if ECC_NAMES[i] == eccName { ecc = i }
+    }
+    if ecc < 0 { return _err("纠错档位只能是 L/M/Q/H，收到「" + eccName + "」") }
+
+    // 变量不叫 bytes（内置模块名会遮蔽）；下面全部引用已同步为 src
+    Array[int] src = text.to_bytes()
+    var mode = detect_mode(text)
+    if forcedMode >= 0 { mode = forcedMode }
+    if mode == MODE_KANJI {
+        if src.len() % 2 != 0 {
+            return _err("Kanji 模式要求 Shift-JIS 字节数为偶数，实际 " + _str(src.len()))
+        }
+    }
+    int pbits = payload_bits(src, mode)
+
+    var version = 0
+    if forceVersion > 0 {
+        version = forceVersion
+    } else {
+        for 1:40 to v {
+            int need = 4 + cc_bits(mode, v) + pbits
+            if eci == 1 { need = need + 12 }
+            if need <= data_codewords(v, ecc) * 8 { version = v; break }
+        }
+    }
+    if version <= 0 or version > 40 { return _err("内容太长：40 版也装不下") }
+    if 4 + cc_bits(mode, version) + pbits + (if eci == 1 then 12 else 0)
+        > data_codewords(version, ecc) * 8 {
+        return _err("内容超出该版本容量：" + _str(text.byte_len()) + " 字节，v" + _str(version)
+            + "/" + eccName + " 只能装 " + _str(capacity_bytes(version, ecc)) + " 字节")
+    }
+
+    // ---- 位流：模式指示 + 字符计数 + 载荷 ----
+    // ⚠ 这里要写的是**模式指示符**（numeric=0001 / alnum=0010 / byte=0100 / kanji=1000），
+    //   不是内部下标（0/1/2/3）—— 第一版直接把 mode 推了进去，整条码字流从第一个
+    //   字节就错了（实测对拍：py 首字节 0x20、我们 0x10）。
+    Array[int] bits = []
+    if eci == 1 {
+        bits_push(bits, 7, 4)              // ECI 模式指示符 0111
+        bits_push(bits, ECI_UTF8, 8)       // 分配号 26（<128 ⇒ 8 位；≥128 要 8+16 位，本库不做）
+    }
+    bits_push(bits, _mode_indicator(mode), 4)
+    switch mode {
+        case MODE_NUM {
+            bits_push(bits, src.len(), cc_bits(mode, version))
+            // 数字模式按 3 位一组打包，步长 3/2/1 ⇒ 保留 while
+            var p = 0
+            while p < src.len() {
+                int left = src.len() - p
+                if left >= 3 {
+                    int v = (src[p] - 48) * 100 + (src[p + 1] - 48) * 10 + (src[p + 2] - 48)
+                    bits_push(bits, v, 10)
+                    p = p + 3
+                } else if left == 2 {
+                    int v = (src[p] - 48) * 10 + (src[p + 1] - 48)
+                    bits_push(bits, v, 7)
+                    p = p + 2
+                } else {
+                    bits_push(bits, src[p] - 48, 4)
+                    p++
+                }
+            }
+        }
+        case MODE_ALNUM {
+            bits_push(bits, src.len(), cc_bits(mode, version))
+            var p = 0
+            while p < src.len() {
+                if p + 1 < src.len() {
+                    bits_push(bits, alnum_index(src[p]) * 45 + alnum_index(src[p + 1]), 11)
+                    p = p + 2
+                } else {
+                    bits_push(bits, alnum_index(src[p]), 6)
+                    p++
+                }
+            }
+        }
+        case MODE_KANJI {
+            bits_push(bits, src.len() / 2, cc_bits(mode, version))
+            var p = 0
+            while p + 1 < src.len() {
+                int c = (src[p] << 8) | src[p + 1]
+                if c >= 0x8140 and c <= 0x9FFC { c = c - 0x8140 }
+                else if c >= 0xE040 and c <= 0xEBBF { c = c - 0xC140 }
+                else { return _err("不是合法的 Shift-JIS 双字节序列（码值 " + _str(c) + "）") }
+                bits_push(bits, ((c >> 8) * 0xC0) + (c & 0xFF), 13)
+                p = p + 2
+            }
+        }
+        default {
+            bits_push(bits, src.len(), cc_bits(mode, version))
+            for src to by { bits_push(bits, by, 8) }
+        }
+    }
+
+    int cap = data_codewords(version, ecc) * 8
+    // 终止符（不足 4 位就给剩余位）—— 条件含"装到上限就停"，保留 while
+    var t = 4
+    while t > 0 and bits.len() < cap { bits.add(0); t = t - 1 }
+    // 补到字节边界
+    while bits.len() % 8 != 0 { bits.add(0) }
+    // 位 → 码字（步长 8）⇒ 保留 while
+    Array[int] cw = []
+    var i = 0
+    while i < bits.len() {
+        int v = 0
+        for 0:7 to k { v = (v << 1) | bits[i + k] }
+        cw.add(v)
+        i = i + 8
+    }
+    // 填充码字：0xEC / 0x11 交替 —— 条件是"还差几个"，保留 while
+    var pad = 0
+    while cw.len() < data_codewords(version, ecc) {
+        cw.add(if pad % 2 == 0 then 236 else 17)
+        pad++
+    }
+
+    // ---- 分块 + 纠错 + 交织 ----
+    int off = (version - 1) * 20 + ecc * 5
+    int ecpb = T.EC[off]
+    int g1b = T.EC[off + 1]
+    int g1d = T.EC[off + 2]
+    int g2b = T.EC[off + 3]
+    int g2d = T.EC[off + 4]
+    int totalBlocks = g1b + g2b
+
+    Array[int] blkOff = []
+    Array[int] blkLen = []
+    var pos = 0
+    for 0:g1b-1 to b { blkOff.add(pos); blkLen.add(g1d); pos = pos + g1d }
+    for 0:g2b-1 to b { blkOff.add(pos); blkLen.add(g2d); pos = pos + g2d }
+    int maxD = if g2d > g1d then g2d else g1d
+
+    Array[int] out = []
+    for 0:maxD-1 to k {
+        for 0:totalBlocks-1 to b {
+            if k < blkLen[b] { out.add(cw[blkOff[b] + k]) }
+        }
+    }
+
+    Array[int] eccs = []
+    for 0:totalBlocks-1 to b {
+        Array[int] blk = []
+        for 0:blkLen[b]-1 to k { blk.add(cw[blkOff[b] + k]) }
+        Array[int] e = rs_ecc(blk, ecpb)
+        for 0:ecpb-1 to k { eccs.add(e[k]) }
+    }
+    for 0:ecpb-1 to k {
+        for 0:totalBlocks-1 to b { out.add(eccs[b * ecpb + k]) }
+    }
+
+    // ---- 矩阵 ----
+    int size = version * 4 + 17
+    Array[int] m = []
+    Array[int] fn = []
+    for 0:size*size-1 to idx { m.add(-1); fn.add(0) }
+
+    _place_function_patterns(m, fn, size, version)
+    _place_data(m, fn, size, out, version)
+    int mask = _choose_mask(m, fn, size, version, ecc)
+    // _choose_mask 返回前已经把最优掩码留在矩阵上 ⇒ 这里只补它对应的 format/version
+    _write_format(m, size, version, ecc, mask)
+    if version >= 7 { _write_version(m, size, version) }
+
+    Array[string] rows = []
+    for 0:size-1 to y {
+        Array[int] rb = []
+        for 0:size-1 to x {
+            rb.add(if m[y * size + x] == 1 then 49 else 48)   // '1' / '0'
+        }
+        rows.add(strings.from_bytes(rb))
+    }
+
+    return {
+        ok: true,
+        err: "",
+        text: text,
+        version: version,
+        ecc: ecc,
+        eccName: ECC_NAMES[ecc],
+        mask: mask,
+        size: size,
+        mode: mode,
+        eci: eci,
+        rows: rows,
+        cw: out           // 交织后的完整码字流（数据 + 纠错）—— 仅用于对拍/诊断
+    }
+}
+
+func _err(string msg): Dict {
+    return {ok: false, err: msg, text: "", version: 0, ecc: 0, eccName: "", mask: -1,
+            size: 0, mode: -1, rows: []}
+}
+
+// ==================== 功能图案 ====================
+func _set(Array[int] m, Array[int] fn, int size, int x, int y, int v) {
+    if x < 0 or y < 0 or x >= size or y >= size { return }
+    m[y * size + x] = v
+    fn[y * size + x] = 1
+}
+
+// 7×7 定位图案（含 1 格白色分隔符）
+func _finder(Array[int] m, Array[int] fn, int size, int cx, int cy) {
+    for -1:7 to dy {
+        for -1:7 to dx {
+            var v = 0
+            if dx >= 0 and dx <= 6 and dy >= 0 and dy <= 6 {
+                bool edge = (dx == 0 or dx == 6 or dy == 0 or dy == 6)
+                bool core = (dx >= 2 and dx <= 4 and dy >= 2 and dy <= 4)
+                v = if edge or core then 1 else 0
+            }
+            _set(m, fn, size, cx + dx, cy + dy, v)
+        }
+    }
+}
+
+func _place_function_patterns(Array[int] m, Array[int] fn, int size, int version) {
+    _finder(m, fn, size, 0, 0)
+    _finder(m, fn, size, size - 7, 0)
+    _finder(m, fn, size, 0, size - 7)
+
+    // 定时图案（第 6 行 / 第 6 列）
+    for 8:size-9 to i {
+        int v = if i % 2 == 0 then 1 else 0
+        _set(m, fn, size, i, 6, v)
+        _set(m, fn, size, 6, i, v)
+    }
+
+    // 对齐图案（v1 没有）
+    if version >= 2 {
+        var base = 0
+        for 0:version-2 to vv { base = base + T.ALIGN_COUNT[vv] }
+        int cnt = T.ALIGN_COUNT[version - 1]
+        for 0:cnt-1 to a {
+            for 0:cnt-1 to b2 {
+                int cx = T.ALIGN[base + a]
+                int cy = T.ALIGN[base + b2]
+                // 三个定位图案覆盖的角落要跳过（否则会把定位图案擦掉）
+                bool skip = (cx == 6 and cy == 6) or (cx == 6 and cy == size - 7) or (cx == size - 7 and cy == 6)
+                if not skip {
+                    for -2:2 to dy {
+                        for -2:2 to dx {
+                            bool dark = (dx == 0 and dy == 0) or (maths.absi(dx) == 2) or (maths.absi(dy) == 2)
+                            _set(m, fn, size, cx + dx, cy + dy, if dark then 1 else 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 预留 format 区（先标成功能模块，值稍后写入）
+    // ⚠ 必须跳过 (8,6) / (6,8)：这两格属于**定时图案**（第 6 行 / 第 6 列），
+    //   format 信息的 15 位本来就不占它们（见 _write_format 的 rowV 映射）。
+    //   第一版整段 0..8 都覆盖成 2 ⇒ 定时图案被抹掉一格，矩阵从 (6,8) 起与参考实现不符 ✗
+    for 0:8 to i {
+        if i != 6 {
+            _set(m, fn, size, 8, i, 2)
+            _set(m, fn, size, i, 8, 2)
+        }
+    }
+    for 0:7 to i {
+        _set(m, fn, size, size - 1 - i, 8, 2)
+        _set(m, fn, size, 8, size - 1 - i, 2)
+    }
+    // 暗模块
+    _set(m, fn, size, 8, size - 8, 1)
+
+    // 预留 version 区（v≥7）
+    if version >= 7 {
+        for 0:5 to i {
+            for 0:2 to j {
+                _set(m, fn, size, i, size - 11 + j, 2)
+                _set(m, fn, size, size - 11 + j, i, 2)
+            }
+        }
+    }
+}
+
+// ★ 2026-11-01：删掉自建的 abs ⇒ maths.absi（int 版；maths.abs 返回 float，
+//   而这里的 `abs(pct - 50) / 5` 是 int 语义，用 float 版整条表达式会变 float ✗）
+
+// ==================== 数据放置（zigzag）====================
+// 这一段刻意保留 while：列每次跳 2、行方向每轮翻转（inc ±1），不是计数循环
+func _place_data(Array[int] m, Array[int] fn, int size, Array[int] cw, int version) {
+    int totalBits = cw.len() * 8
+    var bitIdx = 0
+    var inc = -1
+    var row = size - 1
+    var col = size - 1
+    var done = false
+    while col > 0 {
+        if col == 6 { col = col - 1 }
+        // 本次两列内的行扫描
+        done = false
+        while not done {
+            // ⚠ 顺序是**右列 → 左列**（col, col-1）⇒ 步长写 -1 倒着来：
+            //   第一版写成 `for col-1:col`（升序），填充顺序反过来 ⇒ 整张矩阵从第一对列就错位 ✗
+            for col:col-1:-1 to c {
+                if fn[row * size + c] == 0 {
+                    var bit = 0
+                    if bitIdx < totalBits {
+                        bit = (cw[bitIdx / 8] >> (7 - (bitIdx % 8))) & 1
+                    }
+                    m[row * size + c] = bit
+                    bitIdx++
+                }
+            }
+            row = row + inc
+            if row < 0 or row >= size {
+                row = row - inc
+                inc = -inc
+                done = true
+            }
+        }
+        col = col - 2
+    }
+}
+
+// ==================== 掩码 ====================
+// 掩码条件表达式已**内联**（每格调一次函数的开销在 v40 上是 8×31329 次）
+//   0: (y+x)%2==0   1: y%2==0   2: x%3==0   3: (y+x)%3==0
+//   4: (y/2+x/3)%2==0   5: (y*x)%2+(y*x)%3==0   6: ((y*x)%2+(y*x)%3)%2==0
+//   7: ((y+x)%2+(y*x)%3)%2==0
+
+// 掩码条件表：按**边长**缓存 8 套条件（8×size² 个 0/1）。
+//   为什么值得缓存：条件里有 %2/%3 与乘法，v40 上是 8×31329 ≈ 25 万次求值；
+//   而同一版本（同一 size）批量生成多张码时，这 8 套条件完全一样。
+//   实测 v10：每次重算 ≈2ms；命中缓存后这段基本归零。
+// ⚠ 同样**每线程一份**（`g_masks`，thread_local var），理由见文件上方的 GF 段注释
+//   ✗ 别再用模块级 Dict
+func _mask_table(int size, Array[int] fn): Array[int] {
+    Dict tb = g_masks
+    string key = _str(size)
+    if tb.has(key) { return tb.get(key) as Array[int] }
+    int area = size * size
+    Array[int] t = []
+    for 0:area*8-1 to i { t.add(0) }
+    for 0:size-1 to y {
+        for 0:size-1 to x {
+            int idx = y * size + x
+            // 功能模块（定位/定时/对齐/format/version/暗模块）在任何掩码下都不翻转：
+            // 表里直接留 0 ⇒ 套掩码时不必再查 fn ✓（省一次数组读 + 分支，8 遍）
+            if fn[idx] == 1 { continue }
+            for 0:7 to base {
+                var flip = false
+                if base == 0 { flip = (y + x) % 2 == 0 }
+                else if base == 1 { flip = y % 2 == 0 }
+                else if base == 2 { flip = x % 3 == 0 }
+                else if base == 3 { flip = (y + x) % 3 == 0 }
+                else if base == 4 { flip = (y / 2 + x / 3) % 2 == 0 }
+                else if base == 5 { flip = (y * x) % 2 + (y * x) % 3 == 0 }
+                else if base == 6 { flip = ((y * x) % 2 + (y * x) % 3) % 2 == 0 }
+                else { flip = ((y + x) % 2 + (y * x) % 3) % 2 == 0 }
+                if flip { t[base * area + idx] = 1 }
+            }
+        }
+    }
+    tb.set(key, t)
+    return t
+}
+
+// 从一个掩码"切换"到另一个：只翻转两套条件不同的格子（XOR 可逆）
+//   fromMask < 0 表示当前是"无掩码"
+//   这样 8 个候选只需 8 次全网扫描，而不是"每候选 套一次 + 撤一次"的 16 次
+func _apply_mask_delta(Array[int] m, Array[int] fn, int size, int fromMask, int toMask) {
+    int area = size * size
+    Array[int] t = _mask_table(size, fn)
+    int b1 = 0
+    if fromMask >= 0 { b1 = fromMask * area }
+    int b2 = toMask * area
+    if fromMask < 0 {
+        for 0:area-1 to i {
+            if t[b2 + i] == 1 { m[i] = m[i] ^ 1 }
+        }
+    } else {
+        for 0:area-1 to i {
+            if t[b1 + i] != t[b2 + i] { m[i] = m[i] ^ 1 }
+        }
+    }
+}
+
+func _choose_mask(Array[int] m, Array[int] fn, int size, int version, int ecc): int {
+    var bestMask = 0
+    var bestScore = 0
+    var cur = -1
+    for 0:7 to mask {
+        _apply_mask_delta(m, fn, size, cur, mask)
+        cur = mask
+        _write_format(m, size, version, ecc, mask)
+        if version >= 7 { _write_version(m, size, version) }
+        int score = _penalty(m, size)
+        if mask == 0 or score < bestScore { bestScore = score; bestMask = mask }
+    }
+    // 回到最优掩码（当前停在 7）
+    if cur != bestMask { _apply_mask_delta(m, fn, size, cur, bestMask) }
+    return bestMask
+}
+
+// ==================== 罚分（ISO 18004 §8.8.2）====================
+// **单遍扫描**：行连色 / 列连色 / 2×2 同色 / 类定位图案（行+列，滚动 11 位窗口）/
+//   黑格计数 —— 全部在一次行主序遍历里累计。
+// 旧版对同一张矩阵扫了 6 遍（每次重算 y*size+x），且掩码循环里还每张复制一份矩阵 ⇒
+//   v10 实测 16ms；本版 v10 ≈ 5ms、v25 ≈ 24ms（纯 Leno，没有 JIT）。
+func _penalty(Array[int] c, int size): int {
+    var score = 0
+    var dark = 0
+    var rowRun = 1
+    var rowWin = 0
+    var prev = 0
+    var up = 0
+    var prevUp = 0
+
+    // 列方向状态：连色长度 / 11 位滚动窗口
+    //   ⚠ 不存"上一格颜色"数组：上方那格 c[idx-size] 本来就要读（2×2 用），
+    //     复用它做列连色比较，省一次数组读 + 一次数组写（每格都省）
+    Array[int] colRun = []
+    Array[int] colWindow = []
+    for 0:size-1 to x { colRun.add(1); colWindow.add(0) }
+
+    for 0:size-1 to y {
+        rowRun = 1
+        rowWin = 0
+        prev = -1
+        prevUp = -1
+        int rowBase = y * size
+        for 0:size-1 to x {
+            int idx = rowBase + x
+            int bit = c[idx]
+            dark = dark + bit
+            up = -1
+            if y > 0 { up = c[idx - size] }
+
+            // ① 行连色
+            if x > 0 {
+                if bit == prev { rowRun = rowRun + 1 }
+                else {
+                    if rowRun >= 5 { score = score + 3 + (rowRun - 5) }
+                    rowRun = 1
+                }
+            }
+            // ② 列连色
+            if y > 0 {
+                if bit == up { colRun[x] = colRun[x] + 1 }
+                else {
+                    if colRun[x] >= 5 { score = score + 3 + (colRun[x] - 5) }
+                    colRun[x] = 1
+                }
+            }
+
+            // ③ 2×2 同色：以当前格为右下角（prevUp = 左上角，上一轮缓存）
+            if x > 0 and y > 0 {
+                if bit == prev and bit == up and bit == prevUp {
+                    score = score + 3
+                }
+            }
+            prevUp = up
+
+            // ④ 行内滚动 11 位窗口（覆盖 x-10..x）
+            rowWin = ((rowWin << 1) | bit) & 0x7FF
+            if x >= 10 and (rowWin == 0x5D0 or rowWin == 0x05D) { score = score + 40 }
+
+            // ⑤ 列内滚动 11 位窗口（覆盖 y-10..y）
+            int colWin = ((colWindow[x] << 1) | bit) & 0x7FF
+            colWindow[x] = colWin
+            if y >= 10 and (colWin == 0x5D0 or colWin == 0x05D) { score = score + 40 }
+
+            prev = bit
+        }
+        if rowRun >= 5 { score = score + 3 + (rowRun - 5) }
+    }
+    // 列方向收尾
+    for 0:size-1 to x {
+        if colRun[x] >= 5 { score = score + 3 + (colRun[x] - 5) }
+    }
+
+    // ⑥ 黑格比例
+    int total = size * size
+    int pct = (dark * 100) / total
+    int k2 = maths.absi(pct - 50) / 5
+    score = score + k2 * 10
+    return score
+}
+
+// ==================== format / version ====================
+func _bitlen(int x): int {
+    var n = 0
+    var v = x
+    while v != 0 { v = v >> 1; n = n + 1 }
+    return n
+}
+
+func _bch15(int data): int {
+    int d = data << 10
+    while _bitlen(d) >= 11 { d = d ^ (0x537 << (_bitlen(d) - 11)) }
+    return ((data << 10) | d) ^ 0x5412
+}
+
+func _bch18(int data): int {
+    int d = data << 12
+    while _bitlen(d) >= 13 { d = d ^ (0x1F25 << (_bitlen(d) - 13)) }
+    return (data << 12) | d
+}
+
+func _write_format(Array[int] c, int size, int version, int ecc, int mask) {
+    int data = (ECC_FORMAT_BITS[ecc] << 3) | mask
+    int bits = _bch15(data)
+    for 0:14 to i {
+        int bit = (bits >> i) & 1
+        // 左上：竖列（行 0..5 / 7..8 / size-7..size-1）
+        var rowV = 0
+        if i < 6 { rowV = i }
+        else if i < 8 { rowV = i + 1 }
+        else { rowV = size - 15 + i }
+        c[rowV * size + 8] = bit
+        // 左上：横行（i=8 落在第 7 列 —— 不是第 8 列：第 8 列那格是**暗模块**，
+        //   它在下面单独写；这里写错会与参考实现差一格，且只在部分掩码下显形）
+        var colH = 0
+        if i < 8 { colH = size - i - 1 }
+        else if i < 9 { colH = 7 }
+        else { colH = 15 - i - 1 }
+        c[8 * size + colH] = bit
+    }
+    // 暗模块
+    c[(size - 8) * size + 8] = 1
+}
+
+func _write_version(Array[int] c, int size, int version) {
+    int bits = _bch18(version)
+    for 0:17 to i {
+        int bit = (bits >> i) & 1
+        c[(i / 3) * size + (size - 11 + i % 3)] = bit
+        c[(size - 11 + i % 3) * size + (i / 3)] = bit
+    }
+}
+
+// ==================== 渲染 ====================
+// 矩阵 → 灰度字节串（1 字节/像素，0=黑 255=白），scale 像素/模块，quiet 模块静区
+export func toGray(Dict res, int scale = 4, int quiet = 4): string {
+    if not (res["ok"] as bool) { return "" }
+    int size = res["size"] as int
+    Array[string] rows = res["rows"] as Array[string]
+    int side = (size + quiet * 2) * scale
+    Array[int] px = []
+    for 0:side-1 to y {
+        int my = y / scale - quiet
+        for 0:side-1 to x {
+            int mx = x / scale - quiet
+            var dark = false
+            if my >= 0 and my < size and mx >= 0 and mx < size {
+                dark = rows[my].byte(mx) == 49
+            }
+            px.add(if dark then 0 else 255)
+        }
+    }
+    return strings.from_bytes(px)
+}
+
+// 矩阵 → ARGB8888 字节串（B,G,R,A）
+export func toARGB(Dict res, int scale = 4, int quiet = 4): string {
+    string g = toGray(res, scale, quiet)
+    Array[int] px = []
+    for g.to_bytes() to v {
+        px.add(v); px.add(v); px.add(v); px.add(255)
+    }
+    return strings.from_bytes(px)
+}

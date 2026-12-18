@@ -1,0 +1,616 @@
+// sdl_label.leno — 标签控件
+// 通过 win.addLabel({...}) 创建，支持多行、对齐、自动换行
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_font.leno" as fnt; use fnt.Font
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_core.leno" as core
+use core.SDL_Rect
+import "sdl_widget.leno" as wgt; use wgt.(Widget, HitTest, Visible)
+import "sdl_tooltip.leno" as tip
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+import "sdl_opts.leno" as dochk    // 选项对账（见 sdl_opts.leno 头部的来龙去脉 ✓）
+import strings   // 2026-10-02：逐字测宽改用 to_codepoints + from_codepoint（替代逐字符 slice ✓）
+use theme.Color
+
+export struct Label impl Widget, HitTest, Themeable, Visible {
+    // ==================== 关联常量 ====================
+    const ALIGN_LEFT   = 0   // 左对齐
+    const ALIGN_CENTER = 1   // 居中对齐
+    const ALIGN_RIGHT  = 2   // 右对齐
+
+    const TRUNCATE_NONE     = 0   // 不截断
+    const TRUNCATE_ELLIPSIS = 1   // 截断显示省略号
+    const TRUNCATE_SCROLL   = 2   // 滚动显示
+
+    string text = ""
+    float x = 0.0, y = 0.0
+    float _fontSize = 15.0       // 字体大小
+    pri string fontPath = ""        // 字体路径（空则自动匹配）
+    pri int fontStyle = 0           // 字体样式
+    Font? _font                  // 字体缓存
+    pri Color txtColor = #FFFFFFFF  // 文字色
+    pri int textAlign = ALIGN_LEFT          // 对齐（ALIGN_LEFT/CENTER/RIGHT）
+    // ★ 2026-12-08：对齐口径开关，**默认 false = 老行为**（x 是锚点）：
+    //   false ⇒ 居中时 x 是文字中心、靠右时 x 是文字右缘（手写代码一直这么用，零变化 ✓）
+    //   true  ⇒ x 是**控件框左**，按框宽 `_w` 居中/靠右（.ui 的 x/y/w/h 是框坐标 ⇒ 必须这样）
+    //   .ui 加载器与 LenoIDE 设计器预览会给 Label 自动带 align_box: true；手写 createLabel 不受影响 ✓
+    pri bool alignBox = false
+    float _w = 0.0; float _h = 16.0  // 缓存自然尺寸（供布局使用）
+    bool _loaded = false
+    bool visible = true
+    bool enabled = true
+    pri bool hover = false, wasHover = false
+    // 标签也能"像链接一样" —— 悬停变色、手型光标、可点击
+    //   卡片上的歌名/歌手要能点进详情页，而原来 Label 只做悬停提示、不接收点击 ✗
+    pri Color hovColor = 0            // 悬停时的文字色（0 = 不变色）
+    pri int _cursor = -1              // 悬停光标（-1 = 不改；SystemCursor.POINTER = 手型）
+    // 悬停时文字**右移几像素**（模仿网页链接的微位移反馈）；0 = 不动，老界面不变 ✓
+    pri float hoverShift = 0.0
+    pri func():void onClick = null    // 点击回调（null ⇒ 本标签不响应点击 ✓）
+    string _tip = ""             // 悬停提示文本（空 = 不提示）
+    // ── 截断/滚动支持 ──
+    float max_w = 0.0            // 最大显示宽度（>0 时启用截断或滚动）
+    pri int truncate = TRUNCATE_NONE    // 截断模式（TRUNCATE_NONE/ELLIPSIS/SCROLL）
+    // `TRUNCATE_SCROLL` 原来**只在悬停时**滚（静止就复位）——
+    //   底栏那种"只有一行标题、用户不会去悬停"的位置，希望它一直跑马灯 ⇒ `scroll_always: true` ✓
+    pri bool scrollAlways = false
+    pri string fullText = ""        // 完整文本（截断模式下 tooltip 用）
+    pri float scrollOffset = 0.0    // 滚动偏移（像素）
+    pri int scrollDir = 1           // 滚动方向: 1=右→左, -1=左→右
+    pri int scrollLastTick = 0      // 上次滚动时间戳
+    // ★ 渲染测量缓存：text 不变时避免每帧 measureString(text)
+    pri float cachedTextW = 0.0     // 缓存的文字宽度
+    pri string cachedTextKey = "\x01"  // 缓存对应的 text（用不可见字符做初值避免空串歧义）
+    pri string cachedTruncText = ""    // _truncatedText 结果缓存
+    pri string cachedTruncKey = "\x01" // _truncatedText 对应的 text 键
+    pri float cachedTruncW = -1.0
+    // ── 多行 / 自动换行 ──
+    // 两者都**默认关** ⇒ `_lines` 保持空 ⇒ 渲染走的还是原来的单行路径，老界面逐像素不变 ✓
+    pri bool wrap = false             // 按宽度自动折行（宽度取 `wrap_w`，未给则取 `max_w`）
+    pri float wrapW = 0.0             // 折行宽度（0 = 用 `max_w`）
+    pri Array[string] lines = []      // 排版后的行（**仅在多行/换行启用时非空** ⇒ 空即老路径 ✓）
+    pri float lineH = 0.0             // 行高（= "Ag" 自然高，与单行的垂直居中口径一致 ✓）
+
+    pri func ensure_font() {
+        if _font == null or not _font.ok {
+            if _font != null and _font.ok { fnt.releaseFont(_font) }
+            // ★ 2026-12-10：样式**在申请时**一起给（acquireFont/Auto 的第 3 参），不能拿到
+            //   共享 Font 再 setStyle —— 字体池按 path+字号+样式复用，setStyle 会把同一个
+            //   Font 对象就地改掉，同字号的所有控件（标题栏 / 页签 / 菜单）跟着一变。
+            //   实测：LenoIDE 打开设计器，main.ui 里有 font_size:14 + font_style:3 的 Label
+            //   预览 ⇒ 标题栏与页签全变成「粗 + 斜」。
+            if fontPath != "" {
+                _font = fnt.acquireFont(fontPath, _fontSize, fontStyle)
+            } else {
+                _font = fnt.acquireFontAuto(_fontSize, fontStyle)
+            }
+        }
+    }
+
+    // ==================== set 初始化 ====================
+    // Label 认的键 ✓（含 `w`/`h` —— 它们**不在**这里被读取，见下面 set() 里的显式提示 ✓）
+    func set(Dict opts) {
+        // ★ 两个坑在这里显式提示（2026-09-29）：
+        //   ① `w`/`h` 传入**不生效** ✗ —— 布局尺寸归**父容器**管（add(label, {basis: N}) ✓）
+        //   ② 其他不认识的键 ⇒ 一行警告 + 近名提示 ✓（此前静默丢弃 ✗）
+        for ["w", "h"] to sz {
+            if opts.has(sz) {
+                dochk.warn_once("Label", sz,
+                    "Label：'" + sz + "' 不生效 —— 布局尺寸请写在 add(label, {basis: N}) 里 ✓（父容器决定尺寸）")
+            }
+        }
+        Theme th = theme.getTheme()
+        txtColor = th.txt
+        text      = opts.get("text", "")
+        x         = opts.get("x", 0)
+        y         = opts.get("y", 0)
+        _fontSize = opts.get("font_size", 15)
+        fontPath = opts.get("font_path", "")
+        fontStyle = opts.get("font_style", 0)
+
+        if opts.get("text_color") is Color => t { txtColor = t }
+        // 可点击文字的悬停色与光标（2026-10-26 ✓）
+        if opts.get("hover_color") is Color => t { hovColor = t }
+        _cursor = opts.get("cursor", -1)
+        hoverShift = opts.get("hover_shift", 0.0)
+
+        // 对齐
+        textAlign = opts.get("align", ALIGN_LEFT)
+        alignBox = opts.get("align_box", false)
+
+        ensure_font()
+        if _font.ok {
+            if text != "" { var[float, float](_mw, _mh) = _font.measureString(text); _w = _mw } else { _w = 0.0 }
+            var[float, float](_agw, _agh) = _font.measureString("Ag"); _h = _agh
+        } else { _w = 0.0; _h = 16.0 }
+        // hover/_wasHover 默认见字段声明
+        _tip = opts.get("tip", "")
+        // 截断/滚动支持
+        max_w = opts.get("max_w", 0.0)
+        truncate = opts.get("truncate", TRUNCATE_NONE)
+        scrollAlways = opts.get("scroll_always", false)
+        fullText = text
+        scrollOffset = 0.0
+        scrollDir = 1
+        scrollLastTick = 0
+        // ── 多行 / 自动换行（都默认关 ⇒ `_lines` 为空 ⇒ 渲染仍走原单行路径 ✓）──
+        wrap = opts.get("wrap", false)
+        wrapW = opts.get("wrap_w", 0.0)
+        relayout_lines()
+        visible = opts.get("visible", true)
+        enabled = opts.get("enabled", true)
+        _loaded = true
+    }
+
+    // ==================== 多行排版 ====================
+    // 该函数是「多行/自动换行」的唯一实现点，三个要点：
+    //   ① 触发条件：显式 `wrap:true`，**或**文本里自带 `\n`；两者都不满足 ⇒ `_lines` 清空、
+    //      走原来的单行绘制 ⇒ 老界面逐像素不变 ✓（所以它不会在任何老用法上产生副作用 ✓）
+    //   ② 折行宽度：`wrap_w` > 0 用它，否则退回 `max_w`（都不给就没法折行 ⇒ 只按 `\n` 分行 ✓）
+    //   ③ 排版结果写回 `_w/_h`（自然尺寸），这样布局容器/`_h` 垂直居中都能直接用 ✓
+    pri func relayout_lines() {
+        if _font == null or not _font.ok { lines = []; lineH = 0.0; return }
+        // ⚠ `split()` 返回的元素是 `any` ⇒ 必须显式标注为 `Array[string]`（否则 `raw[i]` 拿到 any 会报类型不匹配 ✗；
+        //   与 `sdl_edit.leno` 的 `_lines = text...split("\n")` 同款写法 ✓）
+        Array[string] raw = text.lines()
+        float bw = wrapW
+        // ★ 2026-11-06 反哺：折行宽度优先用**布局实际给的宽**（`_w`），
+        //   其次才是 `max_w`。原来只认这两个参数 ⇒ 被容器拉宽/压窄后折行位置不变 ✗
+        if bw <= 0.0 { bw = _w }
+        if bw <= 0.0 { bw = max_w }
+        bool wantWrap = wrap and bw > 0.0
+        if raw.len() <= 1 and not wantWrap { lines = []; lineH = 0.0; return }
+        var[float, float](agw, agh) = _font.measureString("Ag")
+        lineH = agh
+        Array[string] out = []
+        for raw.len() to i {
+            string ln = raw[i]
+            if not wantWrap {
+                out.add(ln)
+                continue
+            }
+            // 贪心折行：逐字符累加宽度，超宽就断行（不切词 —— 中文逐字断行、西文按字符断，
+            // 对界面文案足够；真要按词断行是另一个量级的复杂度，此处不做 ✓）
+            string cur = ""
+            float curW = 0.0
+            int n = ln.len()
+            // ★ 2026-10-02 收编：原先逐字符（旧口径，slice 不含 end）`ln.slice(k, k+1)` 每轮**从头扫**到第 k 个字符（整段 O(n²)）
+            //   ⇒ 改为一趟 `to_codepoints` 取码点 + `from_codepoint` 还原单字符串喂 measureString ✓
+            //   等价：`from_codepoint(to_codepoints(s)[k]) == s.slice(k, k)`（对拍 0 分歧 ✓；新口径含 end）
+            Array[int] cps = strings.to_codepoints(ln)
+            for n to k {
+                string ch = strings.from_codepoint(cps[k])
+                var[float, float](cw, chh) = _font.measureString(ch)
+                if cur != "" and curW + cw > bw {
+                    out.add(cur)
+                    cur = ch; curW = cw
+                } else {
+                    cur = cur + ch; curW = curW + cw
+                }
+            }
+            out.add(cur)
+        }
+        lines = out
+        float mx = 0.0
+        for out.len() to i {
+            var[float, float](lw, lh) = _font.measureString(out[i])
+            if lw > mx { mx = lw }
+        }
+        _w = mx
+        _h = lineH * _float(out.len())
+    }
+
+    // ==================== 设置方法 ====================
+    func set_text(string t)        {
+        // ★ 2026-11-17：**内容真变了才请求重绘**（原来不 mark，全靠应用挂定时器 autoRedraw 兜底 ⇒
+        //   应用每拍都全窗重绘，哪怕标签根本没变 ✗）。有了这一句，应用才能把定时器的
+        //   `autoRedraw` 关掉，做到"变了才画" ✓
+        if t == text { return }
+        core.markFrameRedraw()                // 变才画；局部重绘已删除 ⇒ 这里请求整窗 ✓
+        text = t
+        fullText = t
+        scrollOffset = 0.0
+        scrollLastTick = 0
+        cachedTextKey = "\x01"   // text 变化，缓存失效
+        cachedTruncKey = "\x01"
+        if _font != null and _font.ok {
+            _w = textWidth()
+            var[float, float](_agw, _agh) = _font.measureString("Ag"); _h = _agh
+        }
+        relayout_lines()         // 多行/换行启用时按新文本重排 ✓（未启用则只是清空 `_lines` ✓）
+    }
+    func set_text_color(Color color) { txtColor = color }
+    // 可点击标签：悬停色 / 手型光标 / 点击回调（2026-10-26 ✓）
+    func set_hover_color(Color c) { hovColor = c }
+    func set_cursor(int c) { _cursor = c }
+    func on_click(func():void cb) { onClick = cb }
+    func is_clickable(): bool { return onClick != null }
+    func set_font_size(float s) {
+        _fontSize = s
+        if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null
+        // 字号变了 ⇒ 行宽/行高全变 ⇒ 必须重排（`_ensure_font` 先补回字体，否则 `_relayout_lines` 会空转 ✓）
+        ensure_font()
+        _remeasure()             // ★ 自然尺寸也必须按新字号重测（见 _remeasure 注释）
+        relayout_lines()
+    }
+    func set_font_path(string p) {
+        fontPath = p
+        if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null
+        ensure_font()
+        _remeasure()
+        relayout_lines()
+    }
+    // 换样式 = 换一个池里的 Font（见 ensure_font 的注释）：
+    //   共享 Font 上 setStyle 会污染同字号的所有控件，所以先释放再按新样式重新申请。
+    func set_font_style(int style) {
+        fontStyle = style
+        if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null
+        ensure_font()
+        _remeasure()             // 加粗会改字宽 ⇒ 自然宽必须重测（漏了就是"标题莫名被截断"✗）
+        relayout_lines()
+    }
+
+    // ★ 2026-12-11（Aria 实测：榜单详情里加粗的歌名全都变成 "如..." / "黄..."）：
+    //   换字体（字号 / 路径 / 样式）**只换字体不够** —— `_w` 有两个身份：
+    //     ① 布局的 flex basis（`add` 时按 `get_w()` 捕获为自然宽）
+    //     ② 截断上限（`truncLimit()` 在 `max_w<=0` 时就是 `_w`）
+    //   加粗前 `_w` = 常规字宽（比加粗窄 ~5~8%），加粗后 `truncLimit() < msw`
+    //   ⇒ **每个加粗标题都必然截断**，而且是"两三个字 + ..."，与列宽无关 ✗
+    //   ⇒ 三个 set_font_* 都必须在换字体后重测一次（并且让 `textWidth()` 的缓存失效 ✓）
+    pri func _remeasure() {
+        cachedTextKey = "\x01"
+        cachedTruncKey = "\x01"
+        if _font != null and _font.ok {
+            if text != "" {
+                var[float, float](_mw, _mh) = _font.measureString(text)
+                _w = _mw
+            } else {
+                _w = 0.0
+            }
+            var[float, float](_agw, _agh) = _font.measureString("Ag")
+            _h = _agh
+        } else {
+            _w = 0.0; _h = 16.0
+        }
+    }
+    func set_align(int a) { textAlign = a }
+    func set_align_box(bool b) { alignBox = b }
+    func set_tip(string t) { _tip = t }
+    func set_visible(bool v) { visible = v }
+    func is_visible(): bool { return visible }
+    func set_enabled(bool e) { enabled = e }
+    func is_enabled(): bool { return enabled }
+    func set_max_w(float w) { max_w = w; cachedTruncKey = "\x01"; relayout_lines() }
+    func set_truncate(int mode) { truncate = mode; scrollOffset = 0.0; scrollLastTick = 0; cachedTruncKey = "\x01" }
+    // 多行/换行开关（运行时可改 ✓）
+    func set_wrap(bool v) { wrap = v; relayout_lines() }
+    func set_wrap_w(float w) { wrapW = w; relayout_lines() }
+    // 供上层查询是否处于多行模式（如按钮内嵌 Label 想按内容自适应高度 ✓）
+    func is_multiline(): bool { return lines.len() > 1 }
+    func get_lines(): int { return lines.len() }
+
+    // ★ 获取文字宽度（带缓存，text 不变时直接复用）
+    pri func textWidth(): float {
+        if text == cachedTextKey { return cachedTextW }
+        if _font != null and _font.ok {
+            var[float, float](_mw, _mh) = _font.measureString(text)
+            cachedTextW = _mw; cachedTextKey = text
+            return _mw
+        }
+        return 0.0
+    }
+
+    // ── 实际生效的截断上限：min(max_w, 盒子宽度) ──
+    // 原来只看 `max_w`，于是**盒子比 max_w 窄时会把整段文字画出去、
+    //   直接压到相邻控件上**（实测：150px 的盒子里放 600 上限的长路径，糊在右边的参照文本上 ✗）。
+    //   `max_w` 的语义是"上限"，盒子才是硬边界 ⇒ 取两者较小值。
+    //   `_w <= 0`（还没被布局分配宽度）时退回 max_w，保持旧行为 ✓
+    pri func truncLimit(): float {
+        // **盒子就是硬边界** —— 没给 `max_w` 时也要按布局分配的 `_w` 裁。
+        //   之前 `max_w <= 0` 直接返回 0（不裁）⇒ 长标题整段画出去、压到隔壁卡片上
+        //   （实测：音乐应用的横卡标题"仿佛即将分开却又不散"糊在右边那张卡上 ✗）。
+        //   `max_w` 的语义是"额外上限"，不是"是否裁剪的开关" ✓
+        //   · `wrap` 折行时由行宽控制，不参与截断（否则会把折行内容吃掉 ✗）
+        //   · `_w <= 0`（布局还没分配宽度）仍不裁，保持旧行为 ✓
+        if wrap { return 0.0 }
+        if max_w <= 0.0 { return if _w > 0.0 then _w else 0.0 }
+        if _w > 0.0 and _w < max_w { return _w }
+        return max_w
+    }
+
+        // ── 截断文本：测量并裁剪出适合上限的 "前缀...后缀" 形式 ──
+    pri func truncatedText(): string {
+        float lim = truncLimit()
+        if lim <= 0.0 or _font == null or not _font.ok { return text }
+        // ★ 结果缓存：text + 上限 不变时直接复用（上限含 _w ⇒ 盒子变窄会自然重算 ✓）
+        if text == cachedTruncKey and lim == cachedTruncW { return cachedTruncText }
+        cachedTruncKey = text; cachedTruncW = lim
+        var[float, float](msw, msh) = _font.measureString(text)
+        if msw <= lim { cachedTruncText = text; return text }
+        // 省略号宽度
+        string ellipsis = "..."
+        var[float, float](esw, esh) = _font.measureString(ellipsis)
+        float avail = lim - esw
+        if avail <= 0.0 { return ellipsis }
+        // 从尾部截取后缀（约占可用空间的 40%）
+        int textLen = text.len()
+        int tailStart = textLen
+        float tailW = 0.0
+        // ★ 2026-10-02 收编（本函数 2 处，共用这一趟）：原先两个循环都逐字符（旧口径，slice 不含 end）`text.slice(i, i+1)`
+        //   —— 每轮都要**从头扫**到第 i 个字符（整段 O(n²)）且每字符造一个临时串 ✗
+        //   等价：`from_codepoint(to_codepoints(s)[k]) == s.slice(k, k)`（对拍 0 分歧 ✓；新口径含 end）
+        Array[int] cps = strings.to_codepoints(text)
+        for textLen - 1 : 0 to i {
+            string ch = strings.from_codepoint(cps[i])
+            var[float, float](csw, csh) = _font.measureString(ch)
+            if tailW + csw > avail * 0.4 { tailStart = i + 1; break }
+            tailW = tailW + csw
+            tailStart = i
+        }
+        string tail = text.slice(tailStart, textLen - 1)
+        // 从头部截取前缀（填满剩余空间）
+        float headW = 0.0
+        int headEnd = 0
+        for 0 : textLen - 1 to i {
+            string ch = strings.from_codepoint(cps[i])
+            var[float, float](csw, csh) = _font.measureString(ch)
+            if headW + csw > avail - tailW { headEnd = i; break }
+            headW = headW + csw
+            headEnd = i + 1
+        }
+        string head = text.slice(0, headEnd - 1)
+        string result = head + ellipsis + tail
+        cachedTruncText = result
+        return result
+    }
+
+    // ==================== 查询方法 ====================
+    func get_text(): string  { return text }
+    func get_x(): float      { return x }
+    func get_y(): float      { return y }
+    func get_w(): float      { return _w }
+    func get_h(): float      { return _h }
+    // ★ 2026-10-29 反哺：内部已有 hover 字段，但没暴露 ⇒ 补成与 Button/Card 同名 ✓
+    func is_hover(): bool    { return hover }
+    func set_pos(float px, float py) { x = px; y = py }
+    // ★ 2026-11-06 反哺：宽度变了要**重新折行**
+    //   原来 `set_size` 只存宽高 ⇒ 多行 Label 被容器拉宽/压窄后，折行还是按旧宽度算的，
+    //   文字会溢出或被截断（微博式评论区实测 ✗）。只在宽度**真的变了**时重排，避免每帧空转 ✓
+    func set_size(float sw, float sh) {
+        bool need = wrap and sw > 0.0 and sw != _w
+        _w = sw
+        _h = sh
+        if need { relayout_lines() }
+    }
+
+    // 按当前排版算**内容高**（多行 = 行数 × 行高；单行 = 字体行高）
+    //   ★ 2026-11-06 反哺：上层要"内容自动撑高"（评论区正文、长签名）时，
+    //     原来只能拿到文字宽度（`textWidth` 还是 pri 的），高度只能靠字符数猜 ✗
+    func measure_h(): float {
+        if _font == null or not _font.ok { return 0.0 }
+        if lines.len() > 1 { return lineH * _float(lines.len()) }
+        var[float, float](_tw, _th) = _font.measureString(if text == "" then " " else text)
+        return _th
+    }
+
+    // 内容宽（多行时取最长一行，单行取文字宽）—— 需要按内容撑宽时用 ✓
+    func measure_w(): float {
+        if _font == null or not _font.ok { return 0.0 }
+        if lines.len() > 1 {
+            float mx = 0.0
+            for lines to ln {
+                var[float, float](lw, lh) = _font.measureString(ln)
+                if lw > mx { mx = lw }
+            }
+            return mx
+        }
+        return textWidth()
+    }
+
+    // 悬停提示 + 悬停变色 + 手型光标；挂了 `on_click` 才响应点击（默认不抢事件 ✓）
+    // ★ 2026-12-06：HitTest —— 容器把指针按键/滚轮只投给命中的子控件（见 sdl_widget.HitTest）
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + get_w() and my >= y and my <= y + get_h()
+    }
+
+    func process(Event ev) {
+        if not _loaded or not enabled or not visible { return }
+        var[float, float](mx, my) = ev.mousePos()
+        if ev.isMouseMotion() {
+            // ★ 弹层捕获：与 Button/Toggle 等控件一致，弹层打开时不响应 hover
+            if core.inPopupCapture(mx, my) { hover = false; return }
+            wasHover = hover
+            hover = mx >= x and mx <= x + _w and my >= y and my <= y + _h
+            // hover 变色 ⇒ 状态变化要重绘（和 Button 同一套：变了才整帧重绘 ✓）
+            if hover != wasHover and hovColor != 0 { core.markFrameRedraw() } else { core.markFrameMotion() }
+            if hover and _cursor >= 0 { core.requestCursor(_cursor) }
+            // 截断模式：hover 时显示完整文本
+            if hover and truncate == TRUNCATE_ELLIPSIS and max_w > 0.0 and fullText != "" {
+                tip.tipReport(fullText, mx, my)
+            } else if hover and _tip != "" {
+                tip.tipReport(_tip, mx, my)
+            }
+            return
+        }
+        // ---- 点击（只有挂了回调才处理；与 Button 一致：按下即触发 ✓）----
+        if onClick == null { return }
+        if ev.isMouseButtonDown() and ev.mouseButton() == 1 {
+            if mx >= x and mx <= x + _w and my >= y and my <= y + _h {
+                hover = true
+                onClick()
+            }
+        }
+    }
+
+    // ==================== 渲染 ====================
+    func render(Renderer r) {
+        if not _loaded or not enabled or not visible { return }
+        ensure_font()
+        if _font == null or not _font.ok { return }
+        if text == "" { return }
+        // 悬停高亮：所有绘制路径统一走 `tcol`（0 = 不变色 ✓）
+        Color tcol = txtColor
+        if hover and hovColor != 0 { tcol = hovColor }
+
+        // ── 多行 / 自动换行 ──
+        // 只在 `_lines` 有 2 行以上时接管；单行 ⇒ 继续走下面的原路径（逐像素不变 ✓）。
+        // 与截断/滚动互斥：那两个模式有自己的单行语义（省略号/横向滚动）✓
+        if truncate == TRUNCATE_NONE and lines.len() > 1 {
+            float lh = lineH
+            if lh <= 0.0 {
+                var[float, float](_aw, _ah) = _font.measureString("Ag")
+                lh = _ah
+            }
+            float totalH = lh * _float(lines.len())
+            float y0 = y
+            // 与单行同一口径：控件高 `_h` 超过文字总高时整体垂直居中 ✓
+            if _h > totalH { y0 = y + (_h - totalH) / 2.0 }
+            for lines.len() to i {
+                string ln = lines[i]
+                var[float, float](lw, _lh2) = _font.measureString(ln)
+                // 对齐口径见 align_dx（默认 x 是锚点；.ui 走框内对齐）
+                float dx = align_dx(lw)
+                r.drawText(_font, ln, dx, y0 + lh * _float(i), tcol)
+            }
+            return
+        }
+
+        // ── 截断模式 ──
+        if truncate == TRUNCATE_ELLIPSIS and truncLimit() > 0.0 {
+            float lim = truncLimit()
+            float msw = textWidth()
+            float hs = if hover and hoverShift > 0.0 then hoverShift else 0.0
+            if msw <= lim {
+                // 不需要截断，正常绘制
+                float drawX = align_dx(msw) + hs
+                r.drawText(_font, text, drawX, textDrawY(), tcol)
+                return
+            }
+            // 截断绘制
+            string truncText = truncatedText()
+            r.drawText(_font, truncText, x + hs, textDrawY(), tcol)
+            return
+        }
+
+        // ── 滚动模式 ──
+        // 改用 `truncLimit()` 而不是 `max_w` —— 盒宽现在是硬边界，
+        //   没传 `max_w` 的长文本同样应该能滚动（原来只认 max_w ⇒ 不传就静默不滚 ✓）
+        if truncate == TRUNCATE_SCROLL and truncLimit() > 0.0 {
+            float lim = truncLimit()
+            float msw = textWidth()
+            if msw <= lim {
+                // 不需要滚动，正常绘制
+                float drawX = align_dx(msw)
+                r.drawText(_font, text, drawX, textDrawY(), tcol)
+                return
+            }
+            // 更新滚动偏移：默认**只在悬停时滚**（静止时字幕来回跑既吵又白耗重绘）；
+            //   `scroll_always: true` 则不等悬停，一直跑马灯 ✓
+            if not hover and not scrollAlways {
+                if scrollOffset != 0.0 {
+                    scrollOffset = 0.0
+                    scrollDir = 1
+                    scrollLastTick = 0
+                    core.markFrameRedraw()
+                }
+            } else {
+                int now = core.getTicks()
+                if scrollLastTick == 0 { scrollLastTick = now }
+                int dt = now - scrollLastTick
+                if dt > 0 {
+                    scrollOffset = scrollOffset + _float(dt) * 0.03 * _float(scrollDir)
+                    scrollLastTick = now
+                }
+                // ⚠ 必须 `markFrameRedraw`（= requestRedraw），**不是** `markFrameMotion` ——
+                //   后者只标记"鼠标动过"，不请求重绘 ⇒ 只有别的定时器（如 on_tick 200ms）
+                //   把界面刷一下时滚动才前进一格，看起来就是一卡一卡 ✗
+                core.markFrameRedraw()
+            }
+            // 滚动范围：从 0 到 -(textWidth - max_w + 20)
+            float scrollRange = msw - lim + 20.0
+            if scrollDir == 1 {
+                if scrollOffset >= scrollRange {
+                    scrollOffset = scrollRange
+                    scrollDir = -1
+                }
+            } else {
+                if scrollOffset <= 0.0 {
+                    scrollOffset = 0.0
+                    scrollDir = 1
+                }
+            }
+            // 用裁剪矩形绘制（同样走统一的垂直居中口径）
+            float scrollDrawY = textDrawY()
+            SDL_Rect clip = SDL_Rect.malloc()
+            clip.x = _int(x); clip.y = _int(y)
+            clip.w = _int(lim); clip.h = _int(_h + 2)
+            r.pushClipRect(clip)
+            r.drawText(_font, text, x - scrollOffset, scrollDrawY, tcol)
+            r.popClipRect()
+            clip.free()
+            if hover { core.markFrameRedraw() }   // 只在悬停滚动时请求重绘（否则静止别再拉帧 ✓）
+            return
+        }
+
+        // ── 普通绘制 ──
+        float msw = textWidth()
+        float drawX = align_dx(msw)
+
+        // ★ 垂直居中：统一走 textDrawY()（原来只有这一分支有居中，截断/滚动分支漏了 ⇒
+        //   开了 truncate 的标签一旦被布局拉高，文字就顶上去、与同行控件不在一条线上 ✗）
+        float drawY = textDrawY()
+
+        r.drawText(_font, text, drawX, drawY, tcol)
+    }
+
+    // 文字水平起始 x —— 两种口径（★ 2026-12-08）：
+    //   alignBox = true ：`x` 是**控件框左**，按框宽 `_w` 算（与 Button/Badge 同口径）。
+    //                    `.ui` 里 x/y/w/h 本来就是框坐标 ⇒ 居中必须这样，否则文字跑出框左。
+    //   alignBox = false：`x` 是**锚点**（居中 = x 是文字中心、靠右 = x 是文字右缘）。
+    //                    手写代码的老行为，默认值 ⇒ 老程序逐像素不变（LenoCleaner 摘要卡靠它居中）。
+    pri func align_dx(float tw): float {
+        if textAlign == ALIGN_CENTER {
+            if alignBox { return x + (_w - tw) / 2.0 }
+            return x - tw / 2.0
+        }
+        if textAlign == ALIGN_RIGHT {
+            if alignBox { return x + _w - tw }
+            return x - tw
+        }
+        return x
+    }
+
+    // 单行文字在盒子内的**垂直居中** y —— 全局统一口径（2026-10-07）
+    //
+    // 为什么要有这个：当盒子高度 _h 大于文字行高时（例如 HBox 里 grow:1 的标签拿到整行高度、
+    // 或 align:3(stretch)），顶对齐画字会让文字**飘到盒子顶部**，与同一行里其它控件
+    // 不在同一条水平线上（实测：路径标签 y=10 h=30，紧邻的"输出目录：" y=16 h=18 ⇒ 差 6px ✗）。
+    // 三条单行绘制路径（普通 / 截断 / 滚动）现在都用它，行为一致 ✓
+    //
+    // ★ 2026-12-08：`.ui` 框坐标（alignBox=true）下，盒子可能故意写得比行高矮
+    //   （实测 h=14、字号15 ⇒ 行高≈18）。此时旧逻辑 `lh < _h` 不成立 ⇒ 顶对齐，
+    //   字压在框下沿、看着偏下。框坐标既然给了 h，就应该按框居中（允许负偏移）✓。
+    //   手写 Label 仍然 alignBox=false ⇒ 保留老行为，老界面逐像素零变化 ✓
+    pri func textDrawY(): float {
+        if _font == null or not _font.ok or _h <= 0.0 { return y }
+        float lh = lineH
+        if lh <= 0.0 { var[float, float](_aw, _ah) = _font.measureString("Ag"); lh = _ah }
+        if lh > 0.0 and (alignBox or lh < _h) { return y + (_h - lh) / 2.0 }
+        return y
+    }
+
+// 释放字体资源
+func dispose() {
+if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null
+}
+
+// ==================== 运行时主题切换 ====================
+func applyTheme(Theme t) {
+txtColor = t.txt
+}
+}
+
+// 工厂
+export func createLabel(Dict opts): Label {
+    Label lbl = new Label(); lbl.set(opts); return lbl
+}

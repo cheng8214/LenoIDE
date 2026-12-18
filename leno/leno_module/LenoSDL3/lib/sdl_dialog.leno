@@ -1,0 +1,388 @@
+// sdl_dialog.leno — 对话框工厂 + 对话框布局辅助工具
+import "sdl_window.leno" as wnd; use wnd.Window
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_core.leno" as core; use core.(WindowFlag, Scancode)   // Scancode 供公共 msgBox 判 ESC ✓
+import "sdl_layout.leno" as lay; use lay.(HBox, VBox)
+import "sdl_label.leno" as lbl; use lbl.Label
+import "sdl_button.leno" as btn; use btn.Button
+import "sdl_theme.leno" as theme; use theme.(Theme, Color)
+import "sdl_titlebar.leno" as tbar; use tbar.(TitleBar, createTitleBar)   // 公共 msgBox 要挂自绘标题栏 ✓
+import "sdl_overlay_dialog.leno" as ovd; use ovd.OverlayDialog          // ★ 2026-12-02：窗口内浮层版确认框
+
+// 模态对话框：默认不在任务栏显示（SDL_WINDOW_UTILITY），
+// 创建时隐藏（HIDDEN），首帧渲染完后自动 show，消除闪现。
+// 不再使用 setAlwaysOnTop（会导致切到其他应用时对话框仍浮在最上层）；
+// 改用 raise() 在创建时提升到前台，由 OS 自然管理窗口焦点。
+export func createDialogWindow(Dict style): Window {
+    // ★ 2026-11-21：**Android 没有第二个顶层窗口**（一个 Activity 只有一个 Surface）
+    //   ⇒ 自动降级成"虚拟子窗口"：不建 OS 窗口，画进自己的离屏纹理，由父窗口合成。
+    //   桌面分支**一行不动**（真窗口能 Alt-Tab / 独立最小化 / 多显示器 / 系统输入法，
+    //   这些在浮层里全要自己重做 ⇒ 不拿它换 ✓）。
+    if _os() == "android" {
+        var vwin = wnd.createVirtualWindow(style)
+        if not vwin.ok {
+            print("[LenoSDL3] 虚拟对话框创建失败（ok=false）：" + core.getError() + "\n")
+        }
+        return vwin
+    }
+    var existingFlags = style.get("flags", 0)
+    // 模态对话框默认隐藏任务栏图标（UTILITY 窗口）+ 首帧隐藏消除闪现
+    style["flags"] = (existingFlags | WindowFlag.UTILITY | WindowFlag.HIDDEN)
+    var win = wnd.createWindow(style)
+    // 恢复原始的 flags，避免污染调用方的 style 字典（失败路径也要还原 ✓）
+    style["flags"] = existingFlags
+    // ★ 2026-11-21：建窗失败必须**大声报**，不能静默继续。
+    //   实测路径：`init` 里 `ok = handle != null`（sdl_window.leno:683），而这里从不判 ok
+    //   ⇒ null 句柄会一路传给 raise / SDL_SyncWindow / getSize / createRenderer，
+    //     布局被压成 0×0、窗口 ID 变 0 ⇒ 调用方看到的就是"点了没反应、窗口静默不出现"。
+    //   Android 上 SDL 只有一个顶层窗口，第二个原生窗口拿不到句柄，正是走这条路。
+    if not win.ok {
+        print("[LenoSDL3] 对话框窗口创建失败（ok=false）：" + core.getError() + "\n")
+        return win
+    }
+    win.raise()
+    win._dialogHidden = true
+    return win
+}
+
+// 以模态方式运行窗口（pushModal + run，嵌套安全）
+// 注意：不做 popModalIfTop 兜底——win.run() 在主循环已跑时不阻塞，
+// 模态状态由事件循环在对话框关闭时自动弹出
+// 返回 bool（★ 2026-11-08）：
+//   **true = 真的阻塞跑了模态循环**（窗口关闭后才返回）；
+//   **false = 主循环已在跑**，本次只把窗口注册进去、立即返回 —— 调用方必须靠自己的状态
+//           （比如"窗口是否已打开"标志）判断，不能假设"返回 = 已关闭" ✗
+//   详见 sdl_window 的 run()：`_runLoopActive` 是模块级的，同一进程只能有一个循环。
+export func runModal(Window win, any onEvent, any onRender): bool {
+    wnd.pushModal(win.getID())
+    // ★ 2026-11-29（用户实测）：给模态框建立 **OS 拥有者关系**，由 OS 保证它压在父窗口之上。
+    //   症状：弹出模态框后点主窗口 ⇒ 对话框掉到后面；主窗口已被模态锁死（事件全丢弃）
+    //   ⇒ 看不到框、又操作不了主窗口，应用等于卡死。
+    //   为什么不用"always-on-top"：会让框在切到别的应用时还浮在最上层；
+    //   而 raise 一次的做法依赖事件时序，OS 随后的激活仍会把主窗口压回来 ✗。
+    //   ⚠ **拥有者隐藏时不设**（收进托盘）：被拥有的窗口会跟着一起消失 ——
+    //     用户实测过"设置框根本弹不出来"✗（sdl_core.isWindowHidden ✓）
+    Ptr[u8] ph = wnd.modalParentHandle(win.getID())
+    if ph != null and win.getHandle() != null {
+        if core.isWindowHidden(ph) {
+            // 父窗口当前隐藏（收进托盘）⇒ 先记账，等它可见再补关系
+            //   （拥有者隐藏时建关系 ⇒ 被拥有的对话框会一起消失，用户实测过 ✗）
+            wnd.setModalPendingParent(win.getID(), ph)
+        } else if core.setWindowParent(win.getHandle(), ph) {
+            // 父窗口置顶 ⇒ 模态框也必须置顶（否则它仍在非 topmost 带，照样被盖）
+            if (core.getWindowFlags(ph) & WindowFlag.ALWAYS_ON_TOP) != 0 {
+                win.setAlwaysOnTop(true)
+            }
+        }
+    }
+    return win.run(onEvent, onRender)
+}
+
+// 模态对话框关闭后恢复焦点到下层窗口（由事件循环在窗口销毁时调用）
+// parentWid 为要恢复焦点的窗口 ID，-1 表示无指定窗口
+export func restoreFocus(int parentWid) {
+    if parentWid < 0 { return }
+    wnd.raiseWindow(parentWid)
+}
+
+// 非模态对话框：**同样不进任务栏**（2026-10-08 改 ✓）
+//   ⚠ 先前这里写"正常窗口标志（出现在任务栏）" ✗ —— 实测：非模态弹窗（含音乐下载器那个
+//     下载窗口 ✓）在任务栏多出一条，看着像另一个程序 ✗ ⇒ 与模态那条统一：带 UTILITY ✓
+export func createModelessDialog(Dict style): Window {
+    // ★ 2026-11-21：同 createDialogWindow —— Android 走虚拟子窗口（见上面那段说明 ✓）
+    if _os() == "android" {
+        var vwin2 = wnd.createVirtualWindow(style)
+        if not vwin2.ok {
+            print("[LenoSDL3] 虚拟非模态对话框创建失败（ok=false）：" + core.getError() + "\n")
+        }
+        return vwin2
+    }
+    var existingFlags = style.get("flags", 0)
+    style["flags"] = (existingFlags | WindowFlag.UTILITY | WindowFlag.HIDDEN)
+    var win = wnd.createWindow(style)
+    style["flags"] = existingFlags
+    // ★ 2026-11-21：同 createDialogWindow —— 建窗失败要出声（见上面那段说明 ✓）
+    if not win.ok {
+        print("[LenoSDL3] 非模态对话框窗口创建失败（ok=false）：" + core.getError() + "\n")
+        return win
+    }
+    win._dialogHidden = true
+    // ★ 2026-12-06（用户实测）：非模态框也要建立 **OS 拥有者关系**（与 runModal 同口径）。
+    //   症状：下载窗口打开后点主窗口 ⇒ 下载窗口沉到主窗口后面，像"不见了"✗。
+    //   非模态相对模态只该差"不吞主窗口事件"；z 序仍应由 OS 保证 ——
+    //   被拥有的窗口恒在拥有者之上，不依赖 raise() 的事件时序 ✓
+    //   ⚠ 拥有者隐藏时（收进托盘）不设：被拥有的窗口会跟着一起消失 ⇒ 记账、等它可见再补
+    Ptr[u8] ph = wnd.modalParentHandle(win.getID())
+    if ph != null and win.getHandle() != null {
+        if core.isWindowHidden(ph) {
+            wnd.setModalPendingParent(win.getID(), ph)
+        } else if core.setWindowParent(win.getHandle(), ph) {
+            // 父窗口置顶 ⇒ 对话框也必须置顶（否则仍在非 topmost 带，照样被盖 ✓）
+            if (core.getWindowFlags(ph) & WindowFlag.ALWAYS_ON_TOP) != 0 {
+                win.setAlwaysOnTop(true)
+            }
+        }
+    }
+    return win
+}
+
+// ==================== 对话框布局辅助工具 ====================
+// 解决三个问题：
+// 1. Label 的 _align 基于 x 锚点（非 x+_w/2），居中时需用 w:1 让 VBox 定位到中心
+// 2. 按钮行 HBox 需 align:3(stretch) 撑满宽度后 justify:1 居中
+// 3. 属性行 value 列需 max_w + truncate 才能自动截断
+
+// 创建对话框 Label
+// align: 0=左 1=中 2=右（这是 VBox 的交叉轴对齐方式，不是 Label 内部 _align）
+//
+// ★ 关键设计：Label 内部始终用 _align=0（左对齐），由 VBox 的交叉轴 align 控制位置
+//   - align=0(左)：VBox 把 Label 放在 padX 处，文字从那里开始 → 左对齐 ✓
+//   - align=1(中)：VBox 把 Label 左边缘放在窗口中心，文字从中心开始绘制 → 视觉居中 ✓
+//   - align=2(右)：VBox 把 Label 放在右侧，文字从右边开始 → 右对齐 ✓
+//   如果 Label 也设 _align=1，会导致"双重居中"，文字偏移到错误位置！
+//
+// 不再传 `w`/`h`（原来那句"宽度策略"其实是误解 ✗）
+//   Label 的 `w`/`h` **根本不被 set() 读取** —— 布局尺寸归**父容器**管（`add(label, {basis: N})`）✗
+//   传了只会让**每条标签**刷一行 `[ui] Label：'w' 不生效 …` 告警 ✗（实测：一开弹窗就满屏 ✓）
+//   而尺寸语义**完全不变**（本来就已被忽略 ⇒ 写 w:300 / w:1 时它就已经不起作用了 ✗）⇒ 直接去掉 ✓
+export func dialogLabel(string text, float fontSize, Color color = 0, int align = 0): Label {
+    // color=0 表示未指定颜色，从主题读取
+    if color == 0 { Theme th = theme.getTheme(); color = th.txt }
+    // ⚠ `align`（形参）是**容器**的交叉轴对齐（0=左 1=中 2=右），不是 Label 内部对齐 ✓
+    //   本函数内部一律 `align: 0`；要**真正居中**（每行以 x 锚点为中心绘制）请调用方自己用
+    //   `createLabel({..., align: 1})` + `add(..., {align: 1})` —— 公共 msgBox 就是这么做的 ✓
+    return lbl.createLabel({x:0, y:0, text:text, font_size:fontSize, text_color:color, align:0})
+}
+
+// 创建属性行（Label + Value 左右排列，value 自动滚动）
+// maxW: value 列的最大宽度（用于滚动/截断），一般取 对话框宽 - padX*2 - labelW - spacing
+//
+// ★ 溢出策略：truncate=2（滚动模式）
+//   - 短文本：正常显示
+//   - 长文本：在 max_w 范围内自动来回滚动（marquee 效果）
+//   - 对比 truncate=1（截断为 ...+tooltip）：路径等长文本用滚动更直观
+export func dialogPropRow(string label, string value, float maxW): HBox {
+    // ★ w:1 而非硬编码 300，让 VBox align:3(stretch) 时 cw=innerW 自动撑满
+    HBox row = lay.createHBox({x:0, y:0, w:1, h:22, pad_x:0, pad_y:0, spacing:8})
+    // ★ 从主题读取颜色，确保浅色/深色主题下文字都清晰可见
+    Theme th = theme.getTheme()
+    Color lc = th.txtDim   // 标签列用暗淡色
+    Color vc = th.txt             // 值列用主文字色
+    // ★ 不传 `w`/`h`（Label 不读它们 ✗，传了只会刷 [ui] 告警）—— 宽度已由下面的 `basis:80` / `grow:1` 决定 ✓
+    Label l = lbl.createLabel({x:0, y:0, text:label, font_size:13, text_color:lc})
+    float vmw = maxW
+    if vmw <= 0.0 { vmw = 260.0 }
+    // ★ truncate=2: 滚动模式（长文本自动 marquee 滚动）
+    Label v = lbl.createLabel({x:0, y:0, text:value, font_size:13, text_color:vc, max_w:vmw, truncate:2})
+    row.add(l, {grow:0, shrink:0, basis:80, align:0})
+    row.add(v, {grow:1, shrink:1, align:0})
+    return row
+}
+
+// 创建居中按钮行（HBox 内按钮居中排列）
+// ★ 调用方需将返回的 HBox 添加到 VBox 时使用 {align:3}(stretch) 撑满宽度
+export func dialogButtonRow(Array[Button] buttons, float spacing = 8.0): HBox {
+    // ★ w:1 而非硬编码 300，让 VBox align:3(stretch) 时 cw=innerW 自动撑满
+    HBox row = lay.createHBox({x:0, y:0, w:1, h:34, pad_x:0, pad_y:0, spacing:spacing, justify:1})
+    for buttons.len() to i {
+        row.add(buttons[i], {grow:0, shrink:0, basis:buttons[i].get_w(), align:0})
+    }
+    return row
+}
+
+// 创建弹性间隔（grow:1 把后续内容推到底部）
+// 不再传 `w:1/h:1` —— Label 的 `w`/`h` 压根不被 set() 读取 ✗
+//   （弹性由调用方的 `add(..., {grow:1, shrink:1})` 决定 ✓）⇒ 传了只会刷两条 [ui] 告警 ✗
+export func dialogSpacer(): Label {
+    return lbl.createLabel({x:0, y:0, text:""})
+}
+
+// ==================== 对话框通用件：自绘标题栏 + 外框底色 ====================
+// 让"应用自己手搓的弹窗"与公共 msgBox **同一套外观**（自绘标题栏 + 能分辨的底色/描边 ✓）
+//   ⚠ 三个都是实测反馈出来的坑：
+//     ① 原来弹窗是**系统原生边框** ⇒ 与主窗口"无边框 + 自绘条"的风格不一致 ✗
+//     ② 原来底色用 `theme.bg` = 与页面同色 ⇒ "撞色到看不出这是弹窗" ✗
+//     ③ TitleBar 的 ✕ 只置 `closeRequested`，**得调用方接 on_close** ⇒ 不接就是"点 ✕ 没反应" ✗
+
+// 自绘标题栏高度：窗口总高 = 本值 + 内容高 ✓
+export const DIALOG_TB_H = 30
+
+// 给对话框挂上自绘标题栏（`TitleBar`，impl Widget ✓）
+//   · 它自己会 `SDL_SetWindowBordered(false)`（见 sdl_titlebar.leno ✓）⇒ 无边框 + 自绘条 ✓
+//   · 弹窗不需要最小化/最大化 ⇒ 关掉，只留 ✕ ✓
+//   · 弹窗**不该能拖边缩放**（2026-10-09 修 ✓）⇒ 传 `resizable:false`（理由见函数内注释 ✓）
+//   ⚠ **返回的 TitleBar 要由调用方接 `on_close`**（不接 = 点 ✕ 毫无反应 ✗），
+//     并且内容根要用 `dlg.setRootAt(root, 0, tb.get_h())` 让出高度 ✓
+//   `style`（可选）：标题栏配色（bg_color / text_color / hover_color / close_hover_color /
+//     icon_color / sep_color）—— 原来标题栏是**写死的深灰**，弹在粉色界面上像另一套皮肤 ✗
+//     
+export func dialogTitleBar(Window dlg, string title): TitleBar {
+    return dialogTitleBarEx(dlg, title, null)
+}
+
+// 同上，但可以覆盖标题栏配色（`style` 为 null / 不是 Dict ⇒ 用控件默认 ✓）
+export func dialogTitleBarEx(Window dlg, string title, any style): TitleBar {
+    // 弹窗没自己设图标时**沿用主窗口的**（"主窗口设了图标，弹窗光秃秃"）
+    //   主窗口那个图标由标题栏模块记着（第一个设 title_icon 的 = 主窗口 ✓ 见 sdl_titlebar ✓）
+    //   传空串 == 没传（opts.get 的默认值就是 ""）⇒ 拿不到图标时行为与以前**完全一致** ✓
+    // ★ `resizable:false`（2026-10-09 修）：TitleBar 挂载时会 `SDL_SetWindowResizable(true)`
+    //   —— 那是给**主窗口**的（去掉原生边框后 Windows 会连 WS_THICKFRAME 一起去掉 ⇒ 不补这一下
+    //   主窗口就没法拖边缩放了 ✓）；可弹窗也挂了标题栏 ⇒ 一并被"解放" ⇒ 实测
+    //   "msg 弹窗居然能改变大小" ✗（标题栏那套**手动边缘缩放**也会跟着生效，连光标都变 ✗）
+    //   ⇒ 弹窗这里显式声明"不可缩放" ✓；显式选项见 sdl_titlebar 的 `resizable` ✓
+    Dict o = {title: title, h: _float(DIALOG_TB_H), font_size: 13,
+              title_icon: tbar.appTitleIcon(),
+              resizable: false,
+              show_minimize: false, show_maximize: false}
+    // 调用方给了颜色就覆盖（没给就保持控件默认 ✓）
+    if style is Dict[string, any] => st {
+        // ★ 2026-12-08：允许覆盖标题栏高度（.ui 对话框与设计器预览的 40px 标题行对齐）
+        if st.has("h") { o["h"] = st["h"] }
+        Array[string] colorKeys = ["bg_color", "text_color", "hover_color",
+                                   "close_hover_color", "icon_color", "sep_color"]
+        for colorKeys to k {
+            if st.has(k) { o[k] = st[k] }
+        }
+    }
+    TitleBar tb = createTitleBar(o)
+    dlg.add(tb)
+    return tb
+}
+
+// 弹窗外框：`bgAlt` 打底（区别于页面的 `bg` ✓）+ `border` 色描 1px 边 ✓
+//   ⚠ 给 `runModal` 的 **render 回调**用：那层在控件**之下**（见 Window.run 的注释 ✓）⇒ 描边不会被内容盖 ✓
+export func dialogFramePaint(Renderer r, int w, int h) {
+    Theme th = theme.getTheme()
+    r.clearColor(th.bgAlt)
+    r.setColor(th.border)
+    r.drawRect(0.5, 0.5, _float(w) - 1.0, _float(h) - 1.0)
+}
+
+// ==================== 公共确认弹窗（模态、**回调式** ✓） ====================
+// 用途：确认 / 警告类一次性提示 —— 应用侧不必再各自手搓「标题 + 几行字 + 按钮行 + runModal」✓
+//   （电脑清理大师的「确认清理」与注册表「确认删除注册表」都用这一个 ✓）
+//
+// ★★ 为什么是**回调式**、而不是"返回 bool" ★★
+//   `runModal` 的实现是 `pushModal + win.run()`（见本文件末尾 ✓），而 `Window.run()` 第一句是
+//   `if _runLoopActive { return }`（sdl_window.leno ✓）——即**主循环已经在跑时它立即返回、不阻塞** ✓
+//   ⇒ 任何"在事件回调里弹窗、然后读返回值"的写法都会**在用户还没点的时候就拿到结果** ✗
+//     （对话框照样被主循环渲染出来 ⇒ "弹窗出得来"，可调用方早已按"取消"走掉 ⇒ "点确认没反应" ✗）
+//   ⇒ 只提供回调式：主循环已在跑（事件回调/定时器）⇒ 本函数立即返回、对话框交给主循环继续驱动 ✓；
+//     主循环没跑（main() 里）⇒ run() 会起循环并阻塞到窗口关闭，回调照样触发 ✓ —— 两种场景都对 ✓
+//
+// 用法：
+//   SDL3.msgBox("确认清理", lines, "开始清理", "取消", true, func() { beginClean(checked) })
+//   SDL3.msgBox("提示", lines, "知道了", "", false, null)      // 纯提示（onOk 传 null ✓）
+// 参数：
+//   title 窗口标题；lines 正文（**全部居中** ✓；第 1 行当"结论行"、字号略大 ✓）
+//   okText 主按钮文案（空 ⇒「确定」）；cancelText 次按钮文案（空 ⇒ 只有一个按钮 ✓）
+//   danger 主按钮是否 danger 配色（不可撤销的操作 ⇒ true ✓）
+//   onOk **用户点了主按钮之后**触发；点取消 / 关窗 / ESC 一律不触发 ✓
+// 尺寸：高 = 110 + 行数 × 26；宽固定 460
+//   ⚠ 按钮文案控制在 ~10 个中文字内（按钮宽度固定 150 / 130，长了会被裁 ✗）
+export func msgBox(string title, Array[string] lines, string okText, string cancelText, bool danger, func():void onOk) {
+    if okText == "" { okText = "确定" }
+    bool ask = cancelText != ""
+    int w = 460
+    int contentH = 110 + lines.len() * 26            // 正文区高度（不含标题栏 ✓）
+    var dlg = createDialogWindow({title: title, w: w, h: DIALOG_TB_H + contentH})
+    // 自绘标题栏（公共件 ✓）：与主窗口同款 —— 见 dialogTitleBar 的注释（含"✕ 要接 on_close" ✓）
+    TitleBar tb = dialogTitleBar(dlg, title)
+    // 正文根布局要**让出标题栏高度**（与主窗口 `win.setRootAt(root, 0, titleH)` 同一写法 ✓）
+    VBox root = lay.createVBox({x: 0, y: 0, w: w, h: contentH, pad_x: 34, pad_y: 20, spacing: 6})
+    dlg.setRootAt(root, 0.0, tb.get_h())
+    // ★ 正文**真居中**的正确写法（查代码归因过，别再靠猜 ✗）：
+    //   ① 布局里"交叉轴 align=1"= **把子控件的盒子居中**（`(inner - child)/2`，见 sdl_layout 的 CX/CY ✓）
+    //   ② Label 的**自然盒宽 = 文字宽**（创建时 `_w = measureString(text)`，见 sdl_label ✓）
+    //   ③ Label 自己的 `align` 是"以自身 x 为锚点画"（`dx = x - lw/2`，见 sdl_label 的绘制 ✓）
+    //   ⇒ 正确组合 = **Label 内部 align:0 + 容器 align:1**：盒子（＝文字宽）被居中、文字填满盒子 ⇒ 真居中 ✓
+    //   ✗ 若同时给 Label 设内部 align:1 ⇒ **双重居中**：`dx = x - lw/2` 在已居中的盒子上又减半个字宽
+    //     ⇒ 每行**各偏左半个文字宽**（行越长偏得越多）✗ —— 实测就是它把那几行写成偏左的 ✓
+    for lines.len() to i {
+        float fs = 13.0
+        if i == 0 { fs = 15.0 }                      // 第 1 行 = 结论行（略大 ✓）
+        root.add(dialogLabel(lines[i], fs, 0, 1), {grow: 0, shrink: 0, align: 1})
+    }
+    root.add(dialogSpacer(), {grow: 1, shrink: 1, align: 0})
+    var done = false
+    // ⚠ 两个必须这样写的点（都是实测踩出来的）：
+    //   ① 闭包**字面量**的返回类型由编译器**按函数体推断**：本回调没有任何带值 return ⇒ `func():void` ✓
+    //      ★ 2026-09-30 修好之前：字面量一律被当成 `func():any`（推断只扫块内**顶层** return、
+    //      推不出就回落 any ✗）⇒ 赋给 `func():void` 变量会报"声明类型与初始化值类型不匹配"，
+    //      当时只能绕成 `func():any` 的变量、再包一层字面量喂进按钮形参 ✗。现在直接写即可 ✓
+    //      （语言层回归：assert/test_func_literal_ret_infer.leno ✓）
+    //   ② `dlg.requestClose()` 不能省：主循环次序是「窗口级 onEvent →（关闭判定）→ 控件分发」✗
+    //      ⇒ 按钮回调（在**后面**那一步）里把 done 置真时，本次事件的关闭判定已经过去了 ⇒
+    //      不补这条关闭请求，弹窗要等**下一条事件**才关 ⇒ 观感就是"点了没反应"（而动作其实跑了 ✗）。
+    //      requestClose 走的是与点 ✕ **完全相同**的关闭路径（摘模态栈 / 清 tip / 恢复焦点 ✓）
+    func():void hitOk = func() {
+        done = true
+        dlg.requestClose()
+        if onOk != null { onOk() }
+    }
+    Button okBtn = btn.createButton({w: 150, h: 34, text: okText, type: (if danger then "danger" else "primary")})
+    okBtn.on_click(() => hitOk())
+    Array[Button] btns = [okBtn]
+    if ask {
+        Button cancelBtn = btn.createButton({w: 130, h: 34, text: cancelText, type: "dark"})
+        cancelBtn.on_click(func() { done = true; dlg.requestClose() })
+        btns.add(cancelBtn)
+    }
+    root.add(dialogButtonRow(btns, 16), {grow: 0, shrink: 0, align: 3})
+    // ★ 标题栏的 ✕ 必须**自己接**：TitleBar 的关闭按钮只把 `closeRequested` 置真（见 sdl_titlebar.leno
+    //   顶部的 "close → wantQuit（由 isCloseRequested() 查询，示例在事件循环中检查）" ✓）
+    //   ⇒ 不接 `on_close` 就是"点了 ✕ 毫无反应" ✗（实测踩到 ✓）。接着与"取消"同路：不触发 onOk ✓
+    tb.on_close(func() { done = true; dlg.requestClose() })
+    runModal(dlg,
+        func(Event ev): bool {
+            if ev.isQuit() or ev.isWindowClose() { return false }
+            // ★ 2026-11-21：Android 返回键在这里等价于 ESC = "取消这个对话框" ✓
+            //   （不声明消费也没关系：返回 false 会走关闭流程；但声明了才能在
+            //     非模态场景下让主循环知道"这一层已经处理过了" ✓）
+            if ev.isDismissKey() { ev.consumeDismiss(); return false }
+            return not done
+        },
+        // 外框底色/描边（公共件 ✓，理由见 dialogFramePaint 的注释：不能用与页面同色的 bg ✗）
+        (Renderer r) => dialogFramePaint(r, w, DIALOG_TB_H + contentH)
+    )
+}
+
+// ==================== 浮层版确认框（★ 2026-12-02）====================
+// 与上面的 `msgBox` 同一套参数/回调语义，区别只有一个：**画在父窗口里**（OverlayDialog），不开第二个 OS 窗口。
+//   为什么要有：
+//     · 独立窗口会多一条任务栏/Alt-Tab 项；Android 上根本拿不到第二个顶层窗口（框架只能降级 ✗）
+//     · 单窗口应用的观感更整；点遮罩 / ESC = 取消，与 OS 模态一致 ✓
+//   ⚠ 参数/回调用法**逐字同 msgBox**（回调式，不要写成 `if msgBoxIn(...)` ✗）
+//   ⚠ 每次调用新建一个浮层（框架的模态是**按窗口的栈** ⇒ 浮层里再弹确认框天然支持 ✓）；
+//     调用频率本来就低（删除/清空这类），不必做池化
+export func msgBoxIn(Window parent, string title, Array[string] lines, string okText, string cancelText,
+                     bool danger, func():void onOk) {
+    if okText == "" { okText = "确定" }
+    bool ask = cancelText != ""
+    int w = 460
+    int contentH = 110 + lines.len() * 26
+    OverlayDialog ov = ovd.createOverlayDialog({w: w, h: contentH + 40, title: title, title_size: 14, scrim: 60})
+    VBox root = lay.createVBox({x: 0, y: 0, w: w - 36, h: contentH, pad_x: 2, pad_y: 4, spacing: 6})
+    for lines.len() to i {
+        float fs = 13.0
+        if i == 0 { fs = 15.0 }                      // 第 1 行 = 结论行（略大 ✓ 与 msgBox 同口径）
+        root.add(dialogLabel(lines[i], fs, 0, 1), {grow: 0, shrink: 0, align: 1})
+    }
+    root.add(dialogSpacer(), {grow: 1, shrink: 1, align: 0})
+    Button okBtn = btn.createButton({w: 150, h: 34, text: okText, type: (if danger then "danger" else "primary")})
+    okBtn.on_click(func() {
+        ov.hide()
+        if onOk != null { onOk() }
+    })
+    Array[Button] btns = [okBtn]
+    if ask {
+        Button cancelBtn = btn.createButton({w: 130, h: 34, text: cancelText, type: "dark"})
+        cancelBtn.on_click(func() { ov.close() })
+        btns.add(cancelBtn)
+    }
+    root.add(dialogButtonRow(btns, 16), {grow: 0, shrink: 0, align: 3})
+    ov.set_body(root)
+    parent.addOverlayDialog(ov)
+    ov.show()
+}

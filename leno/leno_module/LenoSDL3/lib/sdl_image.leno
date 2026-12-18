@@ -1,0 +1,151 @@
+// sdl_image.leno — 图像加载/保存（**2026-12-03 起全部走 LenoImage，不再依赖 SDL3_image**）
+//
+// 之前这里用 IMG_Load / IMG_LoadTexture / IMG_LoadAnimation / IMG_Save*；
+// 现在：解码统一交给 LenoImage（stb_image + 自写 GIF + 静态 libwebp），
+//   SDL 侧只做"像素 → Surface → Texture"和"Surface → 像素"。
+//
+// 口径：LenoImage 的 px 是 BGRA8888 紧凑缓冲 = SDL_PIXELFORMAT_ARGB8888 的内存布局。
+//   SDL_Surface 布局（64 位）：flags@0, format@8, w@16, h@20, pitch@24, pixels@32。
+import ffi
+import files
+import strings
+import "Image" as limg
+import "sdl_core.leno" as core
+use core.(sdl3, ScaleMode, BlendMode)
+
+// SDL3 的 SDL_PixelFormat 是 enum（4 字节），所以布局是：
+//   flags@0  format@4  w@8  h@12  pitch@16  (pad)  pixels@24  refcount@32  reserved@40
+const SURF_OFF_FMT    = 4
+const SURF_OFF_W      = 8
+const SURF_OFF_H      = 12
+const SURF_OFF_PITCH  = 16
+const SURF_OFF_PIXELS = 24
+
+// 把像素写进 SDL **自建**的 surface（surface 自己持有 pixels，避免 malloc 泄漏）
+func _surfaceFromPixels(int w, int h, Array[int] px): Ptr[u8] {
+    sdl3 lib = core.lib()
+    if px.len() != w * h * 4 { throw "surfaceFromPixels: 像素长度不符" }
+    Ptr[u8] surf = lib.SDL_CreateSurface(w, h, core.PIXELFORMAT_ARGB8888)
+    if surf == null { return null }
+    Ptr[u8] dst = ffi.read_ptr(surf, SURF_OFF_PIXELS)
+    if dst == null { lib.SDL_DestroySurface(surf); return null }
+    ffi.write_bytes(dst, 0, strings.from_bytes(px))
+    return surf
+}
+
+// ==================== 加载 ====================
+// 从文件加载为 SDL_Surface（ARGB8888；用完需 SDL_DestroySurface）
+export func load(string path): Ptr[u8] {
+    var r = limg.decodeAutoFile(path)
+    if r.isErr() { return null }
+    var im = r.val
+    return _surfaceFromPixels(im.w, im.h, im.px)
+}
+
+// 从文件直接加载为 GPU 纹理（LenoImage 解码 → 像素直传）
+export func loadTexture(Ptr[u8] renderer, string path): Ptr[u8] {
+    return loadTextureAuto(renderer, path)
+}
+
+export func setTextureScaleMode(Ptr[u8] tex, int mode) {
+    if tex == null { return }
+    core.lib().SDL_SetTextureScaleMode(tex, mode)
+}
+
+// ==================== 像素直传 ====================
+export func textureFromPixels(Ptr[u8] renderer, int w, int h, Array[int] px): Ptr[u8] {
+    sdl3 lib = core.lib()
+    Ptr[u8] surf = _surfaceFromPixels(w, h, px)
+    if surf == null { return null }
+    Ptr[u8] tex = lib.SDL_CreateTextureFromSurface(renderer, surf)
+    lib.SDL_DestroySurface(surf)
+    if tex != null {
+        lib.SDL_SetTextureScaleMode(tex, ScaleMode.LINEAR)
+        lib.SDL_SetTextureBlendMode(tex, BlendMode.BLEND)
+    }
+    return tex
+}
+
+// 用 LenoImage 解码（PNG/JPG/GIF/BMP/TGA/WebP）→ 纹理
+export func loadTextureAuto(Ptr[u8] renderer, string path): Ptr[u8] {
+    var r = limg.decodeAutoFile(path)
+    if r.isErr() { return null }
+    var im = r.val
+    return textureFromPixels(renderer, im.w, im.h, im.px)
+}
+
+// ★ 2026-12-16：解码后按**目标像素尺寸**做 BOX 面积平均缩放再建纹理（图标小尺寸清晰度用）。
+//   为什么：48×48 图标用 LINEAR 直接画到 12~18px 时，GPU 双线性只采样 2×2 个像素（丢 3/4 以上的源像素）
+//   ⇒ 边缘锯齿/细节丢失；BOX 面积平均等价于正确的区域降采样，配合 1:1 贴图 + 物理像素对齐即清晰。
+export func loadTextureScaled(Ptr[u8] renderer, string path, int tw, int th): Ptr[u8] {
+    if tw <= 0 or th <= 0 { return null }
+    var r = limg.decodeAutoFile(path)
+    if r.isErr() { return null }
+    var im = r.val
+    if im.w != tw or im.h != th {
+        im = limg.resize(im, tw, th, 0)   // 0 = MODE_BOX（面积平均）
+    }
+    return textureFromPixels(renderer, tw, th, im.px)
+}
+
+// ==================== 保存 ====================
+// 把 surface 的像素读成 LenoImage 的 Image（要求 surface 是 ARGB8888；其它格式先转换）
+func _imageFromSurface(Ptr[u8] surface): limg.Image {
+    sdl3 lib = core.lib()
+    Ptr[u8] s = surface
+    int fmt = _int(ffi.read_int(s, SURF_OFF_FMT))
+    if fmt != core.PIXELFORMAT_ARGB8888 {
+        Ptr[u8] conv = lib.SDL_ConvertSurface(surface, core.PIXELFORMAT_ARGB8888)
+        if conv != null { s = conv }
+    }
+    int w = _int(ffi.read_int(s, SURF_OFF_W))
+    int h = _int(ffi.read_int(s, SURF_OFF_H))
+    int pitch = _int(ffi.read_int(s, SURF_OFF_PITCH))
+    Ptr[u8] px = ffi.read_ptr(s, SURF_OFF_PIXELS)
+    Array[int] out = []
+    for 0:h - 1 to y {
+        var row = strings.to_bytes(_str(ffi.read_bytes(px, pitch * y, w * 4)))
+        for row to b { out.add(b) }
+    }
+    if s != surface { lib.SDL_DestroySurface(s) }
+    return limg.fromPixels(w, h, out)
+}
+
+export func savePNG(Ptr[u8] surface, string path): bool {
+    if surface == null { return false }
+    var r = limg.encodePNGFile(_imageFromSurface(surface), path)
+    return r.isOk()
+}
+
+export func saveJPG(Ptr[u8] surface, string path, int quality): bool {
+    if surface == null { return false }
+    var img = _imageFromSurface(surface)
+    var r = limg.encodeJPEG(img, quality)
+    if r.isErr() { return false }
+    try {
+        files.write(path, r.val)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+export func saveBMP(Ptr[u8] surface, string path): bool {
+    if surface == null { return false }
+    var r = limg.encodeBMP(_imageFromSurface(surface))
+    if r.isErr() { return false }
+    try {
+        files.write(path, r.val)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+export func saveWEBP(Ptr[u8] surface, string path, int quality): bool {
+    // WebP **编码**没有编进 image_native（只编了解码）⇒ 明确失败，不静默存成别的格式
+    if surface == null or path == "" or quality < 0 { return false }
+    return false
+}
+
+export func version(): int { return 0 }

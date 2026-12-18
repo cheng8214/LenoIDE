@@ -1,0 +1,459 @@
+// sdl_event.leno — SDL3 事件封装（基于 cstruct，无需手动偏移）
+//
+// 用法：
+//   var ev = SDL3.createEvent()
+//   while ev.poll() {
+//       if ev.isKeyDown() { print($"按下: {ev.scancode()}") }
+//       if ev.isTextInput() { print($"输入: {ev.text()}") }
+//   }
+import ffi
+import "sdl_core.leno" as core
+use core.(sdl3, SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent, SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent, SDL_WindowEvent, SDL_DropEvent)
+
+sdl3 _lib = core.lib()
+
+// ==================== 坐标几何偏移（虚拟子窗口）====================
+// ★ 2026-11-21：虚拟子窗口寄生在父窗口里，SDL 给的事件坐标是**父窗口**的。
+//   派发前把坐标减掉子窗口左上角、再除以缩放，就变成子窗口自己的局部坐标
+//   ⇒ 所有控件的命中判断（都走 `ev.mousePos()`）**零改动** ✓
+//   默认 (0,0,1.0) ⇒ 一次三元判断都省掉（不影响普通窗口的每帧开销 ✓）
+var _geoX = 0.0
+var _geoY = 0.0
+var _geoS = 1.0
+
+export func setGeometryOffset(float dx, float dy, float s) {
+    _geoX = dx
+    _geoY = dy
+    _geoS = if s > 0.0001 then s else 1.0
+}
+
+// ★ 「这一台设备的指针就是手指」—— 由窗口在密度>1（Android/iOS 这类）时置位。
+//   桌面恒为 false ⇒ `isTouchLike()` 退化成"只看 SDL 的 which 标记"，桌面行为零变化 ✓
+var _ptrTouch = false
+export func setPointerIsTouch(bool v) { _ptrTouch = v }
+
+// ==================== 返回键的"有人接住了"标记 ====================
+// ★ 2026-11-21：Android 的 back 键要做**分层返回**（先关弹层 → 再关窗口 → 最后退出）。
+//   问题：`onEvent` 返回的是"窗口是否继续开着"，不是"这个键我处理了没有" ⇒
+//   主循环没法知道"ESC 已经被某个下拉框用掉了"，会误判成"没人处理"而接着关窗口 ✗
+//   于是用一个显式标记：真正把东西关掉的控件调用 `ev.consumeDismiss()`。
+//   主循环在派发前清零、派发后读 ⇒ 只在**同一个事件**内有效，无跨事件残留 ✓
+var _dismissHandled = false
+export func clearDismissHandled() { _dismissHandled = false }
+export func dismissHandled(): bool { return _dismissHandled }
+export func markDismissHandled() { _dismissHandled = true }
+
+// ==================== 滚轮"已消费"标记（★ 2026-12-08）====================
+// 统一的滚轮消费模型（第一步）：外层容器（ScrollView）在把自己滚起来之前，
+//   先问一句 `wheelConsumed()` —— 内层控件（下拉/列表/表格/编辑器…）真把这条滚轮
+//   用掉了就 `consumeWheel()`，外层就此打住。
+//   兼容：core.noteWheelScroll() 仍可用（现在等价于置同一位，供老控件/第三方调用）。
+//   ⚠ 与 dismiss 一样按"事件"清零（主循环派发前 clear），绝不跨事件残留。
+//   状态放在 core 里（noteWheelScroll 也要置同一位 ⇒ 只能有一份）
+//   这里只做薄封装，主循环每事件 clear
+export func clearWheelHandled() { core.clearWheelUsed() }
+export func wheelHandled(): bool { return core.wheelUsed() }
+export func markWheelHandled() { core.noteWheelScroll() }
+
+func _geoMX(float v): float {
+    if _geoX == 0.0 and _geoS == 1.0 { return v }
+    return (v - _geoX) / _geoS
+}
+func _geoMY(float v): float {
+    if _geoY == 0.0 and _geoS == 1.0 { return v }
+    return (v - _geoY) / _geoS
+}
+
+export struct Event {
+    Ptr[u8] raw     // SDL_Event 原始内存（SDL_Event.size() 字节，SDL3 恒为 128）
+    bool has = false    // 上次 poll 是否有事件（显式初值，消 [字段未初始化] 警告）
+    // ★ 2026-11-26：本事件已被判定为"程序自己发起的关闭"。
+    //   为什么需要它：`_selfCloseWids` 里的标记是**一次性**的（查完就删，否则下次用户真点 X
+    //   会被误判成程序关 ✗），但"查完就删"又让同一条事件里的**第二次** `isUserClose()`
+    //   看到空标记 ⇒ 返回 true（方向反了 ✗）。所以把判定结果记在**事件自己**身上：
+    //   每个新事件在 poll/waitTimeout 里清零，同一事件内多次调用答案一致 ✓
+    bool _selfClosed = false
+    // 分配事件内存
+    // ★ 2026-11-26：`128` 改成 `SDL_Event.size()`（类型名静态求大小，编译期常量）。
+    //   原来本文件 3 处 + sdl_window 2 处各写死一个 128，SDL 换 ABI 时只会漏改其中几处，
+    //   漏掉的那处就是"memcpy 128 字节到一个更小的缓冲"⇒ 堆越界（静默、难查 ✗）。
+    //   现在只有一个事实来源：`sdl_core.leno` 里 `union SDL_Event { … u8 padding[128] }`。
+    func init(): bool {
+        raw = ffi.malloc(SDL_Event.size())
+        has = false
+        return true
+    }
+
+    // ★ 2026-11-12：`SDL_Event` 现在按 C 的样子定义成 **union** ⇒ 取事件数据时
+    //   不再需要"每种事件类型各 from_ptr 一次"，一个视图就能按成员取：
+    //     ev().type / ev().key.scancode / ev().motion.x / ev().text.text / ev().drop.data
+    //   （`from_ptr` 只是造一个指向 raw 的轻量视图，偏移全 0，不拷贝内存。）
+    func ev(): SDL_Event {
+        return SDL_Event.from_ptr(raw)
+    }
+
+    // 从事件队列中轮询一个事件，返回是否有事件待处理
+    func poll(): bool {
+        has = _lib.SDL_PollEvent(raw)
+        _selfClosed = false     // 新事件 ⇒ 判定结果作废（见字段注释）
+        return has
+    }
+
+    // 阻塞等待事件，最多等待 timeoutMS 毫秒。返回是否有事件（事件数据已写入 raw）。
+    // 配合 has 字段使用：if waitTimeout(16) { while has { ...; poll() } }
+    //   ⚠ 别写成 `if waitTimeout(16) { while poll() { … } }`：waitTimeout 已经取到了
+    //     一条事件，再 poll 一次会**把它覆盖掉**（那条事件就丢了 ✗）
+    func waitTimeout(int timeoutMS): bool {
+        has = _lib.SDL_WaitEventTimeout(raw, timeoutMS)
+        _selfClosed = false
+        return has
+    }
+
+    // 获取事件类型（所有事件 cstruct 头部相同，故用 KeyboardEvent 读取）
+    func sdl3_type(): int {
+        return ev().type
+    }
+
+    // ==================== 通用 ====================
+
+    // 是否退出事件（SDL_QUIT）
+    func isQuit(): bool  { return sdl3_type() == core.EventType.QUIT }
+
+    // 获取触发事件的窗口 ID；**无窗口事件返回 0**
+    // ★ 2026-11-26 修：原来无条件读 `ev().key.windowID`。SDL_Event 是 union（成员共享
+    //   同一块 128B），对**不带 windowID** 的事件（LOW_MEMORY / LOCALE_CHANGED /
+    //   DISPLAY_ORIENTATION / TERMINATING / 渲染设备重置…）读偏移 16 拿到的是**事件队列
+    //   槽位里上一条事件的残值** —— 不越界、不崩，但可能恰好等于某个真实窗口 ID：
+    //   ⇒ run() 里 `wid` 取到错值，事件被派发给那个窗口（控件对未知事件 no-op 算走运），
+    //     同时 `_hadEventWid` 记错（窗口重绘归属跟着错）✗
+    //   现在按白色名单取值：名单外一律 0（= 无窗口），dispatch 侧匹配不到就自然丢弃 ✓
+    //   名单口径 = SDL3 头文件里"结构体在偏移 16 放 SDL_WindowID"的那些事件。
+    func windowID(): int {
+        int t = sdl3_type()
+        bool _hasWid =
+            t == core.EventType.KEY_DOWN or t == core.EventType.KEY_UP
+            or t == core.EventType.TEXT_INPUT
+            or t == core.EventType.MOUSE_MOTION
+            or t == core.EventType.MOUSE_BUTTON_DOWN or t == core.EventType.MOUSE_BUTTON_UP
+            or t == core.EventType.MOUSE_WHEEL
+            or t == core.EventType.DROP_FILE or t == core.EventType.DROP_TEXT
+            // WINDOW_SHOWN(0x202) … WINDOW_CLOSE_REQUESTED(0x210) 是连续段，全部带 windowID ✓
+            or (t >= core.EventType.WINDOW_SHOWN and t <= core.EventType.WINDOW_CLOSE_REQUESTED)
+        if not _hasWid { return 0 }
+        return ev().key.windowID
+    }
+
+    // ==================== 窗口事件 ====================
+
+    func isWindowClose(): bool       { return sdl3_type() == core.EventType.WINDOW_CLOSE_REQUESTED }
+
+    // ★ 2026-11-08 框架缺陷修复：区分「用户点 X」与「程序 requestClose()」
+    //   两者投递的是**同一个** WINDOW_CLOSE_REQUESTED，原来无法区分 ⇒ 应用里"登录成功后
+    //   requestClose() 关掉对话框"被当成"用户关窗"，force 模式下直接 requestExit() 退了程序 ✗
+    //   现在 requestClose 会先在 _selfCloseWids 里登记，这里据此判断来源 ✓
+    func isUserClose(): bool {
+        if not isWindowClose() { return false }
+        // ★ 2026-11-26 修：原来"先 isSelfClose 查、再 clearSelfClose 清、返回 false"，
+        //   同一条 WINDOW_CLOSE_REQUESTED 被**第二次**调用时标记已清 ⇒ 返回 true（方向反了 ✗）。
+        //   现在：标记只取走一次（takeSelfClose，防残留），**判定结果记在事件上**
+        //   （`_selfClosed`，每个新事件清零）⇒ 同一事件内反复调用答案永远一致 ✓
+        if _selfClosed { return false }
+        if takeSelfClose(windowID()) {
+            _selfClosed = true
+            return false
+        }
+        return true
+    }
+    func isWindowResized(): bool     { return sdl3_type() == core.EventType.WINDOW_RESIZED }
+    func isWindowMoved(): bool       { return sdl3_type() == core.EventType.WINDOW_MOVED }
+    func isWindowMinimized(): bool   { return sdl3_type() == core.EventType.WINDOW_MINIMIZED }
+    func isWindowMaximized(): bool   { return sdl3_type() == core.EventType.WINDOW_MAXIMIZED }
+    func isWindowRestored(): bool    { return sdl3_type() == core.EventType.WINDOW_RESTORED }
+    func isWindowFocusGained(): bool { return sdl3_type() == core.EventType.WINDOW_FOCUS_GAINED }
+    func isWindowFocusLost(): bool   { return sdl3_type() == core.EventType.WINDOW_FOCUS_LOST }
+    func isWindowMouseEnter(): bool  { return sdl3_type() == core.EventType.WINDOW_MOUSE_ENTER }
+    func isWindowMouseLeave(): bool  { return sdl3_type() == core.EventType.WINDOW_MOUSE_LEAVE }
+
+    // ==================== 应用生命周期 / 渲染设备（Android 为主） ====================
+    //   为什么要有这一组：Android 上切到后台、旋转屏幕、GPU 上下文丢失都是**正常事件**，
+    //   不是异常。原来一条都没有 ⇒ 框架只能靠"看不出区别"的样子继续画（白烧电），
+    //   而 GPU 上下文真的丢了之后离屏纹理全部悬空（SSAA / 虚拟弹窗画不出来）。
+    //
+    //   ⚠ WILL_* 系列按 SDL 文档**必须**在 SDL_AddEventWatch 回调里处理，主循环拿不到；
+    //     所以这里只暴露主循环真能收到的 DID_* 与渲染事件（别提供假的 API ✓）
+
+    func isEnteredBackground(): bool  { return sdl3_type() == core.EventType.DID_ENTER_BACKGROUND }
+    func isEnteredForeground(): bool  { return sdl3_type() == core.EventType.DID_ENTER_FOREGROUND }
+    func isTerminating(): bool        { return sdl3_type() == core.EventType.TERMINATING }
+    func isLowMemory(): bool          { return sdl3_type() == core.EventType.LOW_MEMORY }
+    func isLocaleChanged(): bool      { return sdl3_type() == core.EventType.LOCALE_CHANGED }
+    func isDisplayOrientationChanged(): bool { return sdl3_type() == core.EventType.DISPLAY_ORIENTATION }
+
+    // 渲染目标内容被清空（切前台后常见）：需要重画，但**纹理本身还在** ✓
+    func isRenderTargetsReset(): bool { return sdl3_type() == core.EventType.RENDER_TARGETS_RESET }
+    // 渲染设备重置（GPU 上下文真的丢了）：**所有纹理句柄失效** ⇒ 必须重建，不能只重画 ✗
+    func isRenderDeviceReset(): bool  { return sdl3_type() == core.EventType.RENDER_DEVICE_RESET }
+    func isRenderDeviceLost(): bool   { return sdl3_type() == core.EventType.RENDER_DEVICE_LOST }
+
+    // ==================== 键盘事件 ====================
+
+    // 是否按键按下/抬起事件
+    func isKeyDown(): bool { return sdl3_type() == core.EventType.KEY_DOWN }
+    func isKeyUp(): bool   { return sdl3_type() == core.EventType.KEY_UP }
+
+    // 获取物理扫描码（与键盘布局无关，如 SCANCODE_A, SCANCODE_ESCAPE）
+    func scancode(): int {
+        return ev().key.scancode
+    }
+
+    // 是否为按键重复事件（长按产生的自动重复）
+    func keyRepeat(): bool {
+        return ev().key.repeat != 0
+    }
+
+    // 获取修饰键状态（位掩码：Shift/Ctrl/Alt/GUI 等）
+    func keyMod(): int {
+        int t = sdl3_type()
+        if t == core.EventType.KEY_DOWN or t == core.EventType.KEY_UP {
+            return ev().key.mod
+        }
+        // ★ 2026-12-09 更正：本机 SDL3 3.2.x 的 SDL_MouseWheelEvent **没有 mod 字段**
+        //   （偏移 44/48 是 integer_x/integer_y）。曾按新版本读 ev().wheel.mod，
+        //   真实滚轮里永远是 0 ⇒ Alt+滚轮没反应 ✗。滚轮/鼠标统一读全局修饰键状态 ✓
+        return _lib.SDL_GetModState()
+    }
+
+    // ★ 2026-11-21：Android **返回键**（系统返回手势/虚拟键）。
+    //   前置条件：`SDL_ANDROID_TRAP_BACK_BUTTON=1`（已在 core.init 里设 ✓），
+    //   否则 SDL 直接 finish 掉 Activity，这条事件根本不会出现。
+    //   只认按下（抬起也发一条，别重复触发 ✓），并且忽略长按自动重复
+    //   （按住不放连弹三层 = 用户没想这么干 ✗）
+    func isBackKey(): bool {
+        return isKeyDown() and scancode() == core.Scancode.AC_BACK and not keyRepeat()
+    }
+
+    // ★ 「取消/返回上一层」键 = 桌面 ESC **或** Android 返回键。
+    //   下拉框、菜单、弹出菜单、模态对话框原来都判 ESC 关闭；手机上没有 ESC，
+    //   用这个谓词一次性覆盖两端（桌面行为不变：AC_BACK 在桌面不可能出现 ✓）
+    func isDismissKey(): bool {
+        if not isKeyDown() or keyRepeat() { return false }
+        int sc = scancode()
+        return sc == core.Scancode.ESCAPE or sc == core.Scancode.AC_BACK
+    }
+
+    // 声明"这个返回/取消键已经被我用掉了"（真的关掉了某个东西才调 ✓）
+    //   ⇒ 主循环据此决定还要不要继续往上：关弹层 → 关虚拟窗口 → 关主窗口
+    //   ⚠ 走 export 函数而不是直接 `_dismissHandled = true`：struct 方法里写模块级 var
+    //     会让编译器在**某些 import 组合**下崩（0xC0000005，实测 app_text/app_widget 触发）
+    func consumeDismiss() { markDismissHandled() }
+
+    // 声明"这条滚轮已经被我用掉了"（★ 2026-12-08）——
+    //   外层 ScrollView 据此不再跟着滚（比序号机制更直白，迁移期两者并存）
+    func consumeWheel() { markWheelHandled() }
+    func wheelConsumed(): bool { return wheelHandled() }
+
+    // ==================== 鼠标事件 ====================
+
+    func isMouseMotion(): bool     { return sdl3_type() == core.EventType.MOUSE_MOTION }
+    func isMouseButtonDown(): bool { return sdl3_type() == core.EventType.MOUSE_BUTTON_DOWN }
+    func isMouseButtonUp(): bool   { return sdl3_type() == core.EventType.MOUSE_BUTTON_UP }
+    func isMouseWheel(): bool      { return sdl3_type() == core.EventType.MOUSE_WHEEL }
+
+    // ★ 2026-11-21：这个指针事件是不是**手指**（触摸合成出来的鼠标事件）。
+    //   为什么要：手机上没有滚轮、也抓不住 10px 宽的滚动条 ⇒ 列表/表格唯一的滚动手势是
+    //   "按住内容往上拖"。但桌面**不能**这么做 —— 鼠标左键拖动在桌面已有语义（选文字/拖选行），
+    //   所以"拖动滚动"只对手指开放 ✓
+    //   判定依据：SDL 把触摸合成成鼠标事件时把 `which` 设成 SDL_TOUCH_MOUSEID = 0xFFFFFFFF
+    //   （motion / button 两个结构里 `which` 都在偏移 20 ⇒ 可共用 ✓）
+    //   ★ 兜底：某些驱动/移植层不给这个标记 ⇒ `_ptrTouch`（由窗口按"密度>1 = 移动平台"置位）
+    //     为真时一律当手指。桌面（密度 1.0）恒为假 ⇒ 行为与改动前完全一致 ✓
+    func isTouchLike(): bool {
+        int t = sdl3_type()
+        if t != core.EventType.MOUSE_BUTTON_DOWN
+            and t != core.EventType.MOUSE_BUTTON_UP
+            and t != core.EventType.MOUSE_MOTION { return false }
+        if _ptrTouch { return true }
+        if t == core.EventType.MOUSE_MOTION { return ev().motion.which == 0xFFFFFFFF }
+        return ev().button.which == 0xFFFFFFFF
+    }
+
+    // 鼠标位置（相对于窗口，浮点精度）
+    // ★ 2026-11-14 修（Aria 实测反哺）：**滚轮事件的结构与鼠标移动不同** ——
+    //   SDL_MouseWheelEvent 里 `motion.x` 那个偏移实际是 `direction`、`motion.y` 是 `mouse_x`
+    //   （见下面 wheelMouseX 的注释，早就写着"不能用 mouseX/mouseY"✗）。
+    //   原来本函数对滚轮也读 motion.x/y ⇒ 拿到错位数据 ⇒ 调用方（如 TitleBar 的窗口边缘
+    //   判定）把它当鼠标坐标用 ⇒ **一滚滚轮，光标就变成左右/斜向的缩放箭头**（用户实测 ✓）。
+    //   滚轮事件自带真实位置（wheel.mouse_x / mouse_y）⇒ 这里按事件类型分流，语义正确 ✓
+    // ★ 2026-11-29：事件时间戳（SDL3 纳秒）。**本框架自测注入**的事件一律写 1
+    //   （见 sdl_window 的 `_pushMouseEvent`）⇒ 调用方用 `> 1` 判"真实事件" ✓
+    //   用途：模态期间核对"这条指针事件的坐标到底是不是本窗口的"
+    //   （OS 偶尔把点击投给置顶的对话框、坐标却是另一个窗口的 ⇒ 见 sdl_window）
+    func getTimestamp(): int { return _int(ev().button.timestamp) }
+
+    // ★ 2026-12-06：鼠标移动事件自带的**按键状态位**（bit0 = 左键，bit1 = 中键，bit2 = 右键）。
+    //   拖动判定用它比 `core.mouseLeftDown()`（查全局实时状态）更准：注入事件也能模拟"按住拖动"。
+    func mouseButtons(): int {
+        if not isMouseMotion() { return 0 }
+        return _int(ev().motion.state)
+    }
+
+    func mousePos(): [float, float] {
+        var e = ev()
+        int t = sdl3_type()
+        if t == core.EventType.MOUSE_WHEEL {
+            float wx = e.wheel.mouse_x
+            float wy = e.wheel.mouse_y
+            return _geoMX(wx), _geoMY(wy)
+        }
+        // ★ 2026-11-14：**没有鼠标坐标字段的事件**（键盘 / 文本 / 窗口 / 拖放…）
+        //   `motion.x/y` 那个偏移是别的字段（KEY 事件是 scancode 区）⇒ 回退到"当前真实鼠标位置"。
+        //   受影响的实际用法：ScrollView 用本函数判"悬停视口才响应 PageUp/Home/End"、
+        //   TitleBar / Scrim / Panel 这类"任何事件都判一次命中"的地方 ✓
+        if t != core.EventType.MOUSE_MOTION
+            and t != core.EventType.MOUSE_BUTTON_DOWN
+            and t != core.EventType.MOUSE_BUTTON_UP {
+            // 解包再拼回去：跨模块直接 `return 别处的 [float,float]` 会被判"返回类型不匹配"（实测 ✓）
+            // ⚠ 已知限制（2026-11-26 记录，未改行为）：`currentMousePos()` 取的是
+            //   **当前**光标位置（且按帧缓存、坐标相对**焦点窗口**），与这条事件不是同一时刻，
+            //   多窗口时还可能落在**别的窗口**的坐标系里 ⇒ 回退值适合"悬停控件判定"，
+            //   不适合精确时序回放。要按事件窗口取坐标，得先在事件里拿到窗口句柄，
+            //   而窗口表在 sdl_window（反向依赖）⇒ 留给调用方按需处理。
+            var[float, float](cx, cy) = core.currentMousePos()
+            return _geoMX(cx), _geoMY(cy)
+        }
+        // motion 与 button 的 x/y 偏移一致（button 靠 padding 顶到同一位置）⇒ 共用 ✓
+        float mx = e.motion.x
+        float my = e.motion.y
+        return _geoMX(mx), _geoMY(my)
+    }
+
+    // 鼠标相对移动量（自上一帧的增量）；**非 MOUSE_MOTION 事件返回 (0,0)**
+    // ★ 2026-11-26：原来对任何事件都读 `motion.xrel/yrel` ⇒ 键盘/窗口事件上拿到的是
+    //   同一偏移处的无关字段（键码、窗口 data1…），当"鼠标动了吗"用就是假阳性。
+    //   目前库里没人调它，属于埋着的坑，一并补上守卫。
+    func mouseDelta(): [float, float] {
+        if not isMouseMotion() { return 0.0, 0.0 }
+        var e = ev()
+        return e.motion.xrel, e.motion.yrel
+    }
+
+    // 鼠标按钮编号：1=左键, 2=中键, 3=右键；**非鼠标按下/抬起事件返回 0**
+    // ★ 2026-11-26：同上，不再跨事件类型读 `button.button`（偏移 24 在 KEY 事件里是键码）。
+    func mouseButton(): int {
+        int t = sdl3_type()
+        if t != core.EventType.MOUSE_BUTTON_DOWN and t != core.EventType.MOUSE_BUTTON_UP { return 0 }
+        return ev().button.button
+    }
+
+    // 点击次数：1=单击, 2=双击；**非鼠标按下/抬起事件返回 0**
+    func mouseClicks(): int {
+        int t = sdl3_type()
+        if t != core.EventType.MOUSE_BUTTON_DOWN and t != core.EventType.MOUSE_BUTTON_UP { return 0 }
+        return ev().button.clicks
+    }
+
+    // 滚轮滚动量（正值向右/远离用户，负值向左/朝向用户）
+    func wheelX(): float {
+        return ev().wheel.x
+    }
+    func wheelY(): float {
+        return ev().wheel.y
+    }
+
+    // 滚轮事件发生时的鼠标坐标（注意：滚轮事件的结构与鼠标移动不同，
+    // 必须用 SDL_MouseWheelEvent.mouse_x / mouse_y，不能用 mouseX()/mouseY()）
+    func wheelMouseX(): float {
+        return _geoMX(ev().wheel.mouse_x)
+    }
+    func wheelMouseY(): float {
+        return _geoMY(ev().wheel.mouse_y)
+    }
+    // ==================== 文本输入 ====================
+    // 注意：必须先调用 SDL_StartTextInput() 启用文本输入，否则不会收到此事件
+
+    // 是否文本输入事件（处理输入法/IMM 产生的实际字符）
+    func isTextInput(): bool { return sdl3_type() == core.EventType.TEXT_INPUT }
+
+    // 获取输入的文本内容（UTF-8 字符串，只在此次 poll 内有效）
+    // ★ 2026-11-26：加事件类型守卫 —— 在非 TEXT_INPUT 事件上调它，偏移 24 不是指针
+    //   （KEY 事件那里是 scancode），`read_string` 会照着一个整数当地址读 ⇒ 崩。
+    //   返回 "" 是唯一安全的兜底（"没有文本"与"不是这个事件"语义一致）。
+    func text(): string {
+        if not isTextInput() { return "" }
+        return ffi.read_string(ev().text.text, 0)
+    }
+
+    // ==================== 拖放事件 ====================
+
+    func isDropFile(): bool { return sdl3_type() == core.EventType.DROP_FILE }
+    func isDropText(): bool { return sdl3_type() == core.EventType.DROP_TEXT }
+
+    // 获取拖放的文件路径或文本内容；非拖放事件返回 ""
+    // ★ 2026-11-26：同 text()，非 DROP_* 事件上偏移 40 不是指针 ⇒ 必须先判类型。
+    func dropPath(): string {
+        if not isDropFile() and not isDropText() { return "" }
+        return ffi.read_string(ev().drop.data, 0)
+    }
+
+    // 将当前 raw 缓冲区内容复制到 dst（用于事件合并时保存/恢复事件数据）
+    // ⚠ dst 也必须由 SDL_Event.size() 分配 —— 传个更小的缓冲就是堆越界写（见 init 的注释）
+    func saveRaw(Ptr[u8] dst) { ffi.memcpy(dst, raw, SDL_Event.size()) }
+    // 从 src 恢复 raw 缓冲区内容
+    func restoreRaw(Ptr[u8] src) { ffi.memcpy(raw, src, SDL_Event.size()) }
+
+    // 释放事件内存
+    func uninit() {
+        if raw != null { ffi.free(raw); raw = null; has = false }
+    }
+}
+
+// 创建事件对象
+export func createEvent(): Event {
+    Event ev = new Event(); ev.init(); return ev
+}
+
+// ==================== 程序主动关窗的窗口登记（★ 2026-11-08）====================
+//   `Window.requestClose()` 会在投递事件前调 `markSelfClose(wid)`，
+//   `Event.isUserClose()` 据此区分"用户点 X"和"程序自己关"。
+//   事件被消费后由调用方 `clearSelfClose(wid)` 清掉，避免下次误判。
+//
+//   为什么放在 sdl_event 而不是 sdl_window：sdl_window 已经 import sdl_event，
+//   反过来会形成循环依赖 ✗
+// ⚠ 2026-11-26 契约：本表**只在主线程的事件循环**里读写（SDL 事件由 run() 单线程取；
+//   Leno 的模块级 var 也不能跨线程共享可变对象）。窗口数是个位数 ⇒ 线性扫足够，
+//   不要换成字典/集合：Leno 没有 Set，Dict 的键又只能是 string（转字符串比扫 3 个 int 慢 ✗）。
+//   元素类型显式写成 `Array[int]`（原来是裸 `[]`，推断成 `Array[any]`，比较时多一层装箱）。
+Array[int] _selfCloseWids = []
+
+export func markSelfClose(int wid) {
+    if isSelfClose(wid) { return }
+    _selfCloseWids.add(wid)
+}
+
+// 取走标记：命中 ⇒ 删除并返回 true（一次性语义，给 isUserClose 用 ✓）
+export func takeSelfClose(int wid): bool {
+    for 0 : _selfCloseWids.len() - 1 to i {
+        if _selfCloseWids[i] == wid {
+            _selfCloseWids.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+export func clearSelfClose(int wid) {
+    takeSelfClose(wid)
+}
+
+export func isSelfClose(int wid): bool {
+    for _selfCloseWids to w {
+        if w == wid { return true }
+    }
+    return false
+}
+
+// ★ 2026-12-08：**随时**读当前修饰键状态（不需要先拿到一个 Event）。
+//   用途：拖动 / 缩放这类"只有鼠标 move 回调"的交互要判断"按住 Shift 临时关掉吸附"，
+//   但那里没有 Event 可问 —— 以前只能应用自己开 FFI 调 SDL_GetModState。
+//   位口径与 Event.keyMod() 一致：LSHIFT=1 / RSHIFT=2 / LCTRL=64 / RCTRL=128 / LALT=256 / RALT=512。
+export func mod_state(): int { return _lib.SDL_GetModState() }

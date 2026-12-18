@@ -1,0 +1,194 @@
+// sdl_timer.leno — 基于 getTicks() 的定时器，Array 存回调
+// 注意：Timer 统一由 tickAllTimers() 在主循环中驱动（不要在各处手动 tick），
+// 定时器回调触发后自动 requestRedraw，无需在 onRender 中持续 requestRedraw。
+
+import "sdl_core" as core
+use core.sdl3
+sdl3 _lib = core.lib()
+
+export alias TimerCallback = func():void
+
+// 全局定时器注册表（供窗口主循环统一 tick + 自动 requestRedraw）
+Array[Timer] _timers = []
+
+export func registerTimer(Timer t) {
+    _timers.add(t)
+}
+
+export func unregisterTimer(Timer t) {
+    for _timers.len() to i {
+        if _timers[i] == t { _timers.remove(i); break }
+    }
+}
+
+// ★ 2026-11-08 框架缺陷修复：按窗口批量注销定时器。
+//   `Window.addTimer()` 原来只把 Timer 丢进这张全局表，**和窗口生命周期完全没有绑定** ——
+//   窗口关掉后定时器还在跑，每拍还在 `requestRedraw()` ⇒ 整窗重绘。
+//   实测（Aria）：加了"必须登录"之后，每次弹出登录窗都留下一个 150ms 定时器，
+//   空闲 CPU 从 3% 涨到 10%（用户反馈）。
+//   现在 Timer 记 ownerWid，窗口销毁时调这里一次清干净 ✓
+export func unregisterByWindow(int wid): int {
+    if wid == 0 { return 0 }
+    int n = 0
+    // 倒序遍历：remove 不会影响前面待检查的下标 ✓
+    int i = _timers.len() - 1
+    while i >= 0 {
+        if i < _timers.len() {
+            var t = _timers[i]
+            if t is Timer and t.ownerWid == wid {
+                _timers.remove(i)
+                n++
+            }
+        }
+        i--
+    }
+    return n
+}
+
+// ★ 2026-11-08 诊断辅助：当前注册的定时器数量 / 明细。
+//   用来回答「空闲 CPU 是被定时器驱动的重绘吃掉的，还是别的原因」——
+//   `debugDump()` 会把每个定时器的间隔、是否运行、归属窗口列出来。
+export func timerCount(): int { return _timers.len() }
+
+export func debugDump(): string {
+    string s = "timers=" + _str(_timers.len()) + "\n"
+    for _timers.len() to i {
+        var t = _timers[i]
+        if t is Timer {
+            s = s + "  ms=" + _str(_int(_float(t.ms)))
+              + " run=" + (if t.running then "1" else "0")
+              + " once=" + (if t.once then "1" else "0")
+              + " wid=" + _str(t.ownerWid) + "\n"
+        }
+    }
+    return s
+}
+
+// 窗口主循环每帧调用：驱动所有注册的定时器，任意一个触发回调则自动 requestRedraw
+//   ⚠⚠ 2026-10-27 修（用户实测：Aria 运行中报
+//     "sdl_timer.leno:28 数组索引越界: 索引 2, 长度 2" ✗）：
+//     回调里完全可能 **unregisterTimer**（例如跑马灯 Label 被 dispose、一次性定时器用完就注销）
+//     或 **registerTimer**（回调里新建控件）⇒ 边遍历边改 `_timers`，
+//     刚开始 len=3、中途变成 2，走到 i=2 就**越界崩掉** ✗
+//   正解：先**拷贝一份快照**再遍历；每项 tick 前确认它还在注册表里（快照里的已被移除就跳过）
+export func tickAllTimers() {
+    Array[Timer] snap = []                     // 快照：遍历期间 _timers 怎么增删都不影响下标 ✓
+    for _timers.len() to i { snap.add(_timers[i]) }
+    for snap.len() to i {
+        Timer t = snap[i]
+        // 回调里被移除的定时器（以及后来才注册的）都不该在本拍执行
+        bool alive = false
+        for _timers.len() to j {
+            if _timers[j] == t { alive = true; break }
+        }
+        // ★ 2026-11-08：只有 `autoRedraw` 的定时器触发才自动重绘。
+        //   关掉的那些（高频心跳 + 回调内部自己按需请求）不再拖着整窗以 30fps 空转 ✓
+        if alive and t.tick() and t.autoRedraw {
+            // ★★ 2026-11-17：重绘**按"注册它的窗口"归属**，不再一律全局。
+            //   为什么改：定时器的语义本来就是"某个窗口的心跳"（注册/注销都按窗口，
+            //   见 addTimer 里填 ownerWid、unregisterByWindow），它引起的重绘理应只影响那个窗口。
+            //   原来一律 `requestRedraw()`（全局）⇒ 任何应用只要有一个短周期定时器，
+            //   主窗口就被迫全量重绘：Aria 实测浮窗 33ms 心跳把主窗口顶到 60fps、
+            //   CPU 4.72s→（改成 per-window 后仍）5.8~6.8s，F4 的分窗重绘收益被完全吃掉 ✗
+            //   `ownerWid == 0`（用 registerTimer 直接注册、没有窗口上下文，如 Edit 的光标闪烁）
+            //   ⇒ 退回全局，行为与以前一致 ✓
+            if t.ownerWid != 0 { core.requestRedrawWindow(t.ownerWid) }
+            else { core.requestRedraw() }
+        }
+    }
+}
+
+// 返回所有运行中定时器的最近触发时刻（getTicks 毫秒），用于主循环动态计算 waitTimeout；
+// 无运行定时器时返回 -1
+export func nextTimerMs(): int {
+    int best = -1
+    for _timers.len() to i {
+        var t = _timers[i]
+        if t is Timer and t.running {
+            int n = _int(t.next)
+            if best < 0 or n < best { best = n }
+        }
+    }
+    return best
+}
+
+export struct Timer {
+    // 定时间隔（毫秒）。★ 2026-11-08 去掉 pri：debugDump() 要读它做诊断，
+    //   而 pri 字段只有 Timer 自己的方法能访问。
+    float   ms = 0.0
+    float   next = 0.0    // 下次触发时间（getTicks 毫秒）
+    bool    running = false   // 是否运行中（显式初值，消 [字段未初始化] 警告）
+    bool    once = false      // true=一次性
+    // ★ 2026-11-08：所属窗口 ID（0 = 全局/不属于任何窗口）。
+    //   `Window.addTimer()` 会自动填，窗口销毁时按它批量注销 ✓
+    int     ownerWid = 0
+    // ★ 2026-11-08：到点是否**自动**请求重绘（默认 true，保持旧行为）。
+    //   为什么要有：`tickAllTimers` 原来把"回调被调用"一律当成"需要重绘"，
+    //   于是 33ms 的心跳定时器（如 Aria 的歌词 UI tick）会让窗口**空闲时也 33fps 全量重绘**，
+    //   实测吃满半个核（用户报 CPU 从 3% 涨到 10%）。
+    //   回调自己按需 `markFrameRedraw()` 的时候把这个关掉即可 ✓
+    bool    autoRedraw = true
+    Array   _cb           // 回调存 [0]
+
+    // 设置并启动（循环），ms=毫秒，=0 只存回调不启动
+    func set(int ms, TimerCallback cb) {
+        _cb.clear(); _cb.add(cb); self.ms = ms   // 形参遮蔽字段 ⇒ 必须显式 self.
+        if ms > 0 { next = _float(_lib.SDL_GetTicks()) + ms; running = true }
+        else { running = false }
+        once = false
+    }
+
+    // 设置一次性定时器
+    func setOnce(int ms, TimerCallback cb) {
+        _cb.clear(); _cb.add(cb); self.ms = ms   // 形参遮蔽字段 ⇒ 必须显式 self.
+        next = _float(_lib.SDL_GetTicks()) + ms
+        running = true; once = true
+    }
+
+    // 暂停
+    func stop() { running = false }
+
+    // 恢复（需先有间隔）
+    func start() {
+        if ms <= 0.0 { return }
+        next = _float(_lib.SDL_GetTicks()) + ms; running = true
+    }
+
+    // 修改间隔 + 立即重启计时
+    func reset(int ms) {
+        self.ms = ms      // 形参遮蔽字段 ⇒ 必须显式 self.
+        next = _float(_lib.SDL_GetTicks()) + ms; running = true
+    }
+
+    // 每帧调用，自动触发回调。返回是否触发了回调（供 tickAllTimers 判断是否需 requestRedraw）
+    //   ⚠⚠ 2026-10-08 修（用户实测："电脑睡眠唤醒后，Trae签到 就崩溃或退出" ✗）：
+    //     先前是 `while now >= next { cb(); next += ms }` ✗ —— 把**所有错过的周期都补跑一遍**。
+    //     平时看不出来（每帧都在跑 ✓），但**睡眠唤醒 / 长卡顿**后 `now` 会一次跳几小时 ✗
+    //     ⇒ 33ms 的动画定时器要补跑 **327272 次**、120ms 的要 90000 次（3 小时，探针实测 ✓）
+    //     ⇒ 界面**假死**几十秒（用户看到的就是"崩溃/退出" ✓）。两个应用都挂 33/120ms 定时器 ⇒ 全中 ✗
+    //   正解：**最多跑一次**，并把 `next` 对齐到"未来"（丢掉积压的周期 ⇒ 醒来只补一拍 ✓）。
+    //     对自动签到那种"该补的事"没影响：`autoTick()` 是拿**真实时钟**判"过没过点" ✓
+    //     ⇒ 醒来这一拍照样会补签 ✓（对标参考件"启动时过了点就补一次" ✓）
+    func tick(): bool {
+        if not running or _cb.len() == 0 or ms <= 0.0 { return false }
+        float now = _float(_lib.SDL_GetTicks())
+        if now < next { return false }
+        var cb = _cb[0]
+        if once {
+            running = false          // ⚠ 先置位再回调：回调里若重新 set/setOnce 才不会被这句冲掉 ✓
+            cb()
+            // ★ 2026-11-08 框架缺陷修复：一次性定时器触发后**自动注销**。
+            //   原来只把 running 置 false，对象永久留在全局 `_timers` 里 ⇒
+            //   每次 addTimerOnce 都多一个死对象，而 tickAllTimers 每帧要对全表
+            //   做快照 + 逐个 alive 检查（O(n²)）⇒ 跑久了越来越卡 ✗
+            //   ⚠ 回调里如果又 set/setOnce 了（running 变回 true），说明要复用，不能删 ✓
+            if not running { unregisterTimer(self) }
+            return true
+        }
+        // 周期对齐：落后不到一个周期 ⇒ 正常推进（保持不漂移 ✓）；
+        //   落后 ≥ 一个周期（睡眠 / 长卡顿）⇒ 从"现在"重新起算，**不补**那些来不及的拍 ✓
+        if now - next >= ms { next = now + ms } else { next = next + ms }
+        cb()
+        return true
+    }
+}

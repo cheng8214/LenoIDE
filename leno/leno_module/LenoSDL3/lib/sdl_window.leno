@@ -1,0 +1,4151 @@
+﻿// sdl_window.leno — SDL3 窗口封装
+//
+// 提供两种使用模式：
+// 1. run() 回调模式（推荐）：
+//    win.run(onEvent, onRender)
+//       onEvent: func(Event): bool  — 返回 false 退出
+//       onRender: func(Renderer)    — 每帧绘制
+//
+// 2. 手动轮询模式：
+//    var ev = SDL3.createEvent()
+//    while running { while ev.poll() { ... } ren.clear(); ...; ren.present() }
+import "sdl_layer.leno" as lyr
+import ffi
+import files          // 2026-11-18：LENO_FRAME_TRACE 的帧诊断写文件用（应用多关控制台 ⇒ print 看不见）
+import maths          // 控件透明度夹取 / 定时等待夹取（2026-11-01：maths.saturate / clampi）
+import "sdl_core.leno" as core
+import "sdl_clickthrough.leno" as ct      // 整窗鼠标穿透（2026-10-21；只依赖 core，无循环引用 ✓）
+use core.SDL_KeyboardEvent     // ★ 2026-10-13：testKeyDown 注入按键要用（Leno 要求"出现它的每一处都在 use 列表里" ✓）
+use core.(sdl3, SDL_Point, Size, SDL_Event, SDL_WindowEvent, SDL_MouseButtonEvent, SDL_MouseMotionEvent, Scancode)   // 后两个供自测注入点击/移动 ✓
+use core.SDL_MouseWheelEvent    // ★ 2026-11-01：testWheelAt 注入滚轮要用 ✓
+
+sdl3 _lib = core.lib()
+
+// 全局窗口引用计数，最后一个窗口销毁时才 quit
+var _windowCount = 0
+
+// ★ 2026-11-18：run 循环里"事件合并"用的两块 128B 缓冲，**只分配一次**（原来每次迭代 malloc/free）。
+//   实测每次迭代的固定开销约 0.36ms，播放动画时每秒醒 1500+ 次 ⇒ 光这块就白烧半个核 ✗
+//   ⚠ 只在 run 的那个线程里用（同一进程只有一个 run 循环），单线程独占 ✓
+Ptr[u8] _evBufA = null
+Ptr[u8] _evBufB = null
+
+import "sdl_renderer.leno" as renderer
+use renderer.Renderer
+import "sdl_event.leno" as event
+use event.Event
+import "sdl_timer.leno" as timer
+use timer.Timer
+import "sdl_button.leno" as btn
+use btn.Button
+import "sdl_label.leno" as lbl
+use lbl.Label
+import "sdl_edit.leno" as edt
+use edt.Edit
+import "sdl_checkbox.leno" as chk
+use chk.CheckBox
+import "sdl_radio.leno" as rb
+use rb.RadioButton
+import "sdl_toggle.leno" as tgl
+use tgl.Toggle
+import "sdl_slider.leno" as sld
+use sld.Slider
+import "sdl_progress.leno" as prg
+import "sdl_ring.leno" as rng             // ★ 2026-10-13：主题点名表要用它（单类型 case 是静态调用 ⇒ 必须显式 import ✓）
+use prg.ProgressBar
+import "sdl_listbox.leno" as lb
+use lb.ListBox
+import "sdl_combobox.leno" as cbb
+use cbb.ComboBox
+import "sdl_panel.leno" as pnl
+use pnl.Panel
+import "sdl_tab.leno" as tab
+use tab.TabControl
+import "sdl_spinbox.leno" as spb
+use spb.SpinBox
+import "sdl_table.leno" as tbl
+use tbl.Table
+import "sdl_layout.leno" as lay
+use lay.(HBox, VBox, AnchorBox)
+import "sdl_route.leno" as route     // ★ 2026-12-06：顶层（root + _widgets）也走命中路由 + 捕获
+import "sdl_menu.leno" as menu
+use menu.MenuBar
+import "sdl_scrollview.leno" as scv
+use scv.ScrollView
+import "sdl_treeview.leno" as tvlib
+use tvlib.TreeView
+import "sdl_tooltip.leno" as tip
+import "sdl_toast.leno" as tst       // 轻提示（2026-10-30）：与 tip 同构的全局浮层，挂在本文件的固定层上 ✓
+import "sdl_widget.leno" as wgt
+use wgt.(Widget, HitTest, KeyNav, Focusable)
+import "sdl_chart.leno" as cht
+use cht.(BarChart, LineChart, PieChart)
+import "sdl_theme.leno" as theme
+use theme.Theme
+import "sdl_imageview.leno" as ivw
+use ivw.ImageView
+import "sdl_separator.leno" as seplib
+use seplib.Separator
+import "sdl_badge.leno" as bdglib
+use bdglib.Badge
+import "sdl_alert.leno" as altlib
+use altlib.Alert
+import "sdl_steps.leno" as stplib
+use stplib.Steps
+import "sdl_scrim.leno" as scrlib
+use scrlib.Scrim
+import "sdl_linkbutton.leno" as lnklib
+use lnklib.LinkButton
+import "sdl_spinner.leno" as spnlib
+use spnlib.Spinner
+import "sdl_groupbox.leno" as gbxlib
+use gbxlib.GroupBox
+import "sdl_splitter.leno" as spllib
+use spllib.Splitter
+import "sdl_gridlayout.leno" as grdlib
+use grdlib.GridLayout
+import "sdl_card.leno" as crdlib          // 卡片（容器型：内容控件要拿窗口句柄 ✓）
+use crdlib.Card
+import "sdl_titlebar.leno" as tbarlib
+import "sdl_canvas.leno" as cnv
+use cnv.Canvas
+import "sdl_opts.leno" as dochk    // ★ 2026-10-13：选项对账（本文件原来没接 ✗）
+// ★ 2026-11-29：浮层对话框（画在客户区里的模态面板，不建 OS 窗口）
+//   本文件只做三件事：层级（addOverlayDialog）、模态钩子、容器递归/主题/resize 的类型表
+import "sdl_overlay_dialog.leno" as ovd
+use ovd.OverlayDialog
+use tbarlib.TitleBar
+use cnv.Canvas
+
+// 浮层对话框的层级：远高于普通控件（MenuBar/TitleBar 都是 0）⇒ 一定画在这些控件之上
+//   ⚠ 仍**低于**"第二遍绘制"的 ComboBox 下拉 / 菜单下拉 / 右键上下文菜单 —— 面板里的弹层
+//     必须看得见（见 `_drawTree` 末尾的顺序说明，以及 sdl_overlay_dialog 头部第 ③ 条 ✓）
+export const float OVERLAY_DIALOG_Z = 9000.0
+
+// ★ 注册扩展窗口句柄下发回调：布局容器（HBox/VBox/AnchorBox）遇到 Splitter/Panel/TabControl/
+// SpinBox/GroupBox/ScrollView/ComboBox 等后续扩展类型时，通过此回调下发窗口句柄，无需在 sdl_layout 中
+// import 这些类型（避免循环依赖）。此前示例需手动调用 _content._bind_window()，现在自动完成。
+lay.setExtraPassWindow(func(Widget c, Ptr[u8] hwnd, int ww, int hh) {
+    // ★ 2026-10-10：合并 `case is A, B, ...` 可以用 ✓（样板见 sdl_layout._passWindowHandle 的说明 ✓）
+    // ★ 2026-10-13：签名补了**窗口逻辑宽高**；`ww < 0` = 尺寸未知（容器路径 ✓）⇒ 只下发句柄 ✓
+    //   ⚠ 这里是**全工程唯一**的"控件 ← 窗口句柄/尺寸"类型表（原来窗口里另有两份、还漂移了 ✗）
+    bool hasSize = ww >= 0
+    switch c {
+        case is Edit { c.set_window(hwnd); return }
+        // 容器：只吃句柄，自己递归往下传 ✓
+        case is Panel, ScrollView, TabControl, SpinBox, GroupBox, GridLayout, ComboBox { c._bind_window(hwnd); return }
+        case is Card { c._bind_window(hwnd); c.set_window_handle(hwnd); return }   // 卡片：子控件 IME + 右键菜单句柄 ✓
+        case is TitleBar { c.set_window_handle(hwnd); return }
+        // ★ 2026-11-29：浮层对话框也是"容器"（句柄要传给 body 里的 Edit，IME 才不会落在 0,0）
+        case is OverlayDialog { c._bind_window(hwnd); return }
+        // "句柄 + 尺寸"三件套：内嵌右键菜单要按窗口夹紧 ✓
+        //   ★ 2026-10-08：ListBox 也把窗口尺寸收下 —— 它的右击上下文菜单要按窗口隔离绘制 ✓
+        case is TreeView { c.set_window_handle(hwnd); if hasSize { c.set_window(ww, hh) }; return }
+        case is Table, ListBox { c.set_window_handle(hwnd); if hasSize { c.set_window_size(ww, hh) }; return }
+        // Splitter：有尺寸就带着尺寸往下传播（内层 Table/TreeView 才拿得到 ✓）；没有就只给句柄 ✓
+        case is Splitter {
+            if hasSize { c._bind_window_size(hwnd, ww, hh) } else { c._bind_window(hwnd) }
+            return
+        }
+    }
+})
+
+// ★ 2026-10-13：注册**窗口尺寸变化**下发回调 —— 同一张类型表原来在本文件写了 3 遍 ✗
+//   （主循环 / 模态窗 / 悬停弹层窗）⇒ 现在收敛到 `sdl_layout._passWindowResize` 一处，本文件只留这一处注册 ✓
+//   ⚠ 以后新增"想收 resize 的控件"：**加成上面那个 switch 的一个分支**（或在 sdl_layout 里加 ✓），
+//     不用再翻窗口的三个循环 ✓
+lay.setExtraPassResize(func(Widget c, Ptr[u8] hwnd, int ww, int hh) {
+    switch c {
+        case is Splitter { c._bind_window_size(hwnd, ww, hh); return }
+        // ★ Scrim 必须跟着铺满（2026-10-13 修 ✓）：否则拉大窗口后右下露一条**没遮住且点得动** ✗
+        case is Scrim { c.on_window_resize(ww, hh); return }
+        // ★ 2026-11-29：浮层对话框要**铺满**并重新登记模态区（否则拉大窗口后右下露一条没遮住、
+        //   而且那条点得动 ✗ —— 与 Scrim 当年那个毛病同源）
+        case is OverlayDialog { c.on_window_resize(ww, hh); return }
+    }
+})
+
+export alias EventHandler  = func(Event):bool
+export alias RenderCallback = func(Renderer)
+// ★ 2026-11-29：**布局完成**回调（窗口宽、窗口高）
+//   背景：应用侧在 `on_tick` 里读 `scrollView.get_w()` 拿到的是**上一帧**布局结果 ——
+//   窗口刚 resize 时会读到旧宽 ⇒ 内容/列数按旧宽排，之后又不会重建 ⇒ 全屏后内容只占左上角 ✗
+//   框架在**根布局已按本帧尺寸排完**之后回调一次，应用在回调里置标记、下一拍重建即可 ✓
+export alias LayoutCallback = func(int, int)
+
+// ==================== 快捷键系统 ====================
+// 上层通过 win.addShortcut("Ctrl+C", func() { ... }) 注册快捷键，
+// 框架自动在事件循环中匹配并执行，无需手动判断 scancode/modifier。
+// setShortcutGuard 设置守卫回调：返回 true 时阻止快捷键（如 Edit/Table 编辑中）。
+
+export struct Shortcut {
+    string display = ""   // 显示文本: "Ctrl+C", "F5", "Backspace"（显式初值，消 [字段未初始化] 警告）
+    int scancode = 0      // 解析后的 scancode
+    int modFlags = 0      // bit 0=Ctrl, 1=Shift, 2=Alt, 3=GUI
+    func():void callback
+    bool enabled = true
+}
+
+// 键名 → scancode 映射表（懒加载）
+Dict? _keyNameMap = null
+
+func _ensureKeyNameMap() {
+    if _keyNameMap != null { return }
+    _keyNameMap = {
+        "F1": 58, "F2": 59, "F3": 60, "F4": 61, "F5": 62, "F6": 63,
+        "F7": 64, "F8": 65, "F9": 66, "F10": 67, "F11": 68, "F12": 69,
+        "BACKSPACE": 42, "DELETE": 76, "DEL": 76, "INSERT": 73,
+        "ESCAPE": 41, "ESC": 41, "RETURN": 40, "ENTER": 40, "SPACE": 44, "TAB": 43,
+        "HOME": 74, "END": 77, "PAGEUP": 75, "PAGEDOWN": 78,
+        "LEFT": 80, "RIGHT": 79, "UP": 82, "DOWN": 81,
+        "A": 4, "B": 5, "C": 6, "D": 7, "E": 8, "F": 9, "G": 10,
+        "H": 11, "I": 12, "J": 13, "K": 14, "L": 15, "M": 16,
+        "N": 17, "O": 18, "P": 19, "Q": 20, "R": 21, "S": 22,
+        "T": 23, "U": 24, "V": 25, "W": 26, "X": 27, "Y": 28, "Z": 29,
+        "0": 39, "1": 30, "2": 31, "3": 32, "4": 33, "5": 34,
+        "6": 35, "7": 36, "8": 37, "9": 38
+    }
+}
+
+// 解析快捷键字符串: "Ctrl+C" → {scancode, modFlags}
+func _parseShortcut(string key): Dict {
+    _ensureKeyNameMap()
+    int mods = 0  // bit 0=Ctrl, 1=Shift, 2=Alt, 3=GUI
+    string k = key
+    while true {
+        if k.starts_with("Ctrl+") {
+            mods = mods | 1; k = k.slice(5, k.len())
+        } eif k.starts_with("Shift+") {
+            mods = mods | 2; k = k.slice(6, k.len())
+        } eif k.starts_with("Alt+") {
+            mods = mods | 4; k = k.slice(4, k.len())
+        } eif k.starts_with("GUI+") {
+            mods = mods | 8; k = k.slice(4, k.len())
+        } else {
+            break
+        }
+    }
+    int sc = _int(_keyNameMap.get(k.to_upper(), 0))
+    return {scancode: sc, mods: mods}
+}
+
+// 多窗口回调缓存
+Array[int]             _runWids   = []
+Array[Ptr[u8]]            _runHnds   = []
+Array[Renderer]        _runRens   = []
+Array[EventHandler]    _runEvts   = []
+Array[RenderCallback]  _runRends  = []
+Array[Array[Widget]]   _runWidgets = []
+Array[Array[float]]   _runWidgetZ = []     // 各窗口控件的 z 值数组（与 _runWidgets 并行）
+Array[Array[MenuBar]]   _runMenus   = []
+Array[MenuBar]          _runCtxBar  = []   // 各窗口级右击上下文菜单（由 setContextMenu 注册，run 自动接管弹出）
+Array[int]             _runCtxIdx  = []   // 对应的上下文菜单索引
+Array[Widget?]          _runRoots  = []     // 各窗口的根布局控件（setRoot 设置，可空）
+Array[float]           _runRootX = []     // 各窗口根布局 X 偏移（如 MenuBar 高度）
+// ★ 2026-11-27：Tickable 用 —— 每窗口"上一帧时刻"（按 window id 存 ⇒ 窗口增删不会错位）
+Array[int]             _tickWids = []
+Array[int]             _tickNss  = []
+Array[float]           _runRootY = []
+Array[int]             _runW     = []     // 各窗口逻辑宽（背景填充 + Tooltip 夹紧用）
+Array[int]             _runH     = []     // 各窗口逻辑高
+Array[bool]            _runDialogHidden = []  // 对话框窗口是否创建时隐藏（首次渲染后 show）
+Array[bool]            _runTransparent = []    // 各窗口是否透明（跳过背景填充）
+// ★ 2026-11-29：布局完成回调（按**窗口 ID** 注册，与 `_run*` 数组解耦）
+//   为什么不用平行数组：`_run*` 有 3 处注册、1 处注销，每加一组都要同步改 4 个地方，
+//   漏一处就错位（框架里已经踩过 ✗）⇒ 单独一张小表，set 时登记、窗口销毁时清除 ✓
+Array[int]             _lyCbWid   = []
+Array[LayoutCallback]  _lyCbFn    = []
+Array[int]             _lyCbSeenW = []    // 上次已通知过的宽（0 = 还没通知过 ⇒ 首帧也会通知 ✓）
+Array[int]             _lyCbSeenH = []
+Array[RenderCallback]  _runOverlays = []    // 各窗口叠加层回调（在所有控件/弹层/Tooltip 之上、present 之前调用）
+Array[Array[Shortcut]]  _runShortcuts = []    // 各窗口快捷键列表
+Array[func():bool]       _runShortcutGuards = [] // 各窗口快捷键守卫回调
+// ★ 2026-11-21：**虚拟子窗口**（不向 OS 申请窗口的"对话框"）
+//   为什么需要：Android 上一个 Activity 只有一个顶层窗口（SurfaceView），
+//   `SDL_CreateWindow` 拿不到第二个可显示的窗口 ⇒ 弹窗静默不出现（见 sdl_dialog 的 ok 检查）。
+//   做法：子窗口有自己的控件树 / 事件 / 模态状态，但**渲染目标**是自己的离屏纹理，
+//   由父窗口在它客户区里合成（等比缩放 + 遮罩）。控件树坐标仍是自己的 0,0 ⇒ 弹窗布局零改动。
+//   ★ 状态用**并行数组**（不用 Dict）：裸 Dict 的元素类型被"第一次写入"定死，
+//     而这里要同时装 bool/int/float/Ptr ⇒ 用 `Dict[..., any]` 又处处要窄化，反而更容易错。
+//   ⚠ 必须与 `_runWids` **下标对齐**：所有增删都跟其它 `_run*` 一起做（见 registerOnly / 关闭路径）。
+Array[bool]             _runVOn     = []   // 是不是虚拟子窗口
+Array[int]              _runVParent = []   // 父窗口 ID（0 = 无）
+Array[Dict]             _runVTexD   = []   // 离屏纹理（每项 {} 或 {tex: Ptr[u8]}；逻辑尺寸 dw×dh）
+Array[float]            _runVX      = []   // 合成左上角（父窗口客户区坐标）
+Array[float]            _runVY      = []
+Array[float]            _runVS      = []   // 合成缩放（1.0 = 原尺寸）
+Array[int]              _runVDrawn  = []   // 已合成帧数（诊断用 ✓）
+Array[float]            _runDens    = []   // ★ 每窗口的**密度**（物理像素/逻辑像素；桌面恒 1.0）
+var _runLoopActive = false    // 主循环是否已在运行
+
+// ---- 虚拟子窗口的取用助手（下标必须有界：并行数组在关闭路径上是逐条 remove 的）----
+func _virtOn(int i): bool {
+    if i < 0 or i >= _runVOn.len() { return false }
+    return _runVOn[i]
+}
+func _virtParentOf(int i): int {
+    if i < 0 or i >= _runVParent.len() { return 0 }
+    return _runVParent[i]
+}
+func _virtTexOf(int i): Ptr[u8] {
+    if i < 0 or i >= _runVTexD.len() { return null }
+    var t = _runVTexD[i].get("tex", null)
+    if t is Ptr[u8] { return t }
+    return null
+}
+func _virtSetTex(int i, Ptr[u8] t) {
+    if i < 0 or i >= _runVTexD.len() { return }
+    if t == null { _runVTexD[i] = {} } else { _runVTexD[i]["tex"] = t }
+}
+func _virtXOf(int i): float {
+    if i < 0 or i >= _runVX.len() { return 0.0 }
+    return _runVX[i]
+}
+func _virtYOf(int i): float {
+    if i < 0 or i >= _runVY.len() { return 0.0 }
+    return _runVY[i]
+}
+func _virtSOf(int i): float {
+    if i < 0 or i >= _runVS.len() { return 1.0 }
+    return _runVS[i]
+}
+// 窗口 ID → 在 `_runWids` 里的下标（-1 = 不是运行中的窗口）
+func _virtIndex(int wid): int {
+    for _runWids.len() to i {
+        if _runWids[i] == wid { return i }
+    }
+    return -1
+}
+
+// ★ 2026-11-21：某个窗口的**最上层虚拟子窗口**（后注册的在上层，与绘制顺序一致 ✓）
+//   返回 0 = 没有。Android 返回键的分层返回第一步就靠它（见 run() 里的兜底）
+func _virtTopOf(int parentWid): int {
+    int i = _runWids.len() - 1
+    while i >= 0 {
+        if _virtOn(i) and _virtParentOf(i) == parentWid { return _runWids[i] }
+        i--
+    }
+    return 0
+}
+
+// ★ 2026-11-21：向某窗口投递一条"请求关闭"（**异步**：下一轮 poll 才处理 ⇒ 不打断当前派发 ✓）
+//   与 `Window.requestClose()` 走同一条路：会先登记"这是程序自己发的"⇒ `isUserClose()` 返回 false，
+//   于是"关闭到托盘/关闭前询问"那类逻辑不会被误当成用户点 X ✓
+//   ⚠ 虚拟子窗口也能用：它的合成 ID 同样会被 SDL_PushEvent 带出去（框架按 wid 找索引 ✓）
+func _postClose(int wid) {
+    if wid <= 0 { return }
+    event.markSelfClose(wid)
+    var e = SDL_Event.malloc()
+    e.window.type = core.EventType.WINDOW_CLOSE_REQUESTED
+    e.window.windowID = wid
+    _lib.SDL_PushEvent(e)
+    e.free()
+}
+
+// ★ 2026-11-21：**应用是否在后台**（Android 切出去后为真）。
+//   后台时停止出帧：surface 已经销毁，`SDL_RenderPresent` 既无意义又白烧电
+//   （实测模拟器上后台仍按 2fps 空转 ⇒ 手机上是实打实的掉电 ✗）。
+//   桌面永不进入这个状态（收不到 DID_ENTER_BACKGROUND）⇒ 行为零变化 ✓
+var _backgrounded = false
+export func isBackgrounded(): bool { return _backgrounded }
+
+// ★ 2026-11-21：**GPU 上下文丢失后的离屏资源重建**（Android 切后台回来 / 驱动重启）。
+//   为什么不能"就地 Destroy"：设备重置后所有纹理句柄都已失效，拿悬空句柄去
+//   SDL_DestroyTexture 是未定义行为（实测会崩）⇒ 一律**直接丢弃指针**再重新创建 ✓
+func _resetOffscreen() {
+    // ① 先清虚拟子窗口的纹理指针（它们建在**父窗口**的渲染器上，下面统一重建）
+    for _runWids.len() to i {
+        if _virtOn(i) { _virtSetTex(i, null) }
+    }
+    // ② 真窗口：SSAA 离屏纹理重建（无 SSAA 的直接 false，无需动作 ✓）
+    for _runWids.len() to i {
+        if _virtOn(i) { continue }
+        _runRens[i].rebuildSSAA()
+    }
+    // ③ 虚拟子窗口：按"逻辑尺寸 × 父窗口密度"重新分配（与 `_virtEnsureTex` 同一算式 ⇒
+    //    私有字段 `_virtTexW/H` 不必同步，也不会被误判成"尺寸变了要重建" ✓）
+    for _runWids.len() to i {
+        if not _virtOn(i) { continue }
+        int pi = _virtIndex(_virtParentOf(i))
+        if pi < 0 { continue }
+        float td = _densOfWid(_virtParentOf(i))
+        if td < 1.0 { td = 1.0 }
+        int tw = maths.roundi(_float(_runW[i]) * td)
+        int th = maths.roundi(_float(_runH[i]) * td)
+        if tw < 1 { tw = 1 }
+        if th < 1 { th = 1 }
+        Ptr[u8] t = _runRens[pi].createTexture(core.PIXELFORMAT_RGBA8888, 2, tw, th)
+        if t == null {
+            print("[LenoSDL3] 设备重置后虚拟子窗口纹理重建失败：" + core.getError() + "\n")
+        } else {
+            _lib.SDL_SetTextureScaleMode(t, core.ScaleMode.LINEAR)
+        }
+        _virtSetTex(i, t)
+    }
+}
+// 虚拟子窗口的合成 ID 发号器：与 SDL 的 windowID 不重叠（SDL 用小的自增数）
+var _virtIdNext = 0x40000000
+// 该窗口 ID 是否是虚拟子窗口
+export func isVirtual(int wid): bool {
+    int i = _virtIndex(wid)
+    return i >= 0 and _virtOn(i)
+}
+
+// ★ 2026-11-21：**密度层** —— 逻辑像素 ↔ 物理像素的唯一换算点。
+//   为什么必须有：Android 上 SDL 给的窗口尺寸和事件坐标**都是物理像素**
+//   （`SDL_GetWindowDisplayScale` ≈ 2.75），而框架所有布局/字体/命中判断都按逻辑像素写。
+//   不换算的话：13px 字在 2.75x 屏上只有 4.7dp（小到看不清）、40px 按钮 = 14.5dp（远低于
+//   Material 的 48dp 最小触控尺寸）—— 界面"能用但手指点不中"。
+//   ⚠ **只在 Android 上除**：桌面 Windows/macOS 的 `SDL_GetWindowSize` 已经返回逻辑点
+//     （HiDPI 下 getSize < getSizeInPixels），再除一次界面会缩成 1/1.5 ✗（已验证：桌面 contentScale=1.5 时
+//     getSize 仍是逻辑值）。
+var _densForce = 0.0     // 0 = 按平台自动判断；>0 = 强制（测试用：桌面也能跑 Android 的代码路径 ✓）
+// 强制密度（0 恢复自动）。仅在测试/调试里用 —— 正常应用不要调。
+export func setDensityOverride(float v) { _densForce = if v > 0.0 then v else 0.0 }
+export func getDensityOverride(): float { return _densForce }
+
+// 按平台/显示器算出密度（1.0 = 不需要换算）
+//   ⚠ 只用 `SDL_DisplayMode.pixel_density`：`SDL_GetWindowDisplayScale` 在 **Android 上恒为 1.0**
+//     （后端没实现）。实测 AVD 720x1280 / 420dpi 上它返回 1.0，照它算密度 = 什么都没做 ✗
+//     （这个是模拟器实测抓到的，桌面永远看不到 —— 桌面那个 API 是对的）
+func _resolveDensity(): float {
+    if _densForce > 0.0 { return _densForce }
+    // ★ 桌面**一律不换算**：SDL 在 Windows/macOS 上的 getSize 已经是逻辑点，
+    //   即使显示器是 150% 也不该再除（否则界面缩成 2/3 ✗）
+    if _os() != "android" { return 1.0 }
+    float v = core.getPlatformDensity()
+    if v < 1.0 { return 1.0 }
+    if v > 6.0 { return 6.0 }      // 兜底：荒唐值别把界面缩没了
+    return v
+}
+
+// 某窗口 ID 的密度（1.0 = 不做换算；窗口未注册/虚拟子窗口 ⇒ 1.0，子窗口活在父窗口的逻辑空间里 ✓）
+func _densOfWid(int wid): float {
+    int i = _virtIndex(wid)
+    if i < 0 or i >= _runDens.len() { return 1.0 }
+    return _runDens[i]
+}
+
+// ★ 2026-11-21：这个 SDL 事件该投给哪个虚拟子窗口（返回子窗口的合成 ID；0 = 不投）
+//   为什么要改投：虚拟子窗口没有 OS 窗口 ⇒ 事件里的 windowID 永远是**父窗口**的，
+//   不换 ID 的话 `_runWids[j] == wid` 永远匹配不到子窗口那一项（控件全都收不到事件 ✗）。
+func _virtHitTarget(int wid, Event ev): int {
+    // 模态：栈顶是虚拟子窗口 ⇒ **所有**事件都归它
+    //   （点在弹窗外也一样：落进"没命中任何控件"⇒ 表现就是模态挡住了下层 ✓）
+    if _isModal() {
+        int mt = _modalTop()
+        if _virtIndex(mt) >= 0 { return mt }
+        return 0
+    }
+    // 非模态（如音乐下载窗）：只有落在它矩形内的指针事件才归它 ⇒ 主窗口其余部分照常可点 ✓
+    if not (ev.isMouseMotion() or ev.isMouseButtonDown() or ev.isMouseButtonUp() or ev.isMouseWheel()) {
+        return 0
+    }
+    var[float, float](mx, my) = ev.mousePos()
+    if ev.isMouseWheel() { mx = ev.wheelMouseX(); my = ev.wheelMouseY() }
+    // 倒序：后注册的在上层（与绘制顺序一致 ✓）
+    int i = _runWids.len() - 1
+    while i >= 0 {
+        if _virtOn(i) and _virtParentOf(i) == wid {
+            float x = _virtXOf(i)
+            float y = _virtYOf(i)
+            float s = _virtSOf(i)
+            float ex = x + _float(_runW[i]) * s
+            float ey = y + _float(_runH[i]) * s
+            if mx >= x and mx <= ex and my >= y and my <= ey { return _runWids[i] }
+        }
+        i--
+    }
+    return 0
+}
+
+// [诊断] 控件树绘制（含 Canvas/图片/文字）累计微秒 + 累计帧数 —— 只在基准模式打印
+int _profDrawUs = 0
+int _profDrawFrames = 0
+int _profPresentUs = 0
+int _profCbUs = 0
+// 其余分段（2026-11-17 第二轮：打开展帧里的"黑箱"）
+int _profEvUs = 0        // 事件轮询/派发
+int _profBeginUs = 0     // beginFrame + 清屏
+int _profTimerUs = 0     // tickAllTimers
+int _profCursorUs = 0    // applyFrameCursor
+int _profLoopFrames = 0
+// [诊断] `LENO_SKIP_RENDER=1` ⇒ 只跑事件/定时器，**完全不绘制**。
+//   用来把"交互开销"拆成「事件分发」与「绘制」两半（2026-11-17 实测用 ✓）
+bool _skipRender = _env("LENO_SKIP_RENDER") != null
+// ★ 2026-11-17 晚：**局部重绘（脏矩形）整段删除** —— 连同 `LENO_PARTIAL_REDRAW` 开关、
+//   `_dirtyClip` / `_drawnWids` / `_pPart` / `_pFull` 与 core 里的 markRectDirty 全家。
+//   为什么删而不是留着当开关（详见 sdl_core.leno 同一段注释）：
+//     · 窗口后台缓冲不保证跨帧保留 ⇒ 只刷脏区会让其它区域闪上一帧（实测"鼠标一动整窗闪烁"）；
+//     · tooltip / toast / 焦点环 / 弹层都画在脏区之外 ⇒ 补 1x 离屏纹理也救不了；
+//     · 脏区是全局一份，多窗口下先渲染的窗口会把别人的清掉。
+//   要真做是一整轮独立工作（离屏缓冲 + overlay 纳入 + 按窗口脏区 + 控件树剔除），
+//   不是"加个开关"——现在的收益由**分窗重绘**（F4）承担，整窗重绘本身不再拖别的窗口 ✓
+int _profWaitUs = 0      // ev.waitTimeout（**睡眠**，不是 CPU —— 会大幅抬高 us_per_frame）
+int _profIters = 0       // 循环迭代次数（与 frames 不同：有的迭代不渲染）
+int _profBodyUs = 0      // 整个循环体耗时（从帧标志计算到帧末）
+
+func _profAdd(int t0): int {
+    return _int(_float(core.getPerfCounter() - t0) * 1000000.0 / _float(core.getPerfFrequency()))
+}
+
+// ==================== 控件级「模态浮层」/「点外部」状态（**按窗口 ID 归属**）====================
+// ★ 2026-11-13（Aria 实测反哺，重要）：
+//   这两组状态原来是 **Window 的实例字段**（`pri Widget? _modalW` / `pri bool _outArmed` …），
+//   可是**事件派发的循环只有一个**（`run()` 是方法，`_runLoopActive` 保证同一进程只有一个循环在跑）
+//   ⇒ 循环体里读到的 `_modalW` / `_outX`… 永远是「**开循环的那个窗口**」的字段，
+//     而不是「**事件所属窗口**」的字段 ✗
+//   ⇒ 症状：主窗口设过 `set_click_outside(播放列表矩形)` 之后，用户去点**对话框窗口**（另一个
+//     OS 窗口）的按钮 —— 那个按钮的**客户区局部坐标**被拿去和**主窗口**的矩形比 ⇒ 判成"点了外面"
+//     ⇒ ① 回调把播放列表收了 ② 这一下还被 `swallowed` 吞掉 ⇒ 对话框的按钮**根本没收到点击**
+//     （Aria 实测：弹出播放列表后再弹 msgBox，点「清空」第一下只关掉了播放列表，第二下才关对话框 ✗）
+//   修法：状态改成**模块级 + 记下所属窗口 ID**，派发时只对 `wid` 相同的窗口生效 ✓
+//   （单窗口应用行为完全不变 ✓）
+// ★ 2026-11-29：模态状态从「单例」改成「**按窗口的栈**」
+//   起因：浮层里再弹一层浮层是必然场景（设置页 → 确认框 / 退出登录确认）。
+//   单例时后开的会把前一个**顶掉** ⇒ 关掉后者，前者还画在屏幕上却不再拦事件（背景能点 ✗）、
+//   焦点链也不再分层 ⇒ 表现就是"对话框还在，但点它后面的按钮有反应"。
+//   造一个**并行数组栈**：所有读者一律走 `_moTopIdx(wid)` / `_moTopWidget(wid)`，别直接摸下标 ✓
+Array[int]    _moWidS = []       // 每条归属窗口 ID
+Array[Widget] _moWs   = []       // 模态控件
+Array[float]  _moXs   = []       // 矩形（该窗口客户区坐标）
+Array[float]  _moYs   = []
+Array[float]  _moWws  = []
+Array[float]  _moHhs  = []
+
+var _outWid = -1                 // 归属窗口 ID（-1 = 无）
+func():void _outCb = null       // 点外部回调（见 set_click_outside）
+var _outArmed = false
+var _outX = 0.0
+var _outY = 0.0
+var _outW = 0.0
+var _outH = 0.0
+
+// 某窗口的模态栈**顶**下标（后打开的在上层；-1 = 该窗口没有模态控件）
+func _moTopIdx(int wid): int {
+    int i = _moWidS.len() - 1
+    while i >= 0 {
+        if _moWidS[i] == wid { return i }
+        i--
+    }
+    return -1
+}
+// 某窗口模态栈顶的控件（`_focusables` 用它做焦点分层）
+func _moTopWidget(int wid): Widget? {
+    int i = _moTopIdx(wid)
+    if i < 0 { return null }
+    var w = _moWs[i]
+    if w is Widget { return w }
+    return null
+}
+// 该窗口 + 该控件在栈里的下标（-1 = 没登记）
+func _moIdxOf(int wid, Widget w): int {
+    int i = _moWidS.len() - 1
+    while i >= 0 {
+        if _moWidS[i] == wid and _moWs[i] == w { return i }
+        i--
+    }
+    return -1
+}
+// 摘掉第 i 条（并行数组必须同步删 ✓）
+func _moPopAt(int i) {
+    if i < 0 or i >= _moWs.len() { return }
+    _moWidS.remove(i); _moWs.remove(i)
+    _moXs.remove(i); _moYs.remove(i); _moWws.remove(i); _moHhs.remove(i)
+}
+
+// 窗口销毁时把它的浮层状态一并摘掉（否则宽高/回调残留到下次同 ID 窗口 ✓）
+func _dropOverlayState(int wid) {
+    while true {
+        int i = _moTopIdx(wid)
+        if i < 0 { break }
+        _moPopAt(i)
+    }
+    // ★ 2026-12-08：ESC 栈也按窗口摘掉
+    int es = _escStackIdx(wid)
+    if es >= 0 { _escWids.remove(es); _escDlgs.remove(es) }
+    if _outWid == wid { _outWid = -1; _outCb = null; _outArmed = false; _outW = 0.0; _outH = 0.0 }
+}
+
+// ==================== 窗口级 ESC 栈（★ 2026-12-08）====================
+//   模态栈（_mo*）只收"拦事件"的浮层；**非模态工具面板**（查找条）不在里面，
+//   但它也该能被 ESC 关掉 ⇒ 另记一份"打开顺序"的栈：ESC 关最上层（后开的先关）。
+//   按窗口隔离（与 _moWidS 同一套并行数组口径 ✓）。
+Array[int] _escWids = []
+Array[Array[OverlayDialog]] _escDlgs = []
+
+func _escStackIdx(int wid): int {
+    int i = _escWids.len() - 1
+    while i >= 0 {
+        if _escWids[i] == wid { return i }
+        i--
+    }
+    return -1
+}
+
+func _escPush(int wid, OverlayDialog d) {
+    int i = _escStackIdx(wid)
+    if i < 0 {
+        _escWids.add(wid)
+        Array[OverlayDialog] a = []
+        _escDlgs.add(a)
+        i = _escDlgs.len() - 1
+    }
+    var arr = _escDlgs[i]
+    for arr.len() to k {
+        if arr[k] == d { return }
+    }
+    arr.add(d)
+}
+
+func _escRemove(int wid, OverlayDialog d) {
+    int i = _escStackIdx(wid)
+    if i < 0 { return }
+    var arr = _escDlgs[i]
+    int k = arr.len() - 1
+    while k >= 0 {
+        if arr[k] == d { arr.remove(k); return }
+        k--
+    }
+}
+
+func _escTop(int wid): OverlayDialog? {
+    int i = _escStackIdx(wid)
+    if i < 0 { return null }
+    var arr = _escDlgs[i]
+    if arr.len() == 0 { return null }
+    return arr[arr.len() - 1]
+}
+
+// ★ 2026-11-21：销毁"第 i 个运行期窗口"的全部资源（主循环里 4 条收尾路径共用）
+//   为什么必须收敛到一处：虚拟子窗口的 `handle` / `Renderer` 都是**父窗口的**
+//   ⇒ 照原样 `SDL_DestroyWindow(_runHnds[i])` 会把主窗口炸掉 ✗（4 处各改一遍极容易漏 ✓）
+func _destroyEntry(int i) {
+    var ws = _runWidgets[i]
+    if ws != null { for ws to w { w.dispose() } }
+    var rt = _runRoots[i]
+    rt?.dispose()
+    if _virtOn(i) {
+        Ptr[u8] t = _virtTexOf(i)
+        if t != null { _lib.SDL_DestroyTexture(t); _virtSetTex(i, null) }
+        return                       // 不碰 SDL 窗口 / 不碰 Renderer / 不递减 _windowCount ✓
+    }
+    _runRens[i].destroy()
+    _lib.SDL_DestroyWindow(_runHnds[i])
+    _windowCount -= 1
+}
+
+// ★ 2026-11-08 诊断：累计渲染帧数。配合 timer.debugDump() 可以判断
+//   空闲时的高 CPU 是「定时器驱动的频繁重绘」还是别的原因。
+var _frameTotal = 0
+export func frameTotal(): int { return _frameTotal }
+
+// 主循环是否**已经**在跑（即某个窗口的 run 正占着它）
+//
+// ★ 2026-11-05（Aria 头像裁剪实测反哺）：
+//   `run` 开头有 `if _runLoopActive { return }` —— 主循环已在跑时，**它只把窗口注册进去、
+//   立刻返回**。所以 `runModal(...)` 这个名字看着像"阻塞到窗口关闭"，实际不是：
+//   在已运行的应用里它一定立刻返回，窗口是**异步**显示的。
+//   ⇒ 调用方必须自己判断：真阻塞时才能在 runModal 之后读结果；否则结果得由
+//     按钮回调 / 关闭回调交出（Aria 那次就是在"窗口刚建好"时用空值回调了，
+//     界面直接显示"已取消头像选择" ✗）。
+//
+//   用法：
+//     bool blocked = not SDL3.isRunLoopActive()
+//     SDL3.runModal(dlg, onEvent, onRender)
+//     if blocked { /* 这里才拿得到用户的选择 */ } else { /* 异步：等回调 */ }
+export func isRunLoopActive(): bool { return _runLoopActive }
+
+// ==================== 布局完成回调（★ 2026-11-29）====================
+// 用法：`win.set_layout_cb(func(int w, int h) { ... })`
+//   · 触发时机：该窗口**根布局已按本帧尺寸排完**、并且这一帧的绘制也跑完之后（每帧最多一次）
+//   · 只在窗口尺寸**变化**时触发（首帧也会触发一次，`seenW/H` 初始 0 ✓）
+//   · 回调里**只置标记**（如 `resizePending = true`），不要当场重建控件树 ——
+//     本帧已经画完，当场改树要等下一帧才生效，还容易和本帧的绘制状态打架 ✗
+export func setLayoutCb(int wid, LayoutCallback cb) {
+    for _lyCbWid.len() to i {
+        if _lyCbWid[i] == wid {
+            _lyCbFn[i] = cb
+            _lyCbSeenW[i] = 0
+            _lyCbSeenH[i] = 0
+            return
+        }
+    }
+    _lyCbWid.add(wid)
+    _lyCbFn.add(cb)
+    _lyCbSeenW.add(0)
+    _lyCbSeenH.add(0)
+}
+
+export func clearLayoutCb(int wid) {
+    for _lyCbWid.len() to i {
+        if _lyCbWid[i] == wid {
+            _lyCbWid.remove(i); _lyCbFn.remove(i); _lyCbSeenW.remove(i); _lyCbSeenH.remove(i)
+            return
+        }
+    }
+}
+Array[int] _modalStack = []   // 模态窗口栈（支持嵌套）
+var _exitRequested = false    // 程序化退出请求（requestExit ⇒ 主循环下一轮收尾返回）
+var _closeCanceled = false    // 本次关闭请求被拦截（Window.cancelClose ⇒ 不销毁窗口）
+
+// ★ 安全网：每帧向根控件下发窗口句柄，确保所有子控件（含动态添加的）都能拿到 _hwnd。
+//   与 Window._passWindowHandle 逻辑一致，但作为模块级函数供事件循环调用（可处理多窗口）。
+func _refreshWindowHandle(Widget w, Ptr[u8] hwnd, int ww, int hh) {
+    // ★ 2026-10-13：类型表**收敛到 `sdl_layout.passWindowHandleSized`** ✓ ——
+    //   原来本文件与 `Window._passWindowHandle` **各写了一份、还漂移了** ✗
+    //   （这份有 ListBox/GridLayout；那份有 Card 却**漏了 ListBox**，靠"每帧安全网"掩盖着 ✓）
+    lay.passWindowHandleSized(w, hwnd, ww, hh)
+}
+
+// 模块级快捷键尝试匹配（事件循环中调用，必须在 _runShortcuts/_runShortcutGuards 定义之后）
+func _tryShortcut(int winIdx, Event ev): bool {
+    if winIdx >= _runShortcuts.len() { return false }
+    var shortcuts = _runShortcuts[winIdx]
+    if shortcuts.len() == 0 { return false }
+    var guard = _runShortcutGuards[winIdx]
+    if guard != null {
+        if guard() { return false }
+    }
+    int sc = ev.scancode()
+    int mod = ev.keyMod()
+    bool ctrl = (mod & 64) != 0 or (mod & 128) != 0
+    bool shift = (mod & 1) != 0 or (mod & 2) != 0
+    bool alt = (mod & 4) != 0 or (mod & 8) != 0
+    bool gui = (mod & 16) != 0 or (mod & 32) != 0
+    for shortcuts.len() to si {
+        Shortcut s = shortcuts[si]
+        if not s.enabled { continue }
+        if s.scancode != sc { continue }
+        int mf = s.modFlags
+        if (mf & 1) != 0 and not ctrl { continue }
+        if (mf & 2) != 0 and not shift { continue }
+        if (mf & 4) != 0 and not alt { continue }
+        if (mf & 8) != 0 and not gui { continue }
+        if s.callback != null { s.callback() }
+        return true
+    }
+    return false
+}
+
+// 查找控件列表中 TitleBar 的高度（用于 MenuBar 偏移）
+func _findTitleBarHeight(Array[Widget] widgets): float {
+    if widgets == null { return 0.0 }
+    for widgets.len() to i {
+        var w = widgets[i]
+        if w is TitleBar { TitleBar tb = w; return tb.get_h() }
+    }
+    return 0.0
+}
+
+// 推入模态窗口（runModal 内部调用）
+export func pushModal(int w) { _modalStack.add(w); _modalDownSeen = false; _modalHoverDirty = false }
+// 弹出栈顶：仅当栈顶匹配时才弹出（防止重复弹/弹错）
+export func popModalIfTop(int w) {
+    if _modalStack.len() > 0 and _modalStack[_modalStack.len() - 1] == w { _modalStack.pop() }
+}
+// 当前是否为模态状态（栈非空即模态）
+func _isModal(): bool { return _modalStack.len() > 0 }
+func _modalTop(): int {
+    if _modalStack.len() > 0 { return _modalStack[_modalStack.len() - 1] }
+    return -1
+}
+
+// 获取模态栈中指定窗口下方的窗口 ID（即打开该模态窗口的父窗口）
+func _modalParent(int wid): int {
+    for _modalStack.len() to i {
+        if _modalStack[i] == wid {
+            if i > 0 { return _modalStack[i - 1] }
+            return -1
+        }
+    }
+    return -1
+}
+
+// ★ 2026-11-29：模态窗口的**父/拥有者窗口句柄**（`runModal` 建拥有者关系用）
+//   取法（按优先级）：
+//     ① 嵌套模态 ⇒ 栈里上一个模态窗
+//     ② **当前正在派发事件的窗口**（= 真正"点开这个模态"的那个窗口 ✓ 见下方 2026-12-02 注）
+//     ③ 当前**拥有键盘焦点**的窗口（② 拿不到时的退路）
+//     ④ 第一个**可见**的非虚拟窗口（跳过 HIDDEN 的辅助窗：拥有者隐藏会把对话框一起藏掉 ✗）
+//   返回 null = 没有合适的父窗口（主窗口还没注册 / 收进托盘了 / Android 虚拟子窗口 ✓）
+export func modalParentHandle(int wid): Ptr[u8] {
+    if isVirtual(wid) { return null }
+    int pi = _modalParent(wid)
+    if pi >= 0 {
+        int j = _virtIndex(pi)
+        if j >= 0 and not _virtOn(j) and not core.isWindowHidden(_runHnds[j]) { return _runHnds[j] }
+    }
+    // ★ 2026-12-02（用户实测：下载窗口里点「清空」⇒ 确认框一弹，**下载窗口被主窗口压到后面** = "不见了"）：
+    //   **键盘焦点不可靠** —— 自绘对话框通常拿不到键盘焦点（焦点仍在主窗口）⇒ 模态框错挂到主窗口名下；
+    //   而 OS 显示被拥有的模态窗时会激活**拥有者**（主窗口）⇒ 刚点开它的那个非模态对话框反被压下去 ✗。
+    //   正确判据：**当前正在派发事件的窗口**（`core.dispatchWid()`，即 run 循环里正处理的那个）
+    //   = 用户刚点的那个窗口 ✓。在定时器/worker 回信里调 modal 时它是 -1 ⇒ 自动退到下面的焦点判据 ✓。
+    int dw = core.dispatchWid()
+    if dw > 0 and dw != wid {
+        int di = _virtIndex(dw)
+        if di >= 0 and not _virtOn(di) and not core.isWindowHidden(_runHnds[di]) {
+            return _runHnds[di]
+        }
+    }
+    Ptr[u8] fk = _lib.SDL_GetKeyboardFocus()
+    if fk != null {
+        for _runWids.len() to i {
+            if _runHnds[i] == fk and _runWids[i] != wid and not _virtOn(i)
+                and not core.isWindowHidden(_runHnds[i]) {
+                return _runHnds[i]
+            }
+        }
+    }
+    for _runWids.len() to i {
+        if _virtOn(i) { continue }
+        if _runWids[i] == wid { continue }
+        if core.isWindowHidden(_runHnds[i]) { continue }
+        return _runHnds[i]
+    }
+    // 全都不可见（典型：从托盘菜单打开设置）⇒ 也给一个候选，交给调用方"等它可见再挂" ✓
+    for _runWids.len() to i {
+        if _virtOn(i) { continue }
+        if _runWids[i] == wid { continue }
+        return _runHnds[i]
+    }
+    return null
+}
+
+// ★ 2026-11-29：模态框 z 序由 **OS 拥有者关系** 保证（见 sdl_dialog.runModal 的说明）。
+//   这里只留一个"孤儿抬起"守卫：模态框收到没有配对的 up 就丢掉（按下落在别的窗口上时会出现 ✓）
+var _modalDownSeen = false   // 模态框本次是否收到过按下（用于丢弃没有配对的抬起 ✓）
+var _modalHoverDirty = false // 是否已经给模态框补发过"指针离开"（见 `_pushHoverClear` ✓）
+
+// ★ 2026-11-30（Aria 实测反哺）：**控件级模态**（`win.set_modal(widget,…)`）期间，
+//   指针落进模态矩形后，整棵背景控件树收不到 motion ⇒ 之前被点亮的 hover 会**卡住**
+//   （按钮保持高亮、进度条 `is_hover()` 一直是 true）。气泡那一半已在派发闸门里补了仲裁，
+//   这里补 hover 状态：进入模态矩形时给本窗口补发一条"指针远在窗外"的 motion
+//   （复用 `_pushHoverClear`，与窗口级模态同一口径）；真实 motion 回到矩形外时复位。
+//   只在**首次进入**补（每条 motion 都补等于背景每帧多走一遍树）。
+var _moHoverWid = -1
+var _moHoverCleared = false
+
+// ★ 2026-11-29：给模态框补发一条"指针在窗口外"的 motion。
+//   为什么：挂错窗口的 motion 被丢弃后，之前被它点亮的 hover 会**卡住**（不再有事件来清）⇒
+//   补一条坐标远在窗外的 motion，让控件自己把 hover/tooltip 清掉 ✓（时间戳 1 = 自测注入，
+//   跳过几何核对 ✓）
+func _pushHoverClear(int wid) {
+    var e = SDL_Event.malloc()
+    e.motion.type = core.EventType.MOUSE_MOTION
+    e.motion.timestamp = 1
+    e.motion.windowID = wid
+    e.motion.which = 0
+    e.motion.x = -10000.0
+    e.motion.y = -10000.0
+    _lib.SDL_PushEvent(e)
+    e.free()
+}
+// 待补的拥有者关系：从托盘打开设置时主窗口往往是**隐藏**的（拥有者隐藏会把框一起藏掉 ✗）
+//   ⇒ 先记下来，等父窗口一可见就补上（见 `_modalParentCatchUp` ✓）
+var _modalPendWid = -1
+Ptr[u8] _modalPendParent = null
+
+export func setModalPendingParent(int wid, Ptr[u8] ph) {
+    _modalPendWid = wid
+    _modalPendParent = ph
+}
+
+// 每帧调用（只有"待补"时才有开销）：父窗口一旦可见，立刻建立拥有者关系
+func _modalParentCatchUp() {
+    if _modalPendWid <= 0 or _modalPendParent == null { return }
+    int i = _virtIndex(_modalPendWid)
+    if i < 0 { _modalPendWid = -1; _modalPendParent = null; return }   // 框已经关了
+    if core.isWindowHidden(_modalPendParent) { return }
+    if not _virtOn(i) {
+        core.setWindowParent(_runHnds[i], _modalPendParent)
+    }
+    _modalPendWid = -1
+    _modalPendParent = null
+}
+
+// ★ 自测/自动化用：向指定窗口**注入一次鼠标点击**（坐标为**客户区**坐标，不含标题栏 ✓）
+//   与 `Window.requestClose()` 同一路数（那个的注释写着"自测/脚本触发关闭流程 —— 人手点 X
+//   没法自动化 ✓"）—— 点击同理：**人手点也没法进无人值守的断言** ⇒ 留一个门 ✓
+//   为什么必须"注入**事件**"而不是直接调用控件回调：注入走的是**真实派发链路** ——
+//   窗口路由 → 模态栈裁决（非栈顶只 raise、不派发 ✓）→ 控件命中测试（Button.contains ✓）
+//   ⇒ 能断言"这一点到底有没有落到那个按钮上" ✓
+//   —— 这正是 2026-09-30「点确认没反应」那类 bug 的判别点：当时用 **窗口矩形** 坐标去点，
+//      整体偏了一个标题栏高 ⇒ 点在了按钮外面（结果点到别处 ✗，教训记在这里 ✓）
+//   ⚠ 坐标是**客户区**坐标；`SDL3.getModalWid()` 可拿到当前模态窗 id ⇒ 断言里这样用：
+//      `SDL3.testClickAt(SDL3.getModalWid(), x, y)` ✓
+//   返回：按下 / 抬起两条事件是否都投递成功
+export func testClickAt(int wid, float x, float y): bool {
+    bool okDown = _pushMouseEvent(true, wid, x, y)
+    bool okUp = _pushMouseEvent(false, wid, x, y)
+    return okDown and okUp
+}
+
+// 注入一次**右键**点击（自测用 ✓ 2026-10-08 补）
+//   为什么补：先前只有左键注入 ✗ ⇒ "上下文菜单弹没弹出来"这类**只能在真机手点** ✗
+//   按钮号与 `Event.mouseButton()` 的约定一致：1 = 左、2 = 中、3 = 右 ✓（同 Table 的判据 ✓）
+export func testRightClickAt(int wid, float x, float y): bool {
+    bool okDown = _pushMouseEvent(true, wid, x, y, 3)
+    bool okUp = _pushMouseEvent(false, wid, x, y, 3)
+    return okDown and okUp
+}
+
+// ★ 注入一次**双击**（自测用 ✓ 2026-11-28 补，配合 `test_dblclick.leno` 探针）
+//   为什么必须专门造一套：框架里"双击"有两种判据，注入**一条** clicks=2 只覆盖其中一种 ✗ ——
+//     ① 读 `Event.mouseClicks() == 2`（标题栏双击最大化、TreeView 展开…）
+//     ② 自己按**时间+位置**判（Table 400ms/±10px、Canvas 350ms/±8px）：它看的是**两次完整点击**
+//   所以这里把真实双击的**四条事件**都推出去：down/up(clicks=1) + down/up(clicks=2)
+//   ⇒ 两种判据都能走到 ✓
+//   ⚠ 时间差是 0（同一帧内投递），落在两种判据的窗口内 ⇒ 结果与真机双击等价；
+//     若要验"两次点击隔太久不算双击"，请自己在两帧之间调两次 `testClickAt` ✓
+//   返回：四条事件是否都投递成功
+export func testDblClickAt(int wid, float x, float y, int button = 1): bool {
+    bool ok1 = _pushMouseEvent(true, wid, x, y, button, 0, 1)
+    bool ok2 = _pushMouseEvent(false, wid, x, y, button, 0, 1)
+    bool ok3 = _pushMouseEvent(true, wid, x, y, button, 0, 2)
+    bool ok4 = _pushMouseEvent(false, wid, x, y, button, 0, 2)
+    return ok1 and ok2 and ok3 and ok4
+}
+
+// 只投递"按下"或"抬起"中的一条（自测用：要复现"抬起丢了"这类场景 ✓）
+//   ⚠ 形参不能叫 `down`（它是语言关键字 ✗，编译期报"期望表达式"）
+export func testMouseAt(int wid, float x, float y, bool pressed): bool {
+    return _pushMouseEvent(pressed, wid, x, y)
+}
+
+// 投递一条鼠标移动（自测用：悬停 / 拖拽阈值 ✓）
+//   ★ 2026-12-06：`buttons` = 移动时按住的键位（bit0 左键）—— 拖动/捕获的测试要模拟"按住移动"
+export func testMoveAt(int wid, float x, float y, int buttons = 0): bool {
+    // ★ 2026-11-12：`SDL_Event` 改成 union 后，直接按成员写法构造（等价 C 的
+    //   `ev.motion.type = …`），且 `malloc()` 已零初始化 ⇒ 不再手工 malloc + 清零循环。
+    var e = SDL_Event.malloc()
+    e.motion.type = core.EventType.MOUSE_MOTION
+    e.motion.windowID = wid
+    e.motion.which = 0
+    e.motion.state = buttons
+    e.motion.x = x
+    e.motion.y = y
+    bool r = _lib.SDL_PushEvent(e)      // union 实例自动转指针
+    e.free()
+    return r
+}
+
+// ★ 2026-11-01 反哺：投递一条**鼠标滚轮**（自测用）
+//   为什么补：表格/列表的"滚到底自动加载"只有真滚轮才触发，无头探针以前没法验 ✗
+//   `dy` 与 SDL 同号：**负 = 向下滚**（内容往上走，scrollY 变大）
+//   x/y 是**客户区**坐标（与 testMoveAt 一致）：滚轮事件自带鼠标位置，控件用它做命中判断 ✓
+//   ★ 2026-12-09：SDL3 滚轮事件本身不带 mod；mod 参数改为设置 SDL 全局修饰键状态，
+//     与真实按住 Alt/Ctrl 再滚时 Event.keyMod() 读到的值一致（传 256/512 = Alt）✓
+export func testWheelAt(int wid, float x, float y, float dy, int mod = 0): bool {
+    _lib.SDL_SetModState(mod)
+    var e = SDL_Event.malloc()
+    e.wheel.type = core.EventType.MOUSE_WHEEL
+    e.wheel.windowID = wid
+    e.wheel.which = 0
+    e.wheel.y = dy
+    e.wheel.mouse_x = x
+    e.wheel.mouse_y = y
+    bool r = _lib.SDL_PushEvent(e)
+    e.free()
+    return r
+}
+
+// 注入一次**窗口失去焦点**（自测用 ✓ 2026-10-13 补）
+//   为什么补：像 ComboBox 那种"失焦应收起下拉"的行为，**只有真机 Alt+Tab 才触发** ✗ ⇒ 以前无法自动回归；
+//   有了它就能在探针里"展开下拉 → 注入失焦 → 断言已收起" ✓（与 testClickAt 同一思路 ✓）
+//   ⚠ 只投递失焦本身；是否真的换了焦点由各控件自己按语义处理 ✓
+export func testFocusLost(int wid): bool {
+    var e = SDL_Event.malloc()
+    e.window.type = core.EventType.WINDOW_FOCUS_LOST
+    e.window.windowID = wid
+    bool r = _lib.SDL_PushEvent(e)
+    e.free()
+    return r
+}
+
+// 注入一次**窗口获得焦点**（与 testFocusLost 配对；同样只用来自测 ✓）
+export func testFocusGained(int wid): bool {
+    var e = SDL_Event.malloc()
+    e.window.type = core.EventType.WINDOW_FOCUS_GAINED
+    e.window.windowID = wid
+    bool r = _lib.SDL_PushEvent(e)
+    e.free()
+    return r
+}
+
+// 注入一次**按键**（自测用 ✓ 2026-10-13 补）
+//   为什么补：焦点链（Tab / Shift+Tab / Enter / Space）**只有真键盘才会触发** ✗ ⇒ 以前无法自动回归 ✓
+//   scancode 用 `core.Scancode.TAB` / `.RETURN` / `.SPACE` 这类常量 ✓；mod 用 SDL 修饰位掩码（Shift = 0x0003 ✓）
+//   ⚠ 与 testClickAt 同款：**只投递事件**，是否消费由窗口/控件按语义自己决定 ✓
+export func testKeyDown(int wid, int scancode, int mod = 0): bool {
+    var e = SDL_Event.malloc()
+    e.key.type = core.EventType.KEY_DOWN
+    e.key.windowID = wid
+    e.key.scancode = scancode
+    e.key.mod = mod
+    bool r = _lib.SDL_PushEvent(e)
+    e.free()
+    return r
+}
+
+// 注入一条**全局事件**（无 windowID；自测用 ✓ 2026-11-21 补）
+//   为什么要：生命周期（切后台/回前台）与渲染设备重置在桌面上**永远不会自然发生**，
+//   但它们决定了手机会不会白烧电、离屏纹理会不悬空 ⇒ 必须能自动化回归 ✓
+//   evType 传 `core.EventType.DID_ENTER_BACKGROUND` 这类常量
+export func testGlobalEvent(int evType): bool {
+    var e = SDL_Event.malloc()
+    e.type = evType
+    bool r = _lib.SDL_PushEvent(e)
+    e.free()
+    return r
+}
+
+// 投递一条鼠标按键事件（内部用；SDL_Event 缓冲取 128 字节 ✓）
+//   ⚠ 模块级"私有"只用 `_` 前缀即可 —— 写成 `pri func` 会被解析器判成语法错误 ✗（实测 ✓）
+//   ★ 2026-11-28：补 `clicks`（1=单击 / 2=双击）。此前**写死 1** ⇒ 框架里所有"双击"路径
+//     （Table 的 on_dbl_click、TreeView 展开、Canvas 的 onDblClick、标题栏双击最大化、
+//     Edit 双击选词）**一个都没法自动回归** ✗ —— 见 `testDblClickAt`。
+func _pushMouseEvent(bool pressed, int wid, float x, float y, int button = 1, int which = 0, int clicks = 1): bool {
+    var e = SDL_Event.malloc()
+    if pressed {
+        e.button.type = core.EventType.MOUSE_BUTTON_DOWN
+        e.button.down = 1
+    } else {
+        e.button.type = core.EventType.MOUSE_BUTTON_UP
+        e.button.down = 0
+    }
+    e.button.windowID = wid
+    e.button.timestamp = 1                          // ★ 2026-11-29：= 1 表示"自测注入"
+    e.button.which = which                          // 0 = 真鼠标 / 0xFFFFFFFF = 触摸合成（见 isTouchLike ✓）
+    e.button.button = button                        // 1 = 左键 / 2 = 中键 / 3 = 右键（默认左键 ✓）
+    e.button.clicks = clicks                        // 1 = 单击 / 2 = 双击（SDL 自己也是这么报的 ✓）
+    e.button.x = x
+    e.button.y = y
+    bool r = _lib.SDL_PushEvent(e)
+    e.free()
+    return r
+}
+
+// ★ 2026-11-21：注入**手指**触点（自测用）。为什么必须专门造一套：
+//   `Event.isTouchLike()` 靠 SDL 的 `which` 标记区分手指和鼠标，而 `testMouseAt` 注入的
+//   which=0 会被当成鼠标 ⇒ "拖动内容滚动"/惯性这条代码路径**根本走不到** ✗（等于没测）。
+//   用 SDL_TOUCH_MOUSEID = 0xFFFFFFFF 注入 ⇒ 与 Android 上真实手指完全同一条路 ✓
+//   ⚠ 用法：**一帧一个事件**（down → move × N → up），别一口气全推 ——
+//     主循环会把同帧的多条 motion 合并成最后一条 ⇒ 每帧位移失真、速度/惯性也就测不准 ✗
+export func testTouchDown(int wid, float x, float y): bool {
+    return _pushMouseEvent(true, wid, x, y, 1, 0xFFFFFFFF)
+}
+export func testTouchUp(int wid, float x, float y): bool {
+    return _pushMouseEvent(false, wid, x, y, 1, 0xFFFFFFFF)
+}
+export func testTouchMove(int wid, float x, float y): bool {
+    var e = SDL_Event.malloc()
+    e.motion.type = core.EventType.MOUSE_MOTION
+    e.motion.windowID = wid
+    e.motion.which = 0xFFFFFFFF      // 触摸合成标记
+    e.motion.state = 1               // 左键按下中
+    e.motion.x = x
+    e.motion.y = y
+    bool r = _lib.SDL_PushEvent(e)
+    e.free()
+    return r
+}
+
+// 按 wid 提升窗口到前台（SDL_RaiseWindow）
+export func raiseWindow(int wid) {
+    for _runWids.len() to i {
+        if _runWids[i] == wid { _lib.SDL_RaiseWindow(_runHnds[i]); return }
+    }
+}
+
+// ★ 请求主循环退出（销毁所有已注册窗口并返回，与 SDL_QUIT 事件同一套清理流程）。
+//   给"非 onEvent 上下文"开的门：托盘菜单回调 / 定时器 / 渲染回调里想结束程序时调用 ✓
+//   onEvent 返回 false 仍是首选；但在托盘回调里没法 return false（回调签名是 func():void）
+//   ⇒ 先调用本函数，主循环下一轮统一收尾 ✓（不是立即返回：不打断当前事件/渲染处理）
+export func requestExit() { _exitRequested = true }
+
+// 兼容旧 API（已废弃，仅 test_modal_dialog.leno 等旧示例使用）
+export func setModalWid(int w) {
+    if w < 0 { _modalStack = [] }
+    else { _modalStack.add(w) }
+}
+export func getModalWid(): int { return _modalTop() }
+
+// 仅为注册（不启动循环），给 Dialog 等外部 struct 用
+// ⚠ 形参原来是 `any onEvent, any onRender` —— 与下面的 `_runEvts: Array[EventHandler]` /
+//   `_runRends: Array[RenderCallback]` 冲突（v3.2.7 起"静态 any 不允许流进具体类型形参"）。
+//   同文件的 `registerOnly(EventHandler, RenderCallback)` 本来就是**正确写法** ⇒ 对齐即可。
+export func registerRun(Ptr[u8] hdl, int wid, Renderer ren, EventHandler onEvent, RenderCallback onRender) {
+    _runWids.add(wid)
+    _runHnds.add(hdl)
+    _runRens.add(ren)
+    _runEvts.add(onEvent)
+    _runRends.add(onRender)
+    _runOverlays.add(null)   // 占位（Dialog 无叠加层）
+}
+
+
+export struct Window {
+    Ptr[u8] handle    // SDL_Window 指针
+    bool ok = false       // 窗口是否创建成功（显式初值，消 [字段未初始化] 警告）
+    // ★ 2026-11-21：虚拟子窗口（见 `_runVirt` 那段说明）
+    bool virt = false         // 本窗口不拥有 OS 窗口：渲染到自己的离屏纹理，由父窗口合成
+    pri int _virtID = 0       // 合成窗口 ID（不与 SDL 的 windowID 冲突：从 0x40000000 起发 ✓）
+    pri int virtLW = 0        // 逻辑宽（= opts 的 w；与父窗口尺寸无关 ✓）
+    pri int virtLH = 0        // 逻辑高
+    pri int _virtTexW = 0     // 纹理实际尺寸（创建时 = 逻辑尺寸）
+    pri int _virtTexH = 0
+    // ★ 2026-11-21：本窗口的**密度**（物理像素 / 逻辑像素）。桌面恒 1.0，Android ≈ 2.75
+    //   作用：`getSize()` 除、`setSize()` 乘、Renderer 的 setScale 乘 ⇒ 应用永远只见逻辑像素 ✓
+    pri float _dens = 1.0
+    int _w = 0; int _h = 0; pri float aaScale = 0.0
+    // 最大渲染帧率（0 = 不限制）。2026-09-25 由 **30 调到 60**：
+    //   实测（dummy 驱动、每帧主动请求重绘 ⇒ 完全由上限决定）：
+    //     · 上限 30 时只跑到 ~20.5 fps ✗ —— 节流"多等"了约 15ms/帧（waitTimeout 毫秒精度 + 5ms 兜底 ✓）
+    //     · 空窗口裸帧成本 ~17.7ms ⇒ 60 的节流间隔(16ms)与它同量级 ⇒ 轻界面能吃到全部收益 ✓
+    //     · 重界面裸成本 ~28ms/帧（示例页 5）⇒ 天花板 ~35fps，改 60 只多拿几点 ⚠
+    //   ⚠ 代价是 CPU：重界面上几乎恒定占满 ⇒ 省电/弱机场景仍可 `setMaxFPS(30)` 兜底 ✓
+    pri int maxFPS = 60
+    pri Array[Widget] widgets = []
+    pri Array[float]  widgetZ = []   // 各控件的 z 值（与 _widgets 并行），渲染时按 z 升序排列
+    // ★ 2026-10-13：控件级不透明度（与 `widgets` **按下标对齐**，但是**稀疏**的 ✓）
+    //   为什么稀疏：`widgets.add` 的调用点有 40+ 处（每个 `addXxx` 各一处 ✗）—— 不想为了一个
+    //   新特性去改 40 处注册代码 ✗ ⇒ 只有被 `set_widget_opacity` 显式设过的下标才有值，
+    //   查表越界一律当 1.0 ✓（后续新加的控件天然是 1.0 ✓）
+    pri Array[float]  widgetOpac = []
+    pri Array[MenuBar]  menus  = []   // 菜单栏集合，第二遍画下拉层（盖在最上层）
+    pri MenuBar? ctxBar              // 窗口级右击上下文菜单（setContextMenu 注册，run 自动接管弹出）
+    pri int    ctxIdx = -1             // 对应的上下文菜单索引（-1 表示未注册）
+    pri Widget? root                     // 根布局控件（setRoot/setRootAt 设置），缩放时自动跟随
+    pri float rootX = 0.0, rootY = 0.0  // 根布局偏移（如 MenuBar 高度偏移）
+    bool _dialogHidden = false        // 对话框窗口：创建时隐藏，首帧渲染完后 show（消除闪现）
+    pri bool transparent = false          // 透明窗口（跳过背景填充）
+    RenderCallback? _overlay = null      // 叠加层渲染回调（setOverlay 设置，在所有控件/弹层之上绘制）
+    // ★ 2026-12-06：运行前一次性对账钩子（sdl_ui.load_ui 用它检查 .ui 的 on 声明）。
+    //   为什么放在 Window 而不是 UiWindow：应用调用的是 w.win.run(...)，只有 Window 知道"什么时候所有 bind 都写完了"。
+    pri func():void _beforeRun = null
+    Array[Shortcut] _shortcuts = []    // 本窗口注册的快捷键
+    pri func():bool shortcutGuard = null  // 快捷键守卫：返回 true 时阻止快捷键
+
+    // 设置叠加层渲染回调（在所有控件和弹层渲染之后、present 之前调用）
+    // 用途：拖拽浮动框、自定义全局浮层等需要绘制在所有控件之上的场景
+    // ★ 2026-10-31 反哺：**单槽语义** —— 整个窗口只有一个 overlay 槽。
+    //   实测踩过：应用自己挂了一个 toast 浮层，自检的截图钩子又挂一个
+    //   ⇒ 后挂的把前者顶掉（截图模式下 toast 直接不显示，且完全静默 ✗）
+    //   ⇒ 重复调用时打一行日志；真要多个浮层请**合成一个**回调内部再分发 ✓
+    func setOverlay(RenderCallback cb) {
+        if _overlay != null and cb != null {
+            print("[warn] Window.setOverlay 被重复调用：前一个渲染回调已丢弃（窗口只有一个 overlay 槽）\n")
+        }
+        _overlay = cb
+    }
+
+    // 注册"主循环启动前"的一次性回调（单槽：后挂的顶掉前一个，并留痕）
+    // sdl_ui.load_ui 用它做 .ui 绑定终检：此时应用代码里的多次 w.bind({...}) 都已经执行完。
+    func setBeforeRun(func():void cb) {
+        if _beforeRun != null and cb != null {
+            print("[warn] Window.setBeforeRun 被重复调用：前一个回调已丢弃\n")
+        }
+        _beforeRun = cb
+    }
+
+    // ★ 「关闭到托盘」：拦截本次窗口关闭请求 ⇒ 主循环**不**销毁窗口（不再自动退出）。
+    //   只对**本次** WINDOW_CLOSE_REQUESTED 有效，且必须在 onEvent 里收到 ev.isWindowClose()
+    //   时调用（标记在每次调用处理器前清零 ⇒ 不会跨事件残留 ✓）。典型用法：
+    //     win.run(func(Event ev): bool {
+    //         if ev.isWindowClose() { win.hide(); win.cancelClose(); return true }   // 收进托盘继续跑
+    //         if ev.isQuit() { return false }                                        // 真退出
+    //         ...
+    //     }, ...)
+    //   ⚠ 与 SDL 的 SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE 无关：本函数只影响 run() 主循环的
+    //     窗口销毁判断；窗口随后仍可用 win.show() 恢复 ✓
+    func cancelClose() { _closeCanceled = true }
+
+    // ★ 程序化"请求关闭"该窗口：向事件队列投递一条 WINDOW_CLOSE_REQUESTED
+    //   （与用户点 X 走**同一条**路径 ⇒ onEvent 里"关闭到托盘/关闭前询问"的逻辑照样生效 ✓）
+    //   用途：① 自测/脚本触发关闭流程（人手点 X 没法自动化 ✓）
+    //        ② 应用自己的"关闭"按钮走同一套收尾，而不是各写一套
+    //   返回：投递是否成功（事件被禁用的环境下 SDL_PushEvent 返回 false ⇒ 调用方要能知道 ✓）
+    func requestClose(): bool {
+        // ★ 2026-11-08 框架缺陷修复：**标记这是程序自己发起的关闭**
+        //   原来 requestClose 投递的事件与用户点 X 完全一样（同一个 WINDOW_CLOSE_REQUESTED），
+        //   onEvent 里分不清是谁关的 —— 于是"登录成功后关闭对话框"被当成"用户关窗"，
+        //   在 force 模式下直接 requestExit() 把整个程序退了（实测 ✗）。
+        //   现在用 `Event.isUserClose()` 区分；标记在事件被消费时清掉。
+        // ★ 2026-11-21：投递动作抽到模块级 `_postClose`（返回键的分层返回也要用它 ✓）
+        int wid = getID()
+        event.markSelfClose(wid)        // 登记"这是程序自己发的关闭"，供 Event.isUserClose() 判断 ✓
+        var e = SDL_Event.malloc()                      // 128 字节、零初始化
+        e.window.type = core.EventType.WINDOW_CLOSE_REQUESTED
+        e.window.windowID = wid
+        bool r = _lib.SDL_PushEvent(e)
+        e.free()
+        return r
+    }
+
+    // ==================== 快捷键注册 ====================
+    // 注册快捷键，key 格式: "F5", "Backspace", "Ctrl+C", "Ctrl+Shift+S"
+    // 返回 Shortcut 对象，可通过 .enabled = false 临时禁用
+    func addShortcut(string key, func():void cb): Shortcut {
+        var parsed = _parseShortcut(key)
+        Shortcut s = new Shortcut()
+        s.display = key
+        s.scancode = parsed.get("scancode", 0)
+        s.modFlags = parsed.get("mods", 0)
+        s.callback = cb
+        _shortcuts.add(s)
+        return s
+    }
+
+    // 移除已注册的快捷键
+    func removeShortcut(Shortcut s) {
+        for _shortcuts.len() to i {
+            if _shortcuts[i] == s { _shortcuts.remove(i); return }
+        }
+    }
+
+    // 设置守卫回调：返回 true 时阻止所有快捷键（如 Edit/Table 编辑中）
+    func setShortcutGuard(func():bool guard) { shortcutGuard = guard }
+
+    // opts 支持字段：title(string), w(int), h(int), flags(int)
+    //   ★ 2026-10-13：补**选项对账** ✓ —— 本文件原来没有 `dochk.check` ✗
+    //     ⚠ 白名单**只列创建窗口自己读的键** ✓ —— 各 `addXxx` 的 opts 由**控件自己**对账 ✓
+    //       （`z` 是窗口侧通用键、`addXxx` 读它做层级 ✓ ⇒ 已在 `sdl_opts` 里**豁免** ✓
+    //        不然控件会把它当"不认识"报出来 ✗）
+    func init(Dict opts): bool {
+        //   ⚠ `icon` 是**门面**（`SDL3.createWindow`）收的键 ✓ —— 门面用它在
+        //     Linux/macOS 上补一次 `SDL_SetWindowIcon` ✓，然后**原样**把 opts 透传到这里 ✗
+        //     ⇒ 键表里必须含它，否则会**误报** ✓（实测：海报墙的 `icon:` 就是这么被报出来的 ✓）
+        //   ★ 2026-10-31：这里的运行时对账**已删** —— 改由门面 `SDL3.createWindow` 的
+        //     `@optkeys` 在编译期做（同一份键表：title/w/h/flags/resizable/aa/icon ✓）
+        if not core.initVideo() {
+            print($"[LenoSDL3] init failed: {core.getError()}")
+            return false
+        }
+        string title = opts.get("title", "LenoSDL3")
+        int w        = opts.get("w", 800)
+        int h        = opts.get("h", 600)
+        int flags    = opts.get("flags", 0)
+        // ★ `resizable:true` ⇒ 补上 SDL_WINDOW_RESIZABLE（0x20）—— 窗口可拖边缘缩放/最大化 ✓
+        //   为什么以前不行：`flags` 默认 0，而 **init 从来没读过 `resizable` 选项** ✗ ⇒
+        //   示例里写的 `resizable:false` / `resizable:true` 一直是**被忽略的选项** ✗（实测踩到 ✓）
+        //   默认仍是"不可缩放"= 历史行为不变 ✓；要缩放就显式 `resizable:true` ✓
+        if opts.get("resizable", false) { flags = flags | 0x20 }
+        _w = w; _h = h
+        // 检测透明窗口标志
+        transparent = (flags & 0x0000000040000000) != 0
+        // 超采样抗锯齿：默认关闭；aa:true / aa:2 / aa:1.5 开启
+        aaScale = 0.0
+        var aaOpt = opts.get("aa", 0.0)
+        if aaOpt is bool { if aaOpt { aaScale = 2.0 } }
+        else { float a = aaOpt; if a > 0.0 { aaScale = a } }
+        // ★ 2026-11-21：虚拟子窗口 —— **不建 OS 窗口**（Android 上一个 Activity 只有一个顶层窗口，
+        //   第二个 `SDL_CreateWindow` 拿不到可显示的窗口）。`ok` 在这里表示"参数合法"，
+        //   真正能否合成由父窗口决定（见 `_registerVirtual`：找不到父窗口才置 false）。
+        if virt or opts.get("virtual", false) {
+            virt = true
+            _virtIdNext++
+            _virtID = _virtIdNext
+            virtLW = w; virtLH = h
+            _w = w; _h = h
+            handle = null
+            ok = true
+            return true
+        }
+        handle = _lib.SDL_CreateWindow(title, w, h, flags)
+        ok = handle != null
+        // ★ 2026-11-21：窗口句柄有了才能问显示器密度（Android ≈2.75，桌面 100% ⇒ 1.0）
+        //   放在这里而不是 registerOnly：`getSize()` 在 registerOnly 之前就会被调用（如下面的
+        //   `SDL_SyncWindow` 之后取实际尺寸），那时 `_dens` 必须已经是对的 ✓
+        if ok { _dens = _resolveDensity(); _windowCount = _windowCount + 1 }
+        return ok
+    }
+    // 获取窗口 ID
+    // ★ 2026-11-21：虚拟子窗口没有 OS 窗口（handle 为 null）⇒ 返回自己发的合成 ID，
+    //   否则 `SDL_GetWindowID(null)` 恒为 0 ⇒ 与"全局事件"撞号、模态栈全乱。
+    func getID(): int {
+        if virt { return _virtID }
+        return _lib.SDL_GetWindowID(handle)
+    }
+
+    // ★ 2026-11-17（F4）：只让**这个**窗口重绘（其余窗口这一帧整个跳过）。
+    //   用途：浮窗 / 桌宠 / 桌面歌词这类独立小窗自己的定时器里调它，
+    //   而不是全局 `markFrameRedraw()` —— 后者会把主窗口一起拖着重绘。
+    func redraw() {
+        core.requestRedrawWindow(getID())
+    }
+
+    // 注册「布局完成」回调（★ 2026-11-29）：窗口尺寸变化、且布局已按新尺寸排完后调用一次 ✓
+    //   典型用途：应用在回调里置 `resizePending = true`，下一拍重建内容 ——
+    //   那时 `scrollView.get_w()` 已经是**新宽**（不再读到上一帧的旧值 ✗）
+    func set_layout_cb(LayoutCallback cb) { setLayoutCb(getID(), cb) }
+
+    func getHandle(): Ptr[u8] { return handle }
+
+    // 设置窗口标题
+    func setTitle(string title): bool {
+        if virt { return true }        // 无 OS 窗口 ⇒ 标题由自绘标题栏显示
+        return _lib.SDL_SetWindowTitle(handle, title)
+    }
+
+    // 设置窗口大小
+    // ★ 虚拟子窗口：改的是**逻辑尺寸**（纹理 + 根布局），不是父窗口 ✓
+    func setSize(int w, int h): bool {
+        if virt {
+            virtLW = w; virtLH = h
+            _w = w; _h = h
+            _virtResizeTex()
+            var rt = root
+            if rt != null { rt.set_size(_float(w) - rootX, _float(h) - rootY) }
+            return true
+        }
+        // ★ 2026-11-21：应用传的是逻辑像素 ⇒ Android 上乘回物理像素（桌面 _dens=1.0 原样 ✓）
+        int pw = w; int ph = h
+        if _dens > 1.0 { pw = maths.roundi(_float(w) * _dens); ph = maths.roundi(_float(h) * _dens) }
+        return _lib.SDL_SetWindowSize(handle, pw, ph)
+    }
+
+    // 获取窗口真实像素尺寸（HiDPI 时大于逻辑尺寸）
+    func getSizeInPixels(): Size {
+        if virt { Size dv = {w: virtLW, h: virtLH}; return dv }
+        SDL_Point pt = SDL_Point.malloc()
+        _lib.SDL_GetWindowSizeInPixels(handle, &pt.x, &pt.y)
+        Size d = {w: pt.x, h: pt.y}
+        pt.free(); return d
+    }
+
+    // 获取窗口逻辑尺寸（绘图坐标系使用的尺寸，不受 HiDPI 放大影响）
+    // ★ 虚拟子窗口：返回**自己的**逻辑尺寸（不是父窗口的 ✓ 否则布局会被撑成父窗口大小）
+    // ★ 2026-11-21：Android 上 SDL_GetWindowSize 给的是**物理像素**（2.75x 屏 ⇒ 720x1280 的窗口
+    //   会报 720x1280，而逻辑只有 262x465）⇒ 这里除以 _dens。桌面 _dens=1.0 ⇒ 原样返回（零回归 ✓）
+    func getSize(): Size {
+        if virt { Size dv2 = {w: virtLW, h: virtLH}; return dv2 }
+        SDL_Point pt = SDL_Point.malloc()
+        _lib.SDL_GetWindowSize(handle, &pt.x, &pt.y)
+        Size d = {w: pt.x, h: pt.y}
+        if _dens > 1.0 {
+            d.w = maths.roundi(_float(pt.x) / _dens)
+            d.h = maths.roundi(_float(pt.y) / _dens)
+            if d.w < 1 { d.w = 1 }
+            if d.h < 1 { d.h = 1 }
+        }
+        pt.free(); return d
+    }
+
+    // ★ 2026-11-21：窗口所在显示器的**内容缩放**（逻辑像素 = 物理像素 / 该值）
+    //   Android 恒 > 0（约 2.75~3.5）；桌面按系统缩放给（100% ⇒ 1.0）。
+    //   虚拟子窗口借父窗口句柄 ⇒ 返回父窗口所在显示器的缩放（合成时也按它换算 ✓）
+    func getContentScale(): float {
+        return core.getWindowDisplayScale(handle)
+    }
+
+    // 设置窗口位置
+    func setPosition(int x, int y): bool {
+        return _lib.SDL_SetWindowPosition(handle, x, y)
+    }
+
+    // 设置窗口是否可调整大小
+    func setResizable(bool v) {
+        if ok { _lib.SDL_SetWindowResizable(handle, v) }
+    }
+
+    // 设置窗口是否有系统标题栏边框（false = 无边框，自绘标题栏用）
+    func setBordered(bool v) {
+        if ok { _lib.SDL_SetWindowBordered(handle, v) }
+    }
+
+    // ==================== 运行时主题切换 ====================
+    // 遍历所有控件（含根布局和 MenuBar），对实现 Themeable 的调用 applyTheme
+    // 无需关闭/重建窗口，立即生效
+    func applyThemeAll(Theme t) {
+        // 0. ★ 2026-10-13：注册**主题递归出口** —— 深容器（ScrollView / Card / TabControl）在自己的
+        //    `applyTheme` 里把内容控件交回来，由本函数继续下钻 ✓（类型表只在本文件一处 ✓，
+        //    与 `lay.setExtraPassResize` 同款；`Card._content` 是 `pri` ✗ ⇒ 只能这么交 ✓）
+        lay.setExtraApplyThemeChild((Widget c, Theme ct) => applyThemeWidget(c, ct))
+        // 1. 更新全局主题单例
+        theme.setTheme(t)
+        // 2. 遍历 _widgets（覆盖层：MenuBar/TitleBar 等）
+        for widgets.len() to i {
+            applyThemeWidget(widgets[i], t)
+        }
+        // 3. 遍历根布局控件（背景层：VBox/HBox 内的 Panel/Table/TreeView 等）
+        if root != null { applyThemeWidget(root, t) }
+        // 4. 请求重绘
+        core.requestRedraw()
+    }
+
+    // 对单个控件及其子控件应用主题（递归容器）
+    pri func applyThemeWidget(Widget w, Theme t) {
+        switch w {
+            // ★ 2026-10-10：合并 case 恢复（编译器侧已治本 ✓ 见 sdl_layout._passWindowHandle 与 docs §九 ✓）
+            // ★ 2026-10-13：**名称补全** —— 全库有 44 处 `impl Widget`，而这里原来只点了 8 个 ✗
+            //   ⇒ 下面这批控件的 `applyTheme` **早就写好了却从没被调用过**（切主题后仍是旧色 ✓）：
+            //     Canvas / ListBox / Slider / SpinBox / 三种图表 / Card / ScrollView / TabControl
+            //   ⚠ 以后新增控件实现了 Themeable，**必须**加进这张表（本表是全库唯一的"主题点名处" ✓）
+            //   ★ 2026-10-13（第二批）：把"表单/展示"这一族也补齐 —— 它们原来**连 `applyTheme` 都没有** ✗
+            //     （CheckBox/RadioButton/Toggle/ProgressBar/Spinner/Separator/RingProgress/ImageView/LinkButton ✓）
+            //   ⚠ 不需要进表的：`PopMenu`/`Tooltip`/`Dialog`（每帧现读 `getTheme()` ⇒ 本来就跟随 ✓）、
+            //     `Scrim`（纯黑 alpha 遮罩 ⇒ 无颜色可切 ✓）；`Calendar`/`Steps` 设计上不依赖主题（配色全靠 opts ✓）
+            case is Button, Label, Edit, Table, TreeView, ComboBox, MenuBar, TitleBar, Canvas, ListBox, Slider, SpinBox, BarChart, LineChart, PieChart, Card, ScrollView, TabControl, CheckBox, RadioButton, Toggle, ProgressBar, Spinner, Separator, RingProgress, ImageView, LinkButton { w.applyTheme(t) }
+            // ★ 2026-11-29：浮层对话框**必须单独一条**（合并 case 的方法调用按第一个类型的方法下标派发）
+            //   它自己会把主题递归下发给 body ✓
+            case is OverlayDialog { w.applyTheme(t) }
+            case is Splitter {
+                w.applyTheme(t)
+                // 递归两侧子控件（_first / _second 为 Widget?）
+                var f = w._first
+                if f is Widget { applyThemeWidget(f, t) }
+                var s = w._second
+                if s is Widget { applyThemeWidget(s, t) }
+            }
+            case is Panel {
+                w.applyTheme(t)
+                // ★ 递归 _layoutChild（setLayoutPadded 设置的布局子控件，如 VBox）
+                var lc = w._layoutChild
+                if lc is Widget { applyThemeWidget(lc, t) }
+                // 递归 children（通过 add() 添加的子控件）
+                for w.children.len() to ci { applyThemeWidget(w.children[ci], t) }
+            }
+            case is GroupBox {
+                w.applyTheme(t)
+                // ★ 递归 _layoutChild（setLayoutPadded 设置的布局子控件，如 VBox）
+                var glc = w._layoutChild
+                if glc is Widget { applyThemeWidget(glc, t) }
+                // 递归 children（通过 add() 添加的子控件）
+                for w.children.len() to ci { applyThemeWidget(w.children[ci], t) }
+            }
+            case is HBox {
+                for w._c.len() to ci { applyThemeWidget(w._c[ci], t) }
+            }
+            case is VBox {
+                for w._c.len() to ci { applyThemeWidget(w._c[ci], t) }
+            }
+            case is GridLayout {
+                for w._c.len() to ci { applyThemeWidget(w._c[ci], t) }
+            }
+            // ★ 2026-10-13：AnchorBox 与 HBox/VBox 同族（同样持 `_c` ✓），原表漏了它 ✗
+            case is AnchorBox {
+                for w._c.len() to ci { applyThemeWidget(w._c[ci], t) }
+            }
+        }
+    }
+
+    // 设置最大渲染帧率（默认 30 FPS；0 = 不限制）
+    func setMaxFPS(int fps) { maxFPS = fps }
+
+    // 设置窗口置顶
+    func setAlwaysOnTop(bool v): bool {
+        return _lib.SDL_SetWindowAlwaysOnTop(handle, v)
+    }
+
+    // 设置窗口透明度（0.0 全透明 ~ 1.0 不透明）
+    func setOpacity(float v): bool {
+        return _lib.SDL_SetWindowOpacity(handle, v)
+    }
+
+    // ★ 2026-11-16：窗口当前位置 x, y（**虚拟桌面**坐标 ⇒ 多屏时副屏可能是负值 ✓）
+    //   为什么要补：悬浮窗（桌面歌词）要按"主窗口在哪块屏"决定自己的落点，
+    //   之前框架只包了 setPosition、没包读回位置 ⇒ 应用只能猜（写死坐标 ⇒ 换屏就跑到屏幕外 ✗）
+    //   ⚠ 保留"先解构再 return"：直接 `return core.getWindowPos(handle)` 在老版 leno.exe 上
+    //     会报假的「期望 [int,int]，实际 [int,int]」（2026-11-16 已在语言侧修好）✓
+    func getPosition(): [int, int] {
+        var[int, int](px, py) = core.getWindowPos(handle)
+        return px, py
+    }
+
+    // ★ 2026-10-21：整窗**鼠标穿透**（桌面宠物 / 悬浮挂件用）
+    //   true ⇒ 点击、悬停、滚轮全部穿到下层窗口，窗口本身照常渲染
+    //   返回 false = 本平台还没实现（当前只有 Windows）/ 拿不到原生句柄（如 dummy 视频驱动）
+    //   ⚠ 与 `setOpacity(0)` 不是一回事：那是**看不见**，这是**看得见但不挡鼠标**
+    func setClickThrough(bool v): bool { return ct.setClickThrough(handle, v) }
+    func isClickThrough(): bool { return ct.isClickThrough(handle) }
+
+    // 鼠标锁定 & 相对模式（FPS 游戏用）
+    func setMouseGrab(bool v): bool              { return _lib.SDL_SetWindowMouseGrab(handle, v) }
+    func getMouseGrab(): bool                    { return _lib.SDL_GetWindowMouseGrab(handle) }
+    func setRelativeMouse(bool v): bool          { return _lib.SDL_SetWindowRelativeMouseMode(handle, v) }
+    func getRelativeMouse(): bool                { return _lib.SDL_GetWindowRelativeMouseMode(handle) }
+
+    // 限制窗口最小尺寸
+    func setMinSize(int w, int h): bool          { return _lib.SDL_SetWindowMinimumSize(handle, w, h) }
+
+    // 窗口闪烁（FLASH_BRIEFLY=短暂, FLASH_UNTIL_FOCUSED=直到获得焦点, FLASH_CANCEL=取消）
+    func flash(int op): bool                     { return _lib.SDL_FlashWindow(handle, op) }
+
+    // 设置窗口图标（surface 来自 SDL3.loadImage 等）
+    func setIcon(Ptr[u8] icon): bool { return _lib.SDL_SetWindowIcon(handle, icon) }
+
+    // 全屏切换
+    func setFullscreen(bool v): bool { return _lib.SDL_SetWindowFullscreen(handle, v) }
+
+    // 前置窗口并获取焦点
+    func raise(): bool       { if virt { return true } return _lib.SDL_RaiseWindow(handle) }
+
+    // 窗口状态控制
+    // ★ 虚拟子窗口：这些操作**不能透到父窗口**（否则 `dlg.hide()` 会把主窗口藏掉 ✗）
+    func show(): bool        { if virt { return true } return _lib.SDL_ShowWindow(handle) }
+    func hide(): bool        { if virt { return true } return _lib.SDL_HideWindow(handle) }
+    func maximize(): bool    { if virt { return true } return _lib.SDL_MaximizeWindow(handle) }
+    func minimize(): bool    { if virt { return true } return _lib.SDL_MinimizeWindow(handle) }
+    func restore(): bool     { if virt { return true } return _lib.SDL_RestoreWindow(handle) }
+
+    // 销毁窗口（同时释放所有控件资源：字体等，避免窗口关闭后字体泄漏）
+    func destroy() {
+        // ★ 2026-11-21：虚拟子窗口没有 OS 窗口，只销毁自己那块离屏纹理
+        if virt {
+            if ok {
+                timer.unregisterByWindow(getID())
+                core.requestRedraw()
+                for widgets to w { w.dispose() }
+                root?.dispose()
+                _virtDropTex()
+                ok = false
+            }
+            return
+        }
+        if ok {
+            // ★ 2026-11-08：先注销本窗口的定时器（必须在 DestroyWindow 之前取 ID）
+            timer.unregisterByWindow(getID())
+            // ★ 2026-11-17：窗口消失是"全局事件" —— 别的窗口可能画着蒙版 / 弹层 / 引用它的东西
+            //   ⇒ 必须请求**全脏**（重绘归属按窗口之后，这里不显式置全局就会留下残影 ✗）
+            core.requestRedraw()
+            // 根销毁：先释放所有控件资源，沿父子树递归清理
+            for widgets to w { w.dispose() }
+            root?.dispose()
+            _lib.SDL_DestroyWindow(handle); handle = null; ok = false; _windowCount = _windowCount - 1
+        }
+    }
+
+    // 手动创建渲染器（供轮询模式使用）
+    func createRenderer(): Renderer {
+        return renderer.createRenderer(handle)
+    }
+
+    // 添加定时器（毫秒），用法: Timer t = win.addTimer(200, func() { ... })
+    func addTimer(int ms, func():void cb): Timer {
+        Timer t = new Timer(); t.set(ms, cb)
+        t.ownerWid = getID()                 // ★ 归属本窗口，窗口销毁时自动注销 ✓
+        timer.registerTimer(t); return t
+    }
+
+    // 添加一次性定时器
+    func addTimerOnce(int ms, func():void cb): Timer {
+        Timer t = new Timer(); t.setOnce(ms, cb)
+        t.ownerWid = getID()
+        timer.registerTimer(t); return t
+    }
+
+    // 添加按钮，opts: {text, x, y, w, h, r, g, b}
+    // 返回 Button，可 .on_click(func() { ... })
+    func addButton(Dict opts): Button {
+        Button b = btn.createButton(opts)
+        widgets.add(b as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return b
+    }
+
+    // 添加标签，opts: {text, x, y, font_size, rgb, align}
+    func addLabel(Dict opts): Label {
+        Label l = lbl.createLabel(opts)
+        widgets.add(l as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return l
+    }
+
+    // 添加文本编辑框，opts: {text, x, y, w, h, placeholder, password, readonly}
+    func addEdit(Dict opts): Edit {
+        Edit ed = edt.createEdit(opts)
+        ed.set_window(handle)
+        ed.set_window_size(_w, _h)
+        if ed.is_context_menu_enabled() {
+            var cm = ed.get_context_menu()
+            if cm is MenuBar => m { menu.registerContextMenu(m) }
+        }   // 上下文菜单登记，由窗口第二遍按窗口隔离绘制
+        widgets.add(ed as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return ed
+    }
+
+    // 通用控件注册：任何 impl Widget 的控件（含第三方自定义控件）都能被 run() 自动管理
+    // z 值默认 0.0；如需自定义层级用 addZ(w, z) 或 setWidgetZ(w, z)
+    // ⚠ 控件级「模态浮层」/「点外部回调」的状态**不放在 Window 上**（放这里会让多窗口互相串：
+    //   主窗口的矩形被拿去量对话框窗口的坐标 ⇒ 点按钮变成"点了外面"✗）
+    //   ⇒ 现为模块级 + 按窗口 ID 归属（模态是**栈**），见文件顶部 `_moWidS` / `_outWid` 那段注释 ✓
+
+    func add(Widget w): Widget {
+        widgets.add(w)
+        widgetZ.add(0.0)
+        // 绑定窗口句柄：容器向下传递，Edit/Table/TreeView/TitleBar 直接设置
+        // ★ 2026-10-10：合并 case 恢复（编译器侧已治本 ✓ 见 sdl_layout._passWindowHandle 与 docs §九 ✓）
+        switch w {
+            case is Panel, ScrollView, HBox, VBox, AnchorBox, TabControl, SpinBox, GroupBox, Splitter { w._bind_window(handle); return w }
+            case is Edit {
+                w.set_window(handle); return w
+            }
+            case is TreeView {
+                w.set_window_handle(handle)
+                w.set_window(_w, _h); return w
+            }
+            case is Table {
+                w.set_window_handle(handle)
+                w.set_window_size(_w, _h); return w
+            }
+            case is TitleBar, Canvas {
+                w.set_window_handle(handle); return w
+            }
+        }
+        return w
+    }
+
+    // 带层级的控件注册：z 值大的控件画在 z 值小的控件之上
+    // 模态浮层：设了它以后，落在该矩形内的鼠标事件**只**派发给它（弹层防穿透 ✓）
+    //   矩形要显式给：接口类型（Widget）上不能调 get_x/get_y（框架只支持 `?.process` 这种动态派发 ✓）
+    func set_modal(Widget w, float x, float y, float ww, float hh) {
+        // 记下**自己**的 wid：矩形是本窗口客户区坐标，派发时必须按窗口配对 ✓
+        int wid = getID()
+        // 同一控件重复登记（resize / 重新 show）⇒ 原地更新矩形，**别压栈两次** ✗
+        int i = _moIdxOf(wid, w)
+        if i >= 0 {
+            _moXs[i] = x; _moYs[i] = y; _moWws[i] = ww; _moHhs[i] = hh
+            return
+        }
+        _moWidS.add(wid); _moWs.add(w)
+        _moXs.add(x); _moYs.add(y); _moWws.add(ww); _moHhs.add(hh)
+    }
+    // 撤本窗口**栈顶**那条（历史语义；只清自己的，别的窗口不受影响 ✓）
+    func clear_modal() {
+        int i = _moTopIdx(getID())
+        if i >= 0 { _moPopAt(i) }
+    }
+    // 按控件撤（浮层关闭时用这个 —— 嵌套场景下不能盲弹栈顶，否则会误关下面那层 ✗）
+    func clear_modal_of(Widget w) {
+        int i = _moIdxOf(getID(), w)
+        if i >= 0 { _moPopAt(i) }
+    }
+
+    // 点外部回调（2026-10-29 反哺）：设了它以后，**左键按下且落在矩形外** ⇒ 调一次 cb，
+    //   并且**这一下不再派发给任何控件**（否则"点列表按钮收起浮层"会变成收起后按钮又把它打开 ✗）。
+    //   典型用途：浮层/下拉面板"点外面自动收起"。
+    //   矩形与 set_modal 同理，必须显式传（接口上调不了 get_x/get_y ✓）。
+    //   ⚠ 只在**左键按下**那一刻判一次；`cb` 里只该做"收起/关闭"，别做 toggle（会把自己关回去）
+    func set_click_outside(float x, float y, float ww, float hh, func():void cb) {
+        _outWid = getID()
+        _outX = x; _outY = y; _outW = ww; _outH = hh
+        _outCb = cb
+        _outArmed = true
+    }
+    func clear_click_outside() {
+        if _outWid == getID() { _outWid = -1; _outCb = null; _outArmed = false; _outW = 0.0; _outH = 0.0 }
+    }
+
+    func addZ(Widget w, float z): Widget {
+        widgets.add(w)
+        widgetZ.add(z)
+        // ★ 2026-10-10：合并 case 恢复（编译器侧已治本 ✓ 见 sdl_layout._passWindowHandle 与 docs §九 ✓）
+        switch w {
+            case is Panel, ScrollView, HBox, VBox, AnchorBox, TabControl, SpinBox, GroupBox, Splitter { w._bind_window(handle); return w }
+            case is Edit {
+                w.set_window(handle); return w
+            }
+            case is TreeView {
+                w.set_window_handle(handle)
+                w.set_window(_w, _h); return w
+            }
+            case is Table {
+                w.set_window_handle(handle)
+                w.set_window_size(_w, _h); return w
+            }
+            case is TitleBar, Canvas {
+                w.set_window_handle(handle); return w
+            }
+        }
+        return w
+    }
+
+    // ==================== 浮层对话框（★ 2026-11-29）====================
+    // 一次做完三件事，调用方不必自己记得任何一条：
+    //   ① `addZ(d, 9000)` —— 画在所有普通控件之上
+    //   ② `d._bind_window(handle)` —— body 里的 Edit 拿到句柄（IME 候选框位置）
+    //   ③ 装"开关模态"钩子 —— 打开时 `set_modal` 铺满客户区（鼠标事件**只**派发给它）
+    //      + `clear_focus()`（背景 Edit 全部 blur ⇒ 文本输入不会串到后台输入框）
+    //   ⚠ 钩子的 3 个操作码：0 = 撤模态区 / 1 = 打开 / 2 = 仅按当前窗口尺寸重设矩形
+    //     （resize 必须走 2：走 1 会把浮层里正在输入的 Edit 弄失焦 ✗）
+    func addOverlayDialog(Widget d): Widget {
+        addZ(d, OVERLAY_DIALOG_Z)
+        var od = d as OverlayDialog
+        if od == null { return d }          // 不是浮层对话框 ⇒ 等价于 addZ，不报错 ✓
+        od._bind_window(handle)
+        od._bind_host(func(int op) {
+            // ★ 2026-12-08：ESC 栈登记（3 = 打开 / 4 = 关闭）—— 模态与非模态都登记，
+            //   窗口级 ESC 才能按"后开的先关"顺序收工具面板（见 _escWids）
+            if op == 3 { _escPush(getID(), od); return }
+            if op == 4 { _escRemove(getID(), od); return }
+            if op == 0 {
+                clear_modal_of(d)      // 按控件撤：嵌套时别把下面那层的模态也弹掉 ✗
+                // ★ 2026-12-06：**最外层**浮层关闭 ⇒ 焦点恢复到打开前的控件（它还在链里才恢复）。
+                //   嵌套时内层关闭不恢复（外层还开着，焦点应留在浮层里）。
+                if _moTopIdx(getID()) < 0 and _focusSaved {
+                    var prev = _focusBeforeModal
+                    _focusBeforeModal = null
+                    _focusSaved = false
+                    if prev != null {
+                        Array[Widget] fs = _focusables()
+                        if _inList(fs, prev) {
+                            focusRef = prev
+                            _applyFocus(fs)
+                            core.requestRedraw()
+                        }
+                    }
+                }
+                return
+            }
+            if op == 1 {
+                // 打开浮层：先记住原来的焦点（只记最外层那次），再统一清空背景焦点
+                if not _focusSaved {
+                    _focusBeforeModal = focusRef
+                    _focusSaved = true
+                }
+                clear_focus()
+            }
+            // ★ 2026-11-29：必须用 `getSize()` **实时查**，不能用 `_w/_h` 字段 ——
+            //   那两个只在 init / registerOnly 时赋值，窗口 resize 后仍是旧值 ✗
+            //   （症状：先全屏再点「设置」，遮罩只盖住旧尺寸那一块、卡片也不居中）
+            Size msz = getSize()
+            set_modal(d, 0.0, 0.0, msz.w, msz.h)
+        })
+        // 构造时还不知道窗口多大 ⇒ 注册时给一次（同样用实时尺寸 ✓）
+        Size osz = getSize()
+        od.on_window_resize(osz.w, osz.h)
+        return d
+    }
+
+    // 设置已有控件的 z 值（用于运行时动态调整层级）
+    func setWidgetZ(Widget w, float z) {
+        for widgets.len() to i {
+            if widgets[i] == w { widgetZ[i] = z; return }
+        }
+    }
+
+    // 找个控件在 `widgets` 里的下标（不是本窗口注册的 ⇒ -1 ✓）
+    pri func _indexOfWidget(Widget w): int {
+        for widgets.len() to i {
+            if widgets[i] == w { return i }
+        }
+        return -1
+    }
+
+    // ==================== 控件级不透明度（`opacity`）====================
+    //   用法：`Button b = win.addButton({...}); win.set_widget_opacity(b, 0.5)` ✓
+    //   ★ 实现只有**一处**：渲染该控件前后 `setAlphaScale(op)` / `setAlphaScale(1.0)`（见下面渲染循环 ✓）
+    //     ⇒ 控件侧**零改动** ✓；容器被设透明度时**整个子树一起淡出** ✓（子控件都在它的 render 里画 ✓）
+    //   ⚠ 只作用于 `win.add*` / `win.addZ` 注册到窗口的控件 ✓（排进布局的孙控件靠"淡出父容器"整体处理 ✓）
+    //   ⚠ v1 不覆盖渲染器里那几条**直绘纹理**路径（圆角图/直贴图）—— 见 sdl_renderer 的已知边界 ✓
+    func set_widget_opacity(Widget w, float a) {
+        int idx = _indexOfWidget(w)
+        if idx < 0 { return }                        // 不是本窗口的控件：静默忽略（不崩 ✓）
+        a = maths.saturate(a)                                    // 夹到 0..1（2026-11-01）
+        while widgetOpac.len() <= idx { widgetOpac.add(1.0) }   // 稀疏补齐 ✓
+        widgetOpac[idx] = a
+        core.requestRedraw()
+    }
+
+    // 读取某下标控件的不透明度（越界 = 1.0 ⇒ 绝大多数控件走的就是这条"零开销"路径 ✓）
+    pri func _opacAt(int i): float {
+        if i >= 0 and i < widgetOpac.len() { return widgetOpac[i] }
+        return 1.0
+    }
+
+    // ==================== 焦点链（键盘导航）====================
+    //   ★ 2026-10-13 加：全库原来只有 `Edit` / `Canvas` 自己管焦点 ⇒ **Tab 键不会换焦点** ✗
+    //   本版口径（都是可改的默认 ✓，别当死规矩 ✓）：
+    //     · 焦点链顺序 = **注册顺序**（`widgets` 的加入先后）⇒ 稳定可预期 ✓；暂不做 `tabIndex` ✓
+    //     · 窗口只接管 **Tab / Shift+Tab 换焦点** + **Enter / Space 激活** ✓
+    //       方向键**留给控件自己**（ListBox/Table/TreeView/ComboBox 的内部导航不归窗口管 ✓）
+    //     · "谁能聚焦"用一张**类型表**（全库唯一一处 ✓，与主题点名表同款口径 ✓）
+    //     · ring 由控件**自绘**（`draw_focus_ring` ✓），窗口只在渲染后统一叫一下 ✓
+    //   ★ 2026-12-06：焦点改存**控件身份**（原 `focusIdx` 下标）。
+    //     为什么：`_focusables()` 每次现算 —— 控件增删 / 切页 / 浮层开关都会让长度与顺序变，
+    //     旧下标会静默指向**另一个控件**（键盘投错，而且没有报错可查 ✗）。
+    //     现在身份对不上 = 当作"焦点已失效"（不截胡、不投递），绝不错投 ✓
+    pri Widget? focusRef = null
+    // ★ 2026-12-07：上一轮真正持有焦点的控件 —— 用于"它掉出焦点链（被隐藏/销毁）时补 blur"
+    pri Widget? _prevFocus = null
+    // 打开浮层对话框前的焦点（关闭时恢复；见 addOverlayDialog 的钩子）
+    pri Widget? _focusBeforeModal = null
+    pri bool _focusSaved = false
+    // ★ 2026-12-06：顶层指针捕获（root + _widgets 也走命中路由；与容器的 KidCapture 同构）
+    pri route.KidCapture topCap
+
+    // ★ 2026-12-07：可见性闸门（与 `sdl_route._visible` 同一口径）——
+    //   隐藏控件（含子树）不能进焦点链、也不能被"点谁聚焦谁"选中。
+    //   为什么：`win.add(浮层)` + `set_visible(false)` 是应用里最常见的浮层写法，
+    //   浮层里的按钮若还在链里，点内容区就会把焦点送给看不见的控件，之后键盘全喂给它 ✗
+    //   （未实现 `Visible` 的第三方控件按可见处理 ⇒ 老控件/老应用零改动 ✓）
+    pri func _isShown(Widget w): bool {
+        if w is wgt.Visible => v { return v.is_visible() }
+        return true
+    }
+
+    // 懒收集当前所有可聚焦控件（按注册顺序 ✓）—— 不维护注册表 ⇒ 不会与 widgets 失同步 ✓
+    //   ★ 2026-10-13（第八批）：**递归进容器** —— 原来**只扫 `widgets`** ✗
+    //     ⇒ 装在 `HBox/VBox/AnchorBox/GridLayout/Panel/GroupBox/Splitter/ScrollView/Card/页签页`
+    //       里的控件 **Tab 永远到不了** ✗
+    //       （实测复现：面板里放一个按钮 ⇒ 链尾本该是它，结果 Tab **直接回卷到 A** ✓）
+    //     ⇒ 顺带把**根布局 `root`** 也纳入（原来连它都不扫 ✗ —— 走 `setRoot` 的应用里
+    //       所有控件都不在链条里 ✓）
+    //   ⚠ 去重：同一个控件可能既在 `widgets`、又在某容器子树里 ⇒ 不去重会"两次 Tab 停靠"✗
+    pri func _focusables(): Array[Widget] {
+        Array[Widget] r = []
+        // ★ 2026-11-29：**控件级模态打开时焦点链只收它的子树**（浮层对话框就是靠这条分层）
+        //   否则 Tab / Shift+Tab 会在浮层与后台控件之间来回跳（键盘已经只发给浮层了，
+        //   焦点却跑到后台的按钮上 ⇒ 回车激活的是被遮住的控件 ✗）
+        var mw = _moTopWidget(getID())
+        if mw is Widget {
+            _collectFocus(mw, r)
+            return r
+        }
+        for widgets.len() to i { _collectFocus(widgets[i], r) }   // ★ 隐藏控件在 _collectFocus 内部跳过
+        if root != null { _collectFocus(root, r) }
+        return r
+    }
+
+    // ★ 2026-12-08：「点谁聚焦谁」专用的命中顺序 —— **root 在最底层，窗口直属控件在它上面**。
+    //   必须与鼠标路由（`fan_cap(rootWid, wsSnap, …)`：root 当 head 先投，widgets 后投）同一口径，
+    //   否则非模态浮层会失焦：root 里的编辑器矩形盖住浮层输入框，按 `_focusables()` 的顺序
+    //   （widgets → root）命中时"后出现的 root 编辑器"反而胜出 ⇒ 点浮层输入框后窗口焦点仍在
+    //   编辑器，键盘（只投 focusRef）继续往代码区打字 ✗
+    //   ⚠ 不要直接改 `_focusables()` 的顺序：那是 Tab 的遍历顺序（注册顺序），语义不同。
+    pri func _hitFocusables(): Array[Widget] {
+        Array[Widget] r = []
+        var mw = _moTopWidget(getID())
+        if mw is Widget {
+            _collectFocus(mw, r)
+            return r
+        }
+        if root != null { _collectFocus(root, r) }
+        for widgets.len() to i { _collectFocus(widgets[i], r) }
+        return r
+    }
+
+    // 收一棵子树里的可聚焦控件：自己可聚焦就收，然后**继续下钻容器的子控件** ✓
+    pri func _collectFocus(Widget w, Array[Widget] out) {
+        if not _isShown(w) { return }
+        if _inList(out, w) { return }        // 已收过 ⇒ 跳过（防重复停靠 ✓）
+        switch w {
+            // ★ 2026-10-13 第二批：开关类也进链条（各自 `activate()` = 切一下 ✓）
+            // ★ 2026-11-04：**Edit 进链** —— 之前漏了它 ⇒ 表单里按 Tab 只在按钮间跳、
+            //   输入框纹丝不动（"输完用户名按 Tab 不跳密码框"就是这条 ✗）。
+            //   ⚠ **必须单独写一条 case**：多类型 case 的窄化只按第一个类型（本文件
+            //     991-1003 那条规矩）⇒ 写成 `case is Button, …, Edit` 时，对 Edit 实例
+            //     调 `w.is_focusable()` 会按 **Button 的字段下标**去读 ⇒ 读到的不是 Edit 的
+            //     focusable（实测：加了 Edit 到合并 case 后链里依旧是 0 个输入框 ✗）
+            case is Edit { if w.is_focusable() { out.add(w) } }
+            case is Button, CheckBox, RadioButton, Toggle, Slider, ListBox, ComboBox, TabControl, Table, TreeView, LinkButton, ScrollView, Canvas { if w.is_focusable() { out.add(w) } }
+        }
+        // ★ 2026-12-06：自定义复合控件通过 Focusable 上报"真正接收键盘的控件"（一般是内嵌 Edit）
+        //   —— 不认识的类型也能进焦点链；返回自己 = 没有可聚焦子控件（忽略，防成环）。
+        if w is Focusable => f {
+            var ft = f.focus_target()
+            if ft != w { _collectFocus(ft, out) }
+        }
+        _collectChildren(w, out)
+    }
+
+    pri func _inList(Array[Widget] out, Widget w): bool {
+        for out.len() to i { if out[i] == w { return true } }
+        return false
+    }
+
+    // 容器的**直接子控件**是谁 —— 口径与 `applyThemeWidget` 同一张表 ✓
+    //   （`Card._content` 是 `pri` ✗ ⇒ 走它公开的 `content_widget()` ✓；
+    //     `ScrollView._content` / `TabControl._pageLayouts` / `Splitter._first·_second` 本来就是公开字段 ✓）
+    //   ⚠ 以后新增容器类型：**这两处都要加**（本表 + `applyThemeWidget` ✓）
+    //
+    // ★★ 2026-10-16 修（LenoMusic 崩溃）：**多类型 case 里不要访问字段** ★★
+    //   `case is HBox, VBox, AnchorBox, GridLayout { … w._c … }` 看着很整齐，但多类型 case 的
+    //   窄化**只按第一个类型**（Leno 里就是这样，实测最小复现 20 行见下）⇒ `w._c` 用的是
+    //   **第一个类型（HBox）的字段下标**，而 `_c` 在各容器里的下标**根本不同**：
+    //       HBox/VBox: 12   ·   AnchorBox: 6   ·   GridLayout: 11
+    //   ⇒ 遇到 AnchorBox 直接「**字段索引越界**」崩溃；遇到 GridLayout **不越界但读的是
+    //     HBox 下标 11 的那个字段**（静默取错 ⇒ 比崩溃更难查 ✗）。Panel/GroupBox 同款：
+    //       `children` 4 vs 12 · `_layoutChild` 5 vs 13
+    //   复现（`build/_switch_multi.leno`，已删）：A 的 `f` 在 index 2、B 的 `f` 在 index 0
+    //     ⇒ `case is A, B { x.f }` 对 B 取值时越界 ⇒ 这条规则**不是猜的** ✓
+    //   ⇒ 规矩：**要访问字段就一个类型写一条** ✓
+    //     （合并写法仍然是安全的、也是推荐的 —— 但只**调方法**时：方法走 face 动态派发，
+    //      与字段下标无关 ⇒ 本文件其它 `case is A, B, …` 都是这种 ✓）
+    pri func _collectChildren(Widget w, Array[Widget] out) {
+        switch w {
+            // ①②③④ 四个布局容器：孩子都在 `_c`，但**下标各不相同** ⇒ 必须分开写 ✓
+            case is HBox {
+                for w._c.len() to i { _collectFocus(w._c[i], out) }
+            }
+            case is VBox {
+                for w._c.len() to i { _collectFocus(w._c[i], out) }
+            }
+            case is AnchorBox {
+                for w._c.len() to i { _collectFocus(w._c[i], out) }
+            }
+            case is GridLayout {
+                for w._c.len() to i { _collectFocus(w._c[i], out) }
+            }
+            // ⑤⑥ `children` 4 vs 12、`_layoutChild` 5 vs 13 ⇒ 同理分开写 ✓
+            case is Panel {
+                var lc = w._layoutChild
+                if lc is Widget { _collectFocus(lc, out) }
+                for w.children.len() to i { _collectFocus(w.children[i], out) }
+            }
+            case is GroupBox {
+                var lc = w._layoutChild
+                if lc is Widget { _collectFocus(lc, out) }
+                for w.children.len() to i { _collectFocus(w.children[i], out) }
+            }
+            case is Splitter {
+                var f = w._first
+                if f is Widget { _collectFocus(f, out) }
+                var s2 = w._second
+                if s2 is Widget { _collectFocus(s2, out) }
+            }
+            case is ScrollView {
+                var c = w._content
+                if c is Widget { _collectFocus(c, out) }
+            }
+            case is Card {
+                var cw = w.content_widget()
+                if cw is Widget { _collectFocus(cw, out) }
+            }
+            case is TabControl {
+                // ★ 2026-12-06：**只收当前活动页**。
+                //   原来把所有页签都收进焦点链 ⇒ 不活动页里的控件还带着上次渲染的旧坐标，
+                //   `_syncFocusAt` 按坐标命中时会把隐藏的那个当成"更上层"抢走焦点。
+                //   现场：LenoIDE 开着「main.ui（设计）」页时切回 main.leno，键盘一个字
+                //   都进不去；关掉重开 main.leno（新页排在画布之后）才恢复正常。
+                int ai = w.get_active()
+                if ai >= 0 and ai < w._pageLayouts.len() {
+                    _collectFocus(w._pageLayouts[ai], out)
+                }
+            }
+            // ★ 2026-11-29：浮层对话框的内容（body + add_at 的绝对坐标子控件）都进焦点链
+            //   —— 配合 `_focusables()` 的分层，Tab 才只在浮层里转
+            case is OverlayDialog {
+                var ob = w.content_widget()
+                if ob is Widget { _collectFocus(ob, out) }
+                var ok = w.extra_widgets()
+                for ok.len() to i { _collectFocus(ok[i], out) }
+            }
+        }
+    }
+
+    // ★ 2026-12-06：按坐标同步焦点链 —— 鼠标按下时把焦点给"命中的最深层可聚焦控件"（点谁聚焦谁）。
+    //   以前 focusIdx 只由 Tab 更新 ⇒ 点进另一个 Edit 后，原来的 Edit 仍是 focused（键盘是广播的
+    //   ⇒ 两边一起收字符）。这里复用现成的 `_focusables()`（含容器下钻 + 弹层分层）一次性刷成
+    //   "只有一个聚焦"。只认实现了 HitTest 的控件；点在非可聚焦区域时保持现有焦点（同桌面惯例）。
+    pri func _syncFocusAt(float mx, float my) {
+        // ★ 2026-12-08：用命中顺序（root 在下、widgets 在上），与鼠标路由同口径 ——
+        //   用 Tab 顺序（`_focusables`）会让 root 里的编辑器盖过非模态浮层的输入框 ✗
+        Array[Widget] fs = _hitFocusables()
+        int hit = -1
+        for fs.len() to i {
+            var w = fs[i]
+            if w is HitTest => h {
+                if h.contains(mx, my) { hit = i }   // 后出现的（更深 / 更上层）优先
+            }
+        }
+        var cur = focusRef
+        if hit < 0 {
+            // 点在非可聚焦区域：保持现有焦点（桌面惯例）；但焦点控件已经不在链里 ⇒ 清掉
+            if cur != null and not _inList(fs, cur) {
+                focusRef = null
+                _applyFocus(fs)
+                core.requestRedraw()
+            }
+            return
+        }
+        var target = fs[hit]
+        if cur != null and cur == target { return }
+        focusRef = target
+        _applyFocus(fs)
+        core.requestRedraw()
+    }
+
+    // 把焦点状态**一次性**刷到列表上（只让 `focusRef` 那个亮 ⇒ 不会"两个都以为有焦点" ✗）
+    pri func _applyFocus(Array[Widget] fs) {
+        var target = focusRef
+        var prev = _prevFocus
+        _prevFocus = target
+        for fs.len() to i {
+            var w = fs[i]
+            bool f = target != null and w == target
+            switch w {
+                case is Edit { if f { w.focus() } else { w.blur() } }
+                case is Button, CheckBox, RadioButton, Toggle, Slider, ListBox, ComboBox, TabControl, Table, TreeView, LinkButton, ScrollView, Canvas { if f { w.focus() } else { w.blur() } }
+            }
+        }
+        // ★ 2026-12-07：上一轮的焦点若已**不在链里**（被隐藏 / 已销毁 / 切页），它收不到上面
+        //   这轮的 blur ⇒ 会一直保持 focused=true：再显示出来时焦点环"自己亮着"，
+        //   而窗口以为焦点在别处。这里补一次显式 blur（最多一个控件，开销可忽略）✓
+        if prev != null and prev != target and not _inList(fs, prev) { _blur_one(prev) }
+    }
+
+    // 单控件 blur（类型表与 `_applyFocus` 同一份；只调方法 ⇒ 可以合并写 ✓）
+    pri func _blur_one(Widget w) {
+        switch w {
+            case is Edit { w.blur() }
+            case is Button, CheckBox, RadioButton, Toggle, Slider, ListBox, ComboBox, TabControl, Table, TreeView, LinkButton, ScrollView, Canvas { w.blur() }
+        }
+    }
+
+    func focus_next() { _moveFocus(1) }
+    func focus_prev() { _moveFocus(-1) }
+    // ★ 2026-12-07：当前是否有**有效**焦点控件。给"键盘优先"的应用用：
+    //   Tab 进来时若 `not has_focus()` ⇒ 应用自己决定落到哪儿（如 Aria 落到搜索框），
+    //   而不是让框架替它把焦点丢给链首那颗看不见的小图标按钮 ✓
+    //   ⚠ 判据要连"还在不在链里"一起查：控件被隐藏/销毁后 focusRef 会短暂残留，
+    //     只判 `!= null` 会让应用误以为焦点还在（Tab 于是被白白吃掉）✗
+    func has_focus(): bool {
+        var fw = focusRef
+        if fw == null { return false }
+        return _inList(_focusables(), fw)
+    }
+    func clear_focus() {
+        Array[Widget] fs = _focusables()
+        focusRef = null
+        _applyFocus(fs)
+        core.requestRedraw()
+    }
+    // 指定焦点（`w` 不在焦点链里 ⇒ 静默忽略 ✓）
+    func focus_widget(Widget w) {
+        Array[Widget] fs = _focusables()
+        for fs.len() to i {
+            if fs[i] == w { focusRef = w; _applyFocus(fs); core.requestRedraw(); return }
+        }
+    }
+    // 激活当前焦点控件（Enter / Space ⇒ 与鼠标点击同一条回调 ✓）
+    pri func _activateFocused() {
+        var fw = focusRef
+        if fw == null { return }
+        Array[Widget] fs = _focusables()
+        if not _inList(fs, fw) { return }
+        switch fw {
+            // ⚠ `Table` **刻意不在激活表里** ✓ —— 它自己那套键盘导航（已有）管 Enter ✓
+            //   放进来就会"窗口 + 控件"各处理一次 ⇒ 与 ListBox/ComboBox 踩过的双触发同源 ✗
+            // ★ 2026-11-04：Edit 也在这里 —— 输入框上的 Enter 走 `activate()`（= onEnter 回调），
+            //   否则窗口层把 RETURN 消费掉后什么都不做 ⇒ "密码输完按回车不登录" ✗
+            //   （同样单独一条 case，理由同上一条注释 ✓）
+            case is Edit { fw.activate() }
+            case is Button, CheckBox, RadioButton, Toggle, Slider, ListBox, ComboBox, TabControl, TreeView { fw.activate() }
+        }
+    }
+    pri func _moveFocus(int dir) {
+        Array[Widget] fs = _focusables()
+        if fs.len() == 0 { return }
+        // 焦点用**身份**比对：控件增删 / 切页后下标会漂移，按身份找当前位置才不错位 ✓
+        var curW = focusRef
+        int cur = -1
+        if curW != null {
+            for fs.len() to i { if fs[i] == curW { cur = i; break } }
+        }
+        int n = cur
+        if dir > 0 {
+            n = cur + 1
+            if n >= fs.len() { n = 0 }                    // 末尾回卷到首个 ✓
+        } else {
+            if cur < 0 { n = fs.len() - 1 }
+            else {
+                n = cur - 1
+                if n < 0 { n = fs.len() - 1 }
+            }
+        }
+        focusRef = fs[n]
+        _applyFocus(fs)
+        core.requestRedraw()
+    }
+    // 键盘：Tab / Shift+Tab 换焦点、Enter / Space 激活（返回 true = 已消费 ✓）
+    pri func _focusKey(Event ev): bool {
+        if not ev.isKeyDown() { return false }
+        int sc = ev.scancode()
+        if sc != core.Scancode.TAB and sc != core.Scancode.RETURN
+           and sc != core.Scancode.SPACE and sc != core.Scancode.KP_ENTER { return false }
+        var fw = focusRef
+        if fw == null { return false }
+        // ★ 2026-11-04：**焦点不是链给的就不消费**。应用里最常见的路径是"鼠标点进输入框
+        //   直接打字、再按 Tab 换下一个框"—— 焦点没同步时照样吃掉 TAB ⇒ 输入框换不动 ✗。
+        //   放行后事件继续派发 ⇒ 应用可在自己的 onEvent 里按输入框顺序换焦点 ✓
+        // ★ 2026-12-06：焦点控件必须**仍在当前链里**（切页/浮层分层后可能不在）⇒ 否则不截胡
+        Array[Widget] fs = _focusables()
+        if not _inList(fs, fw) { return false }
+        // ★ 2026-12-06：复合控件**内嵌编辑中**（Table/TreeView 的行内 Edit）⇒ 不截胡
+        //   Tab/Enter/Space，让事件落到控件自己的 editing 分支（回车提交 / 空格输入）
+        if fw is KeyNav => gk { if not gk.key_nav_enabled() { return false } }
+        if sc == core.Scancode.TAB {
+            if (ev.keyMod() & 3) != 0 { _moveFocus(-1) } else { _moveFocus(1) }   // 0x0003 = Shift ✓
+            return true
+        }
+        // ★ 2026-11-10：KP_ENTER（小键盘回车）与 RETURN 同义
+        // ★ 2026-12-06：**只有自己会响应"激活"的类型才消费** —— Table 等自己处理 Enter/方向键，
+        //   以前被无条件吃掉（`_activateFocused` 对 Table 什么都不做）⇒ 回车"毫无反应"✗
+        switch fw {
+            case is Edit, Button, CheckBox, RadioButton, Toggle, Slider, ListBox, ComboBox, TabControl, TreeView {
+                _activateFocused()
+                return true
+            }
+        }
+        return false
+    }
+
+    // 设置根布局控件：窗口缩放时自动把根控件尺寸设为窗口大小并驱动内部布局重排
+    // ★ 同时下发窗口句柄（等价于 win.add 的 _bind_window），确保根控件内部的 Edit/TreeView/ComboBox 等能正常工作
+    func setRoot(Widget root) {
+        // ⚠ 形参与字段同名 ⇒ 裸 `root = root` 只会写形参（字段永远为 null ⇒ 根布局不被渲染 ✗）
+        self.root = root
+        rootX = 0.0; rootY = 0.0
+        root.set_pos(0, 0)
+        root.set_size(_w, _h)
+        _passWindowHandle(root)
+        _syncRunRoot()
+    }
+
+    // 设置根布局控件（带偏移）：窗口缩放时自动把根控件位置/尺寸设为 (x,y,winW-x,winH-y)
+    // 典型场景：顶部 MenuBar 占 h=30，根布局从 (0,30) 开始填满剩余空间
+    // ★ 2026-10-13：**run() 之后再调用它也能生效**（整页切换 = 换根 ✓ 见 _syncRunRoot ✓）
+    func setRootAt(Widget root, float ox, float oy) {
+        self.root = root      // 同上：必须显式 self.（形参遮蔽字段 ✓）
+        rootX = ox; rootY = oy
+        root.set_pos(ox, oy)
+        root.set_size(_float(_w) - ox, _float(_h) - oy)
+        _passWindowHandle(root)
+        _syncRunRoot()
+    }
+
+    // ★ 2026-10-13：把"当前根"同步进主循环的快照 `_runRoots[i]`。
+    //   为什么必须同步：`registerOnly()`（run 里调）会把本窗口的根**拷进** `_runRoots[i]`，
+    //   而主循环的**绘制与事件派发**都只看那份快照（见 run 里的 render/process 段）⇒
+    //   以前在 run 之后换根是**静默 no-op** ✗：`self.root` 换了、界面照旧、
+    //   日志里却显示"换页成功"（实测：详情页开了但屏幕还是列表页 ✓ 就是这条）。
+    //   用途：整页切换（列表 ⇄ 详情）= 换根 —— 比"隐藏/显示"干净（隐藏的页照样占位 ✗）。
+    //   未注册（run 之前）时找不到对应 wid ⇒ 什么都不做（此时快照本就取自 self.root ✓）。
+    pri func _syncRunRoot() {
+        int wid = getID()
+        for _runWids.len() to i {
+            if _runWids[i] == wid {
+                _runRoots[i] = root
+                _runRootX[i] = rootX
+                _runRootY[i] = rootY
+                return
+            }
+        }
+    }
+
+    // 向控件下发窗口句柄（**带窗口逻辑宽高** ✓ —— 有一批控件还要尺寸）
+    //   ★ 2026-10-13：类型判断收敛到 `sdl_layout.passWindowHandleSized` ✓
+    //     （原来这里自己一份 switch、还和 `_refreshWindowHandle` 漂移了 ✗ —— 前者有 Card、后者有 ListBox ✓）
+    func _passWindowHandle(Widget w) {
+        lay.passWindowHandleSized(w, handle, _w, _h)
+    }
+
+    // 添加复选框，opts: {text, x, y, box, checked, on_change}
+    // 返回 CheckBox，可 .on_change(func(bool){...}) / .set_checked(bool) / .is_checked()
+    func addCheckBox(Dict opts): CheckBox {
+        CheckBox c = chk.createCheckBox(opts)
+        widgets.add(c as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return c
+    }
+
+    // 添加单选按钮，opts: {text, x, y, group, checked, on_change}
+    // 同一 group 内互斥（由控件内部注册表实现）
+    func addRadioButton(Dict opts): RadioButton {
+        RadioButton r = rb.createRadioButton(opts)
+        r.setWindowHandle(handle)   // 让同组互斥按窗口隔离（避免跨窗口同组互相取消）
+        widgets.add(r as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return r
+    }
+
+    // 添加开关，opts: {text, x, y, w, h, on, on_change}
+    func addToggle(Dict opts): Toggle {
+        Toggle t = tgl.createToggle(opts)
+        widgets.add(t as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return t
+    }
+
+    // 添加滑块，opts: {x, y, w, h, min, max, value, step, vertical, on_change}
+    // 返回 Slider，可 .set_value(float) / .get_value() / .on_change(func(float){...})
+    func addSlider(Dict opts): Slider {
+        Slider s = sld.createSlider(opts)
+        widgets.add(s as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return s
+    }
+
+    // 添加进度条，opts: {x, y, w, h, min, max, value, clickable, show_text, on_change}
+    func addProgressBar(Dict opts): ProgressBar {
+        ProgressBar p = prg.createProgressBar(opts)
+        widgets.add(p as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return p
+    }
+
+    // 添加列表框，opts: {x, y, w, h, items, item_h, mode, selected, on_change}
+    // mode: 0=单选, 1=多选；on_change 回调收到选中的索引数组 Array[int]
+    func addListBox(Dict opts): ListBox {
+        ListBox lb2 = lb.createListBox(opts)
+        widgets.add(lb2 as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return lb2
+    }
+
+    // 添加下拉框，opts: {x, y, w, h, items, item_h, popup_h, placeholder, selected, on_change}
+    // on_change 回调收到选中索引 int
+    func addComboBox(Dict opts): ComboBox {
+        ComboBox cb = cbb.createComboBox(opts)
+        cb.setWindowHandle(handle)   // 让下拉层按窗口隔离绘制（工厂已登记到 registerComboBox）
+        widgets.add(cb as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return cb
+    }
+
+    // 添加菜单栏，opts: {x, y, w, h, menus:[{title, items:[...]}], item_h, font_size, ...}
+    // 下拉层自动盖在最上层（renderPopup 第二遍绘制 + 弹层捕获区）
+    func addMenuBar(Dict opts): MenuBar {
+        MenuBar m = menu.createMenuBar(opts)
+        m.setWindowHandle(handle)   // 让活动菜单按窗口隔离（避免跨窗口互相抢互斥）
+        widgets.add(m as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        menus.add(m)
+        lyr.add_layer(m)
+        m.setWindowSize(_w, _h)   // 供上下文菜单弹出时按窗口边界夹紧
+        return m
+    }
+
+    // 注册窗口级右击上下文菜单（只需调用一次）。之后 run 会在每帧事件处理中统一接管右击：
+    // 若命中控件自行弹出了自身菜单（占用弹层），则不弹窗口菜单；否则才弹本菜单。
+    // 这样「控件菜单优先、窗口菜单兜底」由底层统一保证，示例无需在 onEvent 里处理右键。
+    func setContextMenu(MenuBar bar, int ctxIdx) { bar.setWindowHandle(handle); ctxBar = bar; self.ctxIdx = ctxIdx }
+
+    // 添加面板容器，opts: {x, y, w, h, bg, border, radius, border_alpha, clip}
+    // 用 panel.add(win.addButton({...})) 把子控件挂到面板（子控件用窗口绝对坐标）
+    func addPanel(Dict opts): Panel {
+        Panel p = pnl.createPanel(opts)
+        widgets.add(p as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        p._bind_window(handle)
+        return p
+    }
+
+    // 添加选项卡容器，opts: {x, y, w, h, tabs:[...], active, tab_h, font_size, ...}
+    // 用法：tab.addToPage(0, SDL3.createButton({...})) 把子控件挂到指定页（子控件用窗口绝对坐标，落在内容区）
+    func addTabControl(Dict opts): TabControl {
+        TabControl t = tab.createTabControl(opts)
+        widgets.add(t as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        t._bind_window(handle)
+        return t
+    }
+
+    // 添加数值微调框，opts: {x, y, w, h, min, max, value, step, int, decimals, ...}
+    // 返回 SpinBox，可 .on_change(func(float){...}) / .set_value(float) / .get_value() / .set_range(lo,hi)
+    func addSpinBox(Dict opts): SpinBox {
+        SpinBox s = spb.createSpinBox(opts)
+        widgets.add(s as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        s._bind_window(handle)
+        return s
+    }
+
+    // 添加表格，opts: {x, y, w, h, headers, col_widths, aligns, rows, row_h, header_h, sortable, zebra, ...}
+    // 返回 Table，可 .on_select(func(int){...}) / .on_cell(func(int,int){...}) / .set_rows(...) / .add_row(...)
+    func addTable(Dict opts): Table {
+        Table t = tbl.createTable(opts)
+        t.set_window_size(_w, _h)
+        t.set_window_handle(handle)
+        widgets.add(t as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        if t.is_context_menu_enabled() {
+            var cm = t.get_context_menu()
+            if cm is MenuBar => m { menu.registerContextMenu(m) }
+        }   // 上下文菜单登记，由窗口第二遍按窗口隔离绘制
+        return t
+    }
+
+    // 添加画布，opts: {x, y, w, h, bg_color, border, border_color, pad, cursor, ...}
+    // 返回 Canvas，可 .on_draw(func(Renderer, float, float){...}) / .on_click(func(float, float, int){...}) 等
+    func addCanvas(Dict opts): Canvas {
+        Canvas c = cnv.createCanvas(opts)
+        widgets.add(c as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        c.set_window_handle(handle)
+        return c
+    }
+
+    // 添加水平布局容器，opts: {x, y, w, h, spacing, padX, padY}
+    // hb.add(win.addButton({...}), {expand:true}) 占满剩余宽度；{align:1} 交叉轴居中
+    func addHBox(Dict opts): HBox {
+        HBox b = lay.createHBox(opts)
+        widgets.add(b as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        b._bind_window(handle)
+        return b
+    }
+
+    // 添加垂直布局容器，opts: {x, y, w, h, spacing, padX, padY}
+    func addVBox(Dict opts): VBox {
+        VBox b = lay.createVBox(opts)
+        widgets.add(b as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        b._bind_window(handle)
+        return b
+    }
+
+    // 添加锚点布局容器，opts: {x, y, w, h, padX, padY}
+    // ab.add(win.addButton({...}), {left:10, top:10}) 钉在左上；{centerX:true,centerY:true} 居中
+    func addAnchorBox(Dict opts): AnchorBox {
+        AnchorBox b = lay.createAnchorBox(opts)
+        widgets.add(b as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        b._bind_window(handle)
+        return b
+    }
+
+    // 添加网格布局容器，opts: {x, y, w, h, cols, spacing, padX, padY, col_weights}
+    // grid.add(win.addButton({...}), {align: 1})  align: 0=左上 1=居中 2=右下 3=撑满
+    func addGridLayout(Dict opts): GridLayout {
+        GridLayout b = grdlib.createGridLayout(opts)
+        widgets.add(b as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        b._bind_window(handle)
+        return b
+    }
+
+    // 添加通用滚动容器，opts: {x, y, w, h, content_w, content_h, bg, border, radius}
+    // 用法：var box = SDL3.createVBox({...}); sv.set_content(box)；内容控件用 createXxx 创建（不要 win.add）
+    // content_w/h 不传则自动取内容自然尺寸；悬停滚轮滚动，可拖右侧/底部滚动条
+    func addScrollView(Dict opts): ScrollView {
+        ScrollView s = scv.createScrollView(opts)
+        widgets.add(s as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        s._bind_window(handle)
+        return s
+    }
+
+    // 添加图片视图，opts: {x, y, w, h, image_path, image_mode, radius, border, alpha, tint, cursor, on_click, ...}
+    // image_mode: 0=aspectFit(默认) 1=stretch 2=aspectFill
+    // 返回 ImageView，可 .set_image(path) / .set_mode(mode) / .on_click(func(){...}) 等
+    func addImageView(Dict opts): ImageView {
+        ImageView iv = ivw.createImageView(opts)
+        widgets.add(iv as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return iv
+    }
+
+    // 添加分隔线，opts: {x, y, w, h, dir, thickness, rgb, alpha, margin}
+    // dir: 0=水平(默认) 1=垂直；布局容器中常用作视觉分隔
+    func addSeparator(Dict opts): Separator {
+        Separator s = seplib.createSeparator(opts)
+        widgets.add(s as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return s
+    }
+
+    // 添加胶囊徽标（**不可点**的状态标签；要可点请用 Button ✓）
+    // opts: {x, y, text, w?, h?, font_size?, pad_x?, pad_y?, radius?, align?,
+    //        bg_color?, border_color?, text_color?}  不给 w ⇒ 按文字 + 2×pad_x 自适应 ✓
+    func addBadge(Dict opts): Badge {
+        Badge b = bdglib.createBadge(opts)
+        widgets.add(b as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return b
+    }
+
+    // 添加提示条：kind 0=info 1=warn(默认) 2=danger 3=safe；高度按文字行数自适应 ✓
+    // opts: {x, y, w, text, kind?, h?, font_size?, wrap?, wrap_w?, accent?, bg_color?, ...}
+    func addAlert(Dict opts): Alert {
+        Alert a = altlib.createAlert(opts)
+        widgets.add(a as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return a
+    }
+
+    // 添加步骤条；步骤用返回值的 `add_step(标题, 说明)` 追加、`set_active(i)` 一键推进 ✓
+    // opts: {x, y, w, dir?(0 竖 1 横), item_h?, circle?, gap?, font_size?, desc_size?, done_color?, ...}
+    func addSteps(Dict opts): Steps {
+        Steps s = stplib.createSteps(opts)
+        widgets.add(s as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return s
+    }
+
+    // 添加模态遮罩（Scrim），默认 z=900（画在普通控件之上、弹层之下）
+    // 用法：scrim = win.addScrim({}); scrim.show() / scrim.hide()
+    func addScrim(Dict opts): Scrim {
+        float zv = opts.get("z", 900.0)
+        Scrim s = scrlib.createScrim(opts)
+        s.set_pos(0, 0)
+        s.set_size(_float(_w), _float(_h))
+        widgets.add(s as Widget)
+        widgetZ.add(zv)
+        return s
+    }
+
+    // 添加超链接按钮，opts: {text, x, y, url, font_size, rgb, hover_rgb, underline, visited, on_click, ...}
+    // 返回 LinkButton，可 .on_click(func(){...}) / .set_visited(bool) / .set_text(t) 等
+    func addLinkButton(Dict opts): LinkButton {
+        // ⚠ 局部量不能叫 `lb` ✗ —— 本文件 `import "sdl_listbox.leno" as lb`（见第 43 行 ✓）
+        //   同名会让 **模块别名在该作用域不可达**（新警告 [模块别名被遮蔽] ✓ 见 M4）
+        //   ⇒ 局部量改名 `link` ✓（别名在 addListBox 里还在用 ✓ 见第 841 行）
+        LinkButton link = lnklib.createLinkButton(opts)
+        widgets.add(link as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return link
+    }
+
+    // 添加加载旋转动画，opts: {x, y, size, thickness, rgb, speed, running, full_track, ...}
+    // 返回 Spinner，可 .start() / .stop() / .is_running() / .set_color(r,g,b) 等
+    func addSpinner(Dict opts): Spinner {
+        Spinner s = spnlib.createSpinner(opts)
+        widgets.add(s as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return s
+    }
+
+    // 添加带标题的分组容器，opts: {x, y, w, h, title, bg_rgb, border_rgb, title_rgb, radius, ...}
+    // 用 gb.add(win.addButton({x, y, ...})) 把子控件挂到分组（子控件用窗口绝对坐标）
+    func addGroupBox(Dict opts): GroupBox {
+        GroupBox gb = gbxlib.createGroupBox(opts)
+        widgets.add(gb as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        gb._bind_window(handle)
+        return gb
+    }
+
+    // 添加树视图，opts: {x, y, w, h, items, row_h, indent, mode, show_check, context_menu, on_change, ...}
+    // 返回 TreeView，可 .on_change(func(Array[int]){...}) / .on_context(...) / .on_toggle(...) /
+    //   .expand/.collapse_all/.get_selected_id/.get_node/.add_child/.remove_node 等
+    func addTreeView(Dict opts): TreeView {
+        TreeView t = tvlib.createTreeView(opts)
+        t.set_window(_w, _h)
+        t.set_window_handle(handle)
+        if t.is_context_menu_enabled() {
+            var cm = t.get_context_menu()
+            if cm is MenuBar => m { menu.registerContextMenu(m) }
+        }   // 右键上下文菜单登记，由窗口第二遍按窗口隔离绘制
+        widgets.add(t as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return t
+    }
+
+    // 添加柱状图，opts: {x, y, w, h, title, font_size, show_values, show_grid}
+    // 返回 BarChart，可 .set_data(Array[string] cats, Array[float] vals)
+    func addBarChart(Dict opts): BarChart {
+        BarChart c = cht.createBarChart(opts)
+        widgets.add(c as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return c
+    }
+
+    // 添加折线图，opts: {x, y, w, h, title, font_size, show_grid, show_points}
+    // 返回 LineChart，可 .set_data(Array[string] xlabels, Array[Array[float]] series, Array[string] names)
+    func addLineChart(Dict opts): LineChart {
+        LineChart c = cht.createLineChart(opts)
+        widgets.add(c as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return c
+    }
+
+    // 添加饼图，opts: {x, y, w, h, title, font_size}
+    // 返回 PieChart，可 .set_data(Array[string] labels, Array[float] values)
+    func addPieChart(Dict opts): PieChart {
+        PieChart c = cht.createPieChart(opts)
+        widgets.add(c as Widget)
+        widgetZ.add(opts.get("z", 0.0))
+        return c
+    }
+
+    // 仅注册窗口（不启动主循环），用于多窗口场景：先逐个 registerOnly，最后 run() 启动循环
+    func registerOnly(EventHandler onEvent, RenderCallback onRender) {
+        // ★ 2026-11-21：虚拟子窗口走独立注册（不建 Renderer、不 SyncWindow、不取父窗口尺寸）
+        if virt { _registerVirtual(onEvent, onRender); return }
+        // ★ Android：SDL_StartTextInput 会**立刻弹出软键盘**，而且键盘把 Surface 挤小
+        //   ⇒ 窗口高度从 1217 变成 ~600、所有控件位置全错（实测截图：键盘占了下半屏）。
+        //   桌面必须有它（Edit 控件靠 SDL_EVENT_TEXT_INPUT 收字），所以只在非 Android 上无条件开；
+        //   Android 要打字时由应用显式调用 SDL3.startTextInput(win.getHandle())。
+        if _os() != "android" { core.startTextInput(handle) }
+        // ★ 阻塞等待 OS 完成异步窗口状态变更（如创建时带 MAXIMIZED 标志的窗口）。
+        //   SDL3 官方 API：SDL_SyncWindow 阻塞直到所有 pending 的窗口状态变更被 OS 应用。
+        //   不调用此函数时，Windows 上最大化是异步的——getSize() 可能返回请求尺寸（1000x680）
+        //   而非最大化后的实际尺寸（如 1920x1080），导致 SSAA 纹理创建为小尺寸→迷你版闪现。
+        _lib.SDL_SyncWindow(handle)
+        // ★ 获取窗口实际尺寸（系统可能已最大化/恢复到不同尺寸），
+        //   用实际值初始化 SSAA 纹理和根布局，避免首帧渲染到旧尺寸纹理再贴到大窗口左上角
+        Size actualSz = getSize()
+        _w = actualSz.w; _h = actualSz.h
+        Renderer ren = renderer.createRenderer(handle)
+        // ★ 2026-11-21：密度交给渲染器 —— 它把 setScale 乘进 dens（SSAA 时是 ssaaScale*dens）
+        //   ⇒ 之后所有绘制调用继续用**逻辑坐标**，落到物理像素上自动放大 ✓（桌面 1.0 = 不变 ✓）
+        ren.setDensity(_dens)
+        // ★ 密度 > 1 ⇒ 这是移动平台，指针就是手指 ⇒ 让控件放开"拖动内容滚动"这类手势
+        //   （桌面密度 1.0 ⇒ 保持 false ⇒ 鼠标左键拖动语义不变 ✓）
+        if _dens > 1.0 { event.setPointerIsTouch(true) }
+        if aaScale > 0.0 { ren.enableSSAA(actualSz.w, actualSz.h, aaScale) }
+        // ★ 同步根布局到实际窗口尺寸（setRootAt 在 run() 前调用，此时窗口可能已被系统改变尺寸）
+        if root != null {
+            root.set_pos(rootX, rootY)
+            root.set_size(_float(actualSz.w) - rootX, _float(actualSz.h) - rootY)
+        }
+        // ★ 同步 MenuBar 到实际窗口尺寸（系统可能已最大化）
+        float _tbH0 = _findTitleBarHeight(widgets)
+        for menus.len() to mi {
+            MenuBar mb = menus[mi]
+            mb.set_pos(0, _tbH0)
+            mb.set_size(_float(actualSz.w), mb.get_h())
+            mb.setWindowSize(actualSz.w, actualSz.h)
+        }
+        // ★ 同步 Table/TreeView 内嵌上下文菜单的窗口尺寸（供右键菜单边界夹紧）
+        for widgets.len() to wi {
+            var widget = widgets[wi]
+            if widget is Table {
+                Table t = widget; t.set_window_size(actualSz.w, actualSz.h)
+            } else if widget is TreeView {
+                TreeView tv = widget; tv.set_window(actualSz.w, actualSz.h)
+            }
+        }
+        _runWids.add(getID())
+        _runHnds.add(handle)
+        _runRens.add(ren)
+        _runDens.add(_dens)          // ★ 密度（事件坐标换算要用；桌面 1.0）
+        _runEvts.add(onEvent)
+        _runRends.add(onRender)
+        _runWidgets.add(widgets)    // 统一关联控件列表
+        _runWidgetZ.add(widgetZ)    // 统一关联 z 值列表
+        _runMenus.add(menus)        // 菜单栏集合（用于第二遍 overlay 绘制）
+        MenuBar? cb = ctxBar
+        if cb is MenuBar { _runCtxBar.add(cb); _runCtxIdx.add(ctxIdx) }
+        else { _runCtxBar.add(menu.createMenuBar({})); _runCtxIdx.add(-1) }   // 占位（idx=-1 表示未注册，run 中不弹）
+        _runRoots.add(root)         // 根布局控件
+        _runRootX.add(rootX)         // 根布局偏移
+        _runRootY.add(rootY)
+        _runW.add(actualSz.w); _runH.add(actualSz.h)
+        _runDialogHidden.add(_dialogHidden)   // 对话框窗口：首帧渲染后自动 show
+        _runTransparent.add(transparent)    // 透明窗口标志
+        _runOverlays.add(_overlay)           // 叠加层回调（可空）
+        _runShortcuts.add(_shortcuts)          // 快捷键列表
+        _runShortcutGuards.add(shortcutGuard) // 快捷键守卫
+        _runVOn.add(false); _runVParent.add(0); _runVTexD.add({})
+        _runVX.add(0.0); _runVY.add(0.0); _runVS.add(1.0); _runVDrawn.add(0)
+    }
+
+    // ★ 2026-11-21：注册虚拟子窗口（见 `_runVirt` 上方那段说明）
+    //   与 registerOnly 的唯一差别：**不碰 SDL 窗口/Renderer**，渲染目标是一块自己的离屏纹理。
+    pri func _registerVirtual(EventHandler onEvent, RenderCallback onRender) {
+        // 父窗口 = 第一个**非虚拟**的已注册窗口（= 主窗口）。
+        // 设计上不要求调用方传 parent：弹窗总是"主窗口已经跑起来之后"才创建 ✓
+        int pj = -1
+        for _runWids.len() to j {
+            if not _virtOn(j) { pj = j; break }
+        }
+        if pj < 0 {
+            print("[LenoSDL3] 虚拟子窗口注册失败：没有可用的父窗口（主窗口必须先 registerOnly/run）\n")
+            ok = false
+            return
+        }
+        int pwid = _runWids[pj]
+        handle = _runHnds[pj]              // 借用父窗口句柄（控件 `_bind_window` 要非空 ✓）
+        Renderer pren = _runRens[pj]
+        _runWids.add(getID()); _runHnds.add(handle); _runRens.add(pren)
+        _runEvts.add(onEvent); _runRends.add(onRender)
+        _runWidgets.add(widgets); _runWidgetZ.add(widgetZ)
+        _runMenus.add(menus)
+        MenuBar? cb = ctxBar
+        if cb is MenuBar { _runCtxBar.add(cb); _runCtxIdx.add(ctxIdx) }
+        else { _runCtxBar.add(menu.createMenuBar({})); _runCtxIdx.add(-1) }
+        _runRoots.add(root); _runRootX.add(rootX); _runRootY.add(rootY)
+        _runW.add(virtLW); _runH.add(virtLH)
+        _runDialogHidden.add(false)        // 无 OS 窗口 ⇒ 不涉及"首帧后 show"
+        _runTransparent.add(false)
+        _runOverlays.add(_overlay)
+        _runShortcuts.add(_shortcuts); _runShortcutGuards.add(shortcutGuard)
+        _runVOn.add(true); _runVParent.add(pwid); _runVTexD.add({})
+        _runVX.add(0.0); _runVY.add(0.0); _runVS.add(1.0); _runVDrawn.add(0)
+        // ★ 密度：虚拟子窗口活在**父窗口的逻辑空间**里 ⇒ 自己不再做换算（1.0）；
+        //   物理分辨率只在建离屏纹理时用父窗口的密度（见 `_virtTexDens`）✓
+        _runDens.add(1.0)
+        _virtEnsureTex(pren)
+        // 根布局：**按自己的逻辑尺寸**铺（父窗口大小与它无关 ⇒ 桌面布局原样可用 ✓）
+        if root != null {
+            root.set_pos(rootX, rootY)
+            root.set_size(_float(virtLW) - rootX, _float(virtLH) - rootY)
+        }
+    }
+
+    // 虚拟子窗口：确保离屏纹理存在、尺寸与逻辑尺寸一致
+    // ★ 2026-11-21：虚拟子窗口离屏纹理的**物理**倍率 = 父窗口密度
+    //   （纹理按逻辑尺寸建会在大屏上被放大 ⇒ 文字糊；按物理像素建 + 按 density 缩放绘制 ⇒ 清晰 ✓）
+    pri func _virtTexDens(): float {
+        int i = _virtIndex(getID())
+        if i < 0 { return 1.0 }
+        float d = _densOfWid(_virtParentOf(i))
+        if d < 1.0 { return 1.0 }
+        return d
+    }
+
+    pri func _virtEnsureTex(Renderer ren) {
+        int i = _virtIndex(getID())
+        if i < 0 or ren == null { return }
+        float td = _virtTexDens()
+        int tw = maths.roundi(_float(virtLW) * td)
+        int th = maths.roundi(_float(virtLH) * td)
+        if tw < 1 { tw = 1 }
+        if th < 1 { th = 1 }
+        Ptr[u8] old = _virtTexOf(i)
+        if old != null and _virtTexW == tw and _virtTexH == th { return }
+        if old != null { _lib.SDL_DestroyTexture(old) }
+        _virtTexW = tw; _virtTexH = th
+        // ACCESS_TARGET = 2（同 SSAA 的用法）；线性缩放 ⇒ 缩到手机宽度时文字不发块 ✓
+        Ptr[u8] t = ren.createTexture(core.PIXELFORMAT_RGBA8888, 2, tw, th)
+        if t == null {
+            print("[LenoSDL3] 虚拟子窗口离屏纹理创建失败：" + core.getError() + "\n")
+        } else {
+            _lib.SDL_SetTextureScaleMode(t, core.ScaleMode.LINEAR)
+        }
+        _virtSetTex(i, t)
+    }
+
+    pri func _virtResizeTex() {
+        int i = _virtIndex(getID())
+        if i < 0 { return }
+        _virtEnsureTex(_runRens[i])
+    }
+
+    pri func _virtDropTex() {
+        int i = _virtIndex(getID())
+        if i < 0 { return }
+        Ptr[u8] t = _virtTexOf(i)
+        if t != null { _lib.SDL_DestroyTexture(t); _virtSetTex(i, null) }
+    }
+
+    // ★ 2026-11-27：每窗口的 dt（Tickable 统一推进用）。首帧返回 0（没有"上一帧"可算）。
+//   钳到 33ms，与滚动/补间内核同口径（掉帧或空闲唤醒时不会一帧跳几百像素）。
+pri func _tickDt(int wid): float {
+    int now = core.getTicksNS()
+    int idx = -1
+    for _tickWids.len() to k { if _tickWids[k] == wid { idx = k; break } }
+    if idx < 0 {
+        _tickWids.add(wid); _tickNss.add(now)
+        return 0.0
+    }
+    int dn = now - _tickNss[idx]
+    _tickNss[idx] = now
+    if dn <= 0 { return 0.0 }
+    float dt = _float(dn) / 1000000000.0
+    if dt > 0.033 { dt = 0.033 }
+    return dt
+}
+
+// ==================== 控件树绘制（2026-11-21 从 run() 抽出）====================
+    // 为什么抽出来：虚拟子窗口要复用**同一套**绘制顺序（根 → 控件按 z → 弹层 → toast/tip → 叠加层）。
+    // 复制一份必然漂移（弹层/焦点环/toast 以后还会加东西），所以只能抽 ☑
+    //   opac：控件级不透明度数组（主循环传 self.widgetOpac，行为与抽取前逐字一致 ✓）
+    //   ⚠ 虚拟子窗口传空数组 ⇒ 弹窗里 `set_widget_opacity` 暂不生效（该特性极少用，先如实标注 ✓）
+    pri func _drawTree(int i, Renderer ren, Array[float] opac) {
+        // 弹层捕获区：每帧渲染前清空，由展开的下拉框在 renderPopup 里重新登记
+        //   ★ 按窗口隔离：设上下文 ⇒ 只清/只登记**本窗口**那一块（别的窗口不受影响 ✓ 见 sdl_core ✓）
+        core.setDispatchWindow(_runWids[i])
+        core.clearPopupCapture()
+        var rootWid = _runRoots[i]
+
+        // ★ 2026-11-27：**统一每帧推进**（Tickable）—— 必须在绘制**之前**
+        //   控件只实现 `tick(dt): bool`（返回"还在动"），这里汇总后请求下一帧。
+        //   ⚠ 控件侧**仍然自己 requestRedraw**（双保险）：万一这里的续帧被节流/漏掉，
+        //     还有控件那条兜底 —— 上一版删掉控件侧续帧、全靠这里，结果 Aria 滚不动 ✗
+        float tdt = _tickDt(_runWids[i])
+        if tdt > 0.0 {
+            bool moving = false
+            var tws = _runWidgets[i]
+            for tws to twi {
+                if rootWid != null and twi == rootWid { continue }   // 根控件单独 tick，别推两次 ✗
+                if twi is wgt.Tickable => tk { if tk.tick(tdt) { moving = true } }
+            }
+            if rootWid is wgt.Tickable => rk { if rk.tick(tdt) { moving = true } }
+            if moving { core.requestRedraw() }
+        }
+
+        // 先渲染根布局控件（背景层），再渲染 _widgets（按 z 值排序后层叠）
+        rootWid?.render(ren)
+        // ★ 2026-11-29：**布局完成通知** —— 到这一步根布局已按本帧尺寸排完（含 ScrollView 的
+        //   `fit_w`），并且这一帧也画完了 ⇒ 只在这个时机回调，应用在回调里置标记、
+        //   下一拍重建就能拿到正确尺寸（在 tick 里直接读会是上一帧的旧宽 ✗）
+        //   只在尺寸**变化**时触发；首帧 `seenW/H` 为 0 ⇒ 也会通知一次 ✓
+        for _lyCbWid.len() to li {
+            if _lyCbWid[li] == _runWids[i] {
+                int lw = _runW[i]
+                int lh = _runH[i]
+                if lw != _lyCbSeenW[li] or lh != _lyCbSeenH[li] {
+                    _lyCbSeenW[li] = lw
+                    _lyCbSeenH[li] = lh
+                    _lyCbFn[li](lw, lh)
+                }
+            }
+        }
+        // 自动渲染该窗口的所有控件（z 值小的先画，大的后画；同 z 值保持添加顺序）
+        // ★ 跳过已作为 root 渲染的控件，避免双重渲染导致闪烁
+        //   （如 TabControl 既被 setRoot 又在 _widgets 中，双重渲染时
+        //     第二次的内容区背景覆盖第一次 Table 内容 → 闪一下背景再画 Table）
+        var ws = _runWidgets[i]
+        var wz = _runWidgetZ[i]
+        int wn = ws.len()
+        if wn > 0 {
+            // 构建排序索引（稳定排序：同 z 值保持原始顺序）
+            Array[int] order = []
+            for wn to k { order.add(k) }
+            // 选择排序（控件数量通常 < 50，不需要复杂排序算法）
+            for wn to k {
+                int minIdx = k
+                int j = k + 1
+                while j < wn {
+                    if wz[order[j]] < wz[order[minIdx]] { minIdx = j }
+                    j++
+                }
+                if minIdx != k {
+                    int tmp = order[k]; order[k] = order[minIdx]; order[minIdx] = tmp
+                }
+            }
+            for wn to k {
+                var w = ws[order[k]]
+                if rootWid != null and w == rootWid { continue }
+                // ★ 2026-11-29：浮层对话框**不在这里画** —— 它要压在第二遍的弹层/菜单/toast/
+                //   tooltip/虚拟窗口/overlay **全部**之上（模态 UI 的语义）。见本函数末尾那一段。
+                if w is OverlayDialog { continue }
+                // ★ 2026-10-13：控件级不透明度 —— **只在此处包一层** ✓（控件侧零改动 ✓）
+                //   `op >= 1.0` 是绝大多数控件的路径 ⇒ 不引入任何多余调用 ✓
+                float op = 1.0
+                int oi = order[k]
+                if oi >= 0 and oi < opac.len() { op = opac[oi] }
+                if op >= 1.0 {
+                    w.render(ren)
+                } else {
+                    ren.setAlphaScale(op)
+                    w.render(ren)
+                    ren.setAlphaScale(1.0)      // 必须还原 ⇒ 否则后面所有绘制都跟着淡 ✗
+                }
+                // ★ 2026-10-13：聚焦 ring —— 由**控件自绘**、窗口只叫一下 ✓
+                //   （控件自检 `focused` ⇒ 没聚焦时是空调用 ✓；ring 放在 opacity 之后 ⇒ 环始终清晰 ✓）
+                switch w {
+                    case is Button, CheckBox, RadioButton, Toggle, Slider, ListBox, ComboBox, TabControl, Table, TreeView { w.draw_focus_ring(ren) }
+                }
+            }
+        }
+        // ★★ 2026-11-29（Aria 实测反哺）：层次改成 **控件 → toast/tip → 浮层对话框 → 第二遍弹层 → 虚拟子窗口 → overlay** ★★
+        //   为什么调：右键上下文菜单 / ComboBox 下拉 / 菜单下拉 / TitleBar 弹层都是"第二遍"绘制的，
+        //   上一版把浮层对话框（OverlayDialog，设置页那种）画在它们**之后** ⇒ 面板里 Edit 的右击菜单、
+        //   面板里 ComboBox 的下拉全被面板盖住 ⇒ 用户看到"右击没有任何菜单出现"✗（菜单其实已打开，
+        //   连事件都在吃）。模态面板里**必须有可用的弹层**，所以弹层必须压在面板之上。
+        //   那"面板上飘着一个下拉列表"怎么办：改由 `OverlayDialog.show()` 主动收起背景残留的弹层
+        //   （见 sdl_overlay_dialog 的 show），不再是靠绘制顺序硬压 ✓
+        //   toast/tip 是"信息层"，压不住可交互层 ⇒ 放到面板之前（打开设置时 toast 照着旧行为被面板盖住）✓
+
+        // Toast 浮层（2026-10-30）：控件之上、浮层/弹层之下。
+        //   tick 是全局状态更新，每帧只需一次（在首个窗口时调用，同 tipTick ✓）
+        if i == 0 { tst.toastTick(_runWids[i]) }
+        tst.toastRender(ren, _runW[i], _runH[i], _runWids[i])
+        // Tooltip 浮层：不拦截输入（开菜单时会主动 tipClear ⇒ 不会被菜单压住）
+        if i == 0 { tip.tipTick() }
+        tip.tipRender(ren, _runW[i], _runH[i], _runWids[i])
+
+        // 浮层对话框（常规 z 排序里已跳过它们）：按 z 升序补画
+        Array[int] ods = []
+        for wn to k2 {
+            if not (ws[k2] is OverlayDialog) { continue }
+            // 按 z 升序插入（同一窗口里几乎不会有第二个浮层，写直白点就行）
+            int pos = ods.len()
+            for ods.len() to p {
+                if wz[k2] < wz[ods[p]] { pos = p; break }
+            }
+            ods.insert(pos, k2)
+        }
+        for ods.len() to k3 { ws[ods[k3]].render(ren) }
+
+        // 第二遍：所有展开的下拉框画在最上层（按窗口隔离；含经 panel/tab/布局添加的，由 registerComboBox 兜底）
+        // ★ 2026-12-08：统一弹层栈（下拉/菜单按 prio 一次画完，顺序由 sdl_layer 决定）
+        lyr.draw_layers(ren, _runHnds[i], _runW[i], _runH[i])
+        // 菜单下拉已随弹层栈一起绘制（prio 200 > 下拉 100），这里不再单独画
+        // 嵌入 TitleBar 的菜单也已随弹层栈绘制，这里不再单独补画
+        // 右键菜单已随统一弹层栈绘制（prio 240），不再单独一遍
+        core.clearDispatchWindow()      // 本窗口的弹层都登记完了 ⇒ 撤上下文 ✓
+
+        // ★ 2026-11-21：虚拟子窗口合成（**在叠加层之前**）
+        //   为什么放在 overlay 下面：overlay 的契约是"盖住一切"（HUD / 截图钩子），
+        //   把弹窗塞到它上面会让所有现有应用的截图钩子拍不到弹窗（Android 上只能靠截图取证 ✗）。
+        //   代价：HUD 会压在弹窗上 —— 这是刻意的，HUD 是"临时信息"，弹窗是"交互层"，
+        //   真要弹在 HUD 之上，可以在 overlay 回调里自己 `SDL3.isVirtual()` 判断后跳过绘制 ✓
+        _renderVirtChildren(i, ren)
+        // 叠加层：在所有控件/弹层/Tooltip 之上绘制（拖拽浮动框等）
+        var _ovl = _runOverlays[i]
+
+        // 最终绘制层：HUD / 截图钩子（最上，但不拦事件 ✓）
+        //   `setOverlay` **不参与命中测试** ⇒ 压住浮层只是视觉、点击照样到浮层；
+        //   保持它在最上，截图钩子才能拍到浮层区域（Aria 的 ARIA_SHOT 就是靠这层取证的 ✓）
+        if _ovl != null { _ovl(ren) }
+    }
+
+    // ★ 2026-11-21：把本窗口的虚拟子窗口合成上来
+    //   顺序（实测确认）：父控件 → 弹层 → toast/tip → **本函数** → 浮层对话框 → overlay → present
+    //   为什么在 overlay 之后：弹窗是"最上层"，而 overlay 的契约是"盖住一切"（HUD/截图钩子）——
+    //   两者冲突时以**弹窗**为准（点不到的 HUD 等于不存在），截图钩子因此也能截到弹窗 ✓
+    pri func _renderVirtChildren(int pi, Renderer ren) {
+        int pw = _runW[pi]; int ph = _runH[pi]
+        if pw <= 0 or ph <= 0 { return }
+        bool _anyV = false
+        for _runWids.len() to j {
+            if not _virtOn(j) { continue }
+            if _virtParentOf(j) != _runWids[pi] { continue }
+            int dw = _runW[j]; int dh = _runH[j]
+            if dw <= 0 or dh <= 0 { continue }
+            // 等比缩到父窗口客户区（留 16px 边），**只缩不放**：桌面尺寸的弹窗在手机上整屏可见
+            float m = 16.0
+            float sx = (_float(pw) - 2.0 * m) / _float(dw)
+            float sy = (_float(ph) - 2.0 * m) / _float(dh)
+            float s = maths.min(1.0, maths.min(sx, sy))
+            if s < 0.25 { s = 0.25 }        // 兜底：极小屏也别缩成一条缝
+            float dx = (_float(pw) - _float(dw) * s) * 0.5
+            float dy = (_float(ph) - _float(dh) * s) * 0.5
+            _runVX[j] = dx; _runVY[j] = dy; _runVS[j] = s
+            Ptr[u8] tex = _virtTexOf(j)
+            if tex == null { continue }
+            // ① 画进自己的离屏纹理：坐标是**子窗口自己的 0,0**（控件树零改动 ⇒ 桌面布局原样可用）
+            //   ★ 密度：纹理按物理像素建（见 `_virtEnsureTex`）⇒ 这里必须按同一个倍率缩放，
+            //     否则子窗口只会画到纹理左上角 1/d 的区域（实测：Android 上弹窗内容缩在一角）
+            float _td = _densOfWid(_virtParentOf(j))
+            if _td < 1.0 { _td = 1.0 }
+            ren.setRenderTarget(tex)
+            // 注：`setRenderTarget` 已把缩放缓存同步成 SDL 的实际值（1.0）⇒ 这一行会真正下发 ✓
+            ren.setScale(_td, _td)
+            Theme th = theme.getTheme()
+            ren.setColor(th.bg)
+            ren.fillRect(0, 0, _float(dw), _float(dh))
+            try {
+                _runRends[j](ren)
+            } catch e {
+                print("[错误] 虚拟子窗口渲染异常: " + e)
+            }
+            _drawTree(j, ren, [])
+            // ② 回到父窗口的渲染目标
+            //   ⚠ 必须先显式 `setRenderTarget(null)`：`beginFrame()` 只在开了 SSAA 时才设目标，
+            //     否则它是空操作 —— 那就会把后面的遮罩/贴图**继续画进弹窗纹理**里（实测：整块不显示 ✗）
+            ren.setRenderTarget(null)
+            ren.setScale(1.0, 1.0)
+            ren.beginFrame()        // 开了 SSAA ⇒ 切回它的离屏纹理 + 缩放（逻辑坐标不变 ✓）
+            // ③ 模态遮罩 + 阴影 + 等比贴图
+            if _isModal() and _modalTop() == _runWids[j] {
+                ren.setColorFloat(0.0, 0.0, 0.0, 0.6)
+                ren.fillRect(0, 0, _float(pw), _float(ph))
+            }
+            // 投影：弹窗底色常与主窗口同色（同一个 theme）⇒ 没有阴影就看不出"这是一块弹窗"（实测 ✓）
+            ren.setColorFloat(0.0, 0.0, 0.0, 0.45)
+            ren.fillRect(dx + 3.0, dy + 4.0, _float(dw) * s, _float(dh) * s)
+            ren.drawTextureAt(tex, dx, dy, _float(dw) * s, _float(dh) * s)
+            // 1px 描边：暗色主题下也能看出边界
+            ren.setColorFloat(1.0, 1.0, 1.0, 0.12)
+            ren.drawRect(dx - 0.5, dy - 0.5, _float(dw) * s + 1.0, _float(dh) * s + 1.0)
+            _runVDrawn[j] = _runVDrawn[j] + 1
+            core.dropWindowRedraw(_runWids[j])
+            _anyV = true
+        }
+        if _anyV { core.setDispatchWindow(_runWids[pi]) }   // 合成时改过派发上下文 ⇒ 还原
+    }
+
+    // 运行主循环（回调模式，支持多窗口）
+    // 单窗口：直接调用 run() 注册并启动循环
+    // 多窗口：各窗口先 registerOnly()，最后一个 run() 启动循环
+    //
+    // ★ 两个回调**都要给** ✓ —— 漏一个只会报「只能调用函数（不是对象类型）」，
+    //   看不出缺的是哪个参数 ✗（本人踩过 ✓）：
+    //     onEvent  (Event) -> bool —— 返回 false 结束主循环，true 继续
+    //     onRender (Renderer)      —— 每帧绘制（清屏 / 背景 / 网格），**在最底层** ✓
+    //   例：
+    //     win.run(
+    //         func(Event ev): bool { if ev.isQuit() or ev.isWindowClose() { return false } return true },
+    //         func(Renderer r) { r.clearColor(#F0F1F4FF) }
+    //     )
+    //
+    // ★ 三个绘制层的先后（**实测确认** ✓，不是推测）：
+    //     ① onRender（run 的第二个回调）—— 最底层，**在控件之下**
+    //     ② 控件树（_root 根布局 + addXxx 注册的控件）
+    //     ③ setOverlay 回调 —— 最上层，盖住一切（HUD / 调试标记 / 截图钩子都放这里 ✓）
+    //   ⇒ 想让自绘"盖在控件之上"就必须放 setOverlay；
+    //     放在 onRender 里会被控件盖掉 ✗（本人曾以为 onRender 在上层 ✗，实测打脸 ✓）
+    //
+    // ★ 不需要 addTimer 空转来"保持窗口不退出"：主循环本来就一直跑，
+    //   退出只由 onEvent 返回 false（或调用 _exit）决定 ✓
+    // 返回 bool：**true = 真的进了阻塞循环**（本调用期间循环跑完才返回）；
+    //            **false = 主循环已在跑**，本窗口只是被注册进去、由现有循环驱动，
+    //                    调用方拿不到"窗口关闭了"这个返回时机 ✗
+    //   ★ 2026-11-08 框架缺陷修复：原来无返回值、静默 return —— 调用方（比如从 200ms 定时器里弹窗）
+    //     会以为"返回了就是关掉了"，于是每一拍又调一次 run/runModal ⇒ 窗口和线程疯狂堆积
+    //     （实测 30 秒 814 → 4085 线程、内存 287MB → 977MB）。有了返回值，调用方能自己判断。
+    func run(EventHandler onEvent, RenderCallback onRender): bool {
+        registerOnly(onEvent, onRender)
+        if _runLoopActive { return false }
+        _runLoopActive = true
+
+        // ★ 2026-12-06：所有 w.bind({...}) 都执行完了，这里做最后一次 .ui 绑定对账
+        if _beforeRun != null { _beforeRun() }
+
+        // ★ 首帧前检测：SDL_SyncWindow 已在 registerOnly 中阻塞等待 OS 完成最大化，
+        //   正常情况下此处尺寸应与 registerOnly 时一致。此检测作为安全网，防止极端时序下
+        //   registerOnly 到 run() 之间窗口尺寸再次变化（如用户快速操作）。
+        for _runWids.len() to i {
+            if _virtOn(i) { continue }     // 虚拟子窗口：句柄是父窗口的 ⇒ 取它的尺寸会把弹窗布局撑成主窗口 ✗
+            SDL_Point pt = SDL_Point.malloc()
+            _lib.SDL_GetWindowSize(_runHnds[i], &pt.x, &pt.y)
+            // ★ 密度：Android 上这里给的是物理像素 ⇒ 立刻换成逻辑像素（下游全部按逻辑使用 ✓）
+            float _ds1 = if i < _runDens.len() then _runDens[i] else 1.0
+            if _ds1 > 1.0 {
+                pt.x = maths.roundi(_float(pt.x) / _ds1)
+                pt.y = maths.roundi(_float(pt.y) / _ds1)
+                if pt.x < 1 { pt.x = 1 }
+                if pt.y < 1 { pt.y = 1 }
+            }
+            if pt.x != _runW[i] or pt.y != _runH[i] {
+                _runRens[i].resizeSSAA(pt.x, pt.y)
+                _runW[i] = pt.x; _runH[i] = pt.y
+                var rootWid = _runRoots[i]
+                rootWid?.set_pos(_runRootX[i], _runRootY[i])
+                rootWid?.set_size(_float(pt.x) - _runRootX[i], _float(pt.y) - _runRootY[i])
+                // ★ 同步 MenuBar 尺寸到满宽（首帧尺寸可能与 registerOnly 时不同）
+                float _tbH1 = _findTitleBarHeight(_runWidgets[i])
+                var menus0 = _runMenus[i]
+                for menus0.len() to mi0 {
+                    MenuBar bar = menus0[mi0]
+                    bar.set_pos(0, _tbH1)
+                    bar.set_size(_float(pt.x), bar.get_h())
+                    bar.setWindowSize(pt.x, pt.y)
+                }
+                // ★ 同步 Table/TreeView 窗口尺寸 + Splitter 向下传播（供内部右键菜单边界夹紧）
+                var widgets0 = _runWidgets[i]
+                for widgets0.len() to wi0 {
+                    // ★ 2026-10-13：类型表**收敛到 sdl_layout.passWindowResize 一处** ✓
+                    //   （原来是硬编码 3 遍：主循环 / 模态窗 / 悬停弹层窗 ⇒ 新增控件要改 3 处 ✗）
+                    lay.passWindowResize(widgets0[wi0], _runHnds[i], pt.x, pt.y)
+                }
+                // 根控件也要收 resize（**根可能是 Splitter** —— 它不在 `_widgets` 顶层 ✓）
+                //   ★ 类型判断同样收敛到 `sdl_layout.passWindowResize` ⇒ 本文件不再认识任何具体控件类型 ✓
+                var rw0 = rootWid
+                if rw0 != null { lay.passWindowResize(rw0, _runHnds[i], pt.x, pt.y) }
+            }
+            pt.free()
+        }
+
+        Event ev = event.createEvent()
+        bool _needRedraw = true       // 初始绘制一次
+        // ★★ 2026-11-17（复审修正）：**跨轮次**的"欠一次全脏帧"标记。
+        //   原来它声明在 `while true` **里面** ⇒ 每轮开头重置成 false，而末尾
+        //   `if core.consumeRedrawRequest() { … _pendingFull = true }` 写的是同一个局部量 ⇒
+        //   "跨轮次保留"根本没生效 ✗。真实后果（静默丢一次重绘）：
+        //     渲染中应用回调调了 requestRedraw()（全局）⇒ 帧末被 consume 掉 ⇒ 下一轮若恰好
+        //     还有**别的窗口**的 requestRedrawWindow 挂着，`hasWindowRedraw()` 非空使得
+        //     "兜底全脏"不触发 ⇒ 只画了那个窗口，**这次全局重绘永久丢失**（不报错、不闪，
+        //     就是那一帧该更新没更新）。提到循环外即可 ✓
+        bool _pendingFull = false     // 有"欠一次全脏帧"的请求尚未兑现（跨轮次）
+        // ★ 2026-11-18：**每窗口最小帧间隔**的两张表（按 _runWids 下标走）。
+        //   `_winGap[i]` 是"这个窗口两帧至少隔多少毫秒"（0 = 不限）；`_lastDrawAt[i]` 是上次真画的时间。
+        //   谁来设 `_winGap`：控件在 render 里调 `core.setFrameGap(40)`（如 `ImageView` 的封面自转），
+        //   run 在渲染完那个窗口时把它读进 `_winGap[i]` —— 用来把"小动画"压在 ~25fps，
+        //   而不是让整页 60fps 重绘（老机器 CPU 30~40% 的元凶，见 sdl_imageview 的说明 ✓）
+        Array[int] _winGap = []
+        Array[int] _lastDrawAt = []
+        int  _lastRenderTicks = core.getTicks()   // 上次渲染时刻，用于帧率节流
+        int  _throttleMs = if maxFPS > 0 then 1000 / maxFPS else 1
+        int _sizeSyncRemaining = 10   // 安全网：前 N 帧持续检查窗口尺寸（SDL_SyncWindow 已解决主问题）
+
+        // ---- 确定性 GUI 基准模式（2026-09-15）----
+        // `LENO_SDL_FRAMES=<n>`：跑满 n 帧后自动清理退出，并打印一行确定性摘要。
+        //
+        // 为什么需要它：GUI 负载的 A/B **必须固定帧数**。按"跑满 N 秒"测时，同一壁钟时长内
+        // 实际跑了多少帧会随系统噪声变化 —— 实测同一应用交替同轮测 CPU 时间能差 4 倍、
+        // 且两轮方向还会翻转（`FuncExecuted` 甚至差 60 倍），根本下不了结论。
+        // 配合 `SDL_VIDEODRIVER=dummy|offscreen`（**不开任何窗口**）⇒ 可重复、可自动化、
+        // 不需要人工交互，也不需要我在测试时弹窗。
+        //
+        // 默认不设这个环境变量 ⇒ 帧计数为 0、不强制重绘、不打印，行为与改动前逐字一致。
+        int _benchFrames = 0
+        {
+            var _bfEnv = _env("LENO_SDL_FRAMES")
+            if _bfEnv != null { _benchFrames = _int(_bfEnv) }
+            if _benchFrames < 0 { _benchFrames = 0 }
+        }
+        int _benchDone = 0
+        int _benchT0 = core.getPerfCounter()
+        if _benchFrames > 0 { _throttleMs = 0 }   // 基准模式去掉帧率节流（每轮都真渲染）
+
+        // ---- 运行时帧诊断（2026-11-18，Aria 老机器「开桌面歌词 CPU 10% → 40%」反哺）----
+        // `LENO_FRAME_TRACE=<文件路径>` ⇒ 每秒写一行到**文件**并 print 一次：
+        //     [FRAME] 12s iters=62 frames=62 full=0 | w1 n=0 | w2 n=30 420us/f | timer=1ms ev=2ms
+        // 判读方法：
+        //   · 某个窗口 n 明显大于它的定时器频率 ⇒ 有东西在（直接或间接）反复请求它重绘；
+        //   · full > 0 且每秒都有 ⇒ 有调用方走了**全局** requestRedraw（会把所有窗口一起画）；
+        //   · 某窗口 us/f 很大 ⇒ 是那一页自己的绘制太重（控件树），不是窗口数量的问题；
+        //   · iters 远大于 frames ⇒ 循环被高频唤醒但没出帧（节流/定时器参数问题）。
+        // 为什么写文件：应用普遍 `_console(false)` 关掉控制台，print 是看不见的 ✗
+        // 不设这个环境变量 ⇒ 下面所有分支都不进，行为与之前逐字一致 ✓
+        string _trPath = ""
+        {
+            var _trEnv = _env("LENO_FRAME_TRACE")
+            if _trEnv != null { _trPath = _str(_trEnv) }
+        }
+        bool _trOn = _trPath != ""
+        int _trNext = core.getTicks() + 1000
+        int _trIters = 0
+        int _trFrames = 0
+        int _trFull = 0
+        int _trTimerUs = 0
+        int _trEvUs = 0
+        int _trEvs = 0        // 每秒处理的事件个数（=0 却 iters 很高 ⇒ 空转自旋；>1000 ⇒ 事件风暴）
+        int _trSpin = 0       // "等着出帧但 waitTimeout 几乎没睡"的次数（≈iters ⇒ 在空转烧 CPU）
+        int _trSkip = 0       // 欠帧但被**帧率节流**挡下的次数（说明节流窗口里在反复空转）
+        int _trGapSkip = 0    // 被"窗口级最小间隔"挡下的次数（2026-11-18）
+        int _trG0 = core._dbgGlobalReqs      // 上一秒的"全脏请求"计数（差值 = 每秒速率）
+        int _trW0c = core._dbgWinReqs        // 上一秒的"按窗口请求"计数
+        int _trGC0 = core._dbgGapCalls       // 上一秒的 setFrameGap(>0) 计数
+        string _trLog = ""
+        Array[int] _trN = []
+        Array[int] _trUs = []
+        // ★ 2026-12-11：把"控件树绘制 / present"从整帧里拆出来 —— 只有整帧 us/f 时
+        //   分不清是"这一页画得重"还是"卡在 present/节流上"（Aria 发现页滚动卡顿就卡在这）
+        int _trDrawUs = 0
+        int _trPresUs = 0
+        int _trDrawMax = 0
+        int _trPresMax = 0
+
+        while true {
+            core.resetFrameCursor()   // 每帧开始：清空本帧光标请求
+            core.advanceFrame()       // 帧计数器递增（供控件做帧内去重）
+            // 基准模式：每轮都请求重绘 ⇒ "帧数"与"渲染次数"一一对应（负载可重复）
+            if _benchFrames > 0 { _needRedraw = true }
+            // ★ 2026-11-17：**欠一次全脏帧**的标记在循环外声明（`_pendingFull`）——
+            //   放在这里面就成了每轮重置的局部量，跨轮次保留不成立（见循环前那段注释）。
+            bool _hadEvent = false
+            // ★ 2026-11-17：这个事件**属于哪个窗口** —— 事件触发的重绘只脏它（见下面的 `_fullFrame`）
+            //   `<= 0`（SDL 的全局事件，如显示器变化/剪贴板）= 不归属任何窗口 ⇒ 退回全脏 ✓
+            int _hadEventWid = 0
+            // ★ 本帧是否有"输入类"非 motion 事件（滚轮 / 点击 / 键盘 / resize）。
+            //   这类事件**不受帧率节流**：否则滚动/点击的响应最多被拖 1/30 秒，且连续滚动时
+            //   多个滚轮增量会被攒进同一帧 ⇒ 画面一顿一顿、像"跳一下" ✗（"滚动不利索"的根因 ✓）
+            bool _inputEvent = false
+            // 动态计算等待时长：有重绘请求时节流至目标 FPS，空闲时按定时器触发时刻
+            int timeoutMs = 500
+            if _needRedraw {
+                int elapsed = core.getTicks() - _lastRenderTicks
+                int remain = _throttleMs - elapsed
+                if remain < 1 { remain = 1 }
+                if remain > timeoutMs { remain = timeoutMs }
+                timeoutMs = remain
+            } else {
+                int nextTM = timer.nextTimerMs()
+                if nextTM >= 0 {
+                    int wait = nextTM - core.getTicks()
+                    wait = maths.clampi(wait, 1, 100)      // 2026-11-01：int 夹取走 clampi
+                    timeoutMs = wait
+                }
+                // ★ Tooltip 等待：将 poll 超时设为 tooltip 剩余等待时间，
+                //   到期后唤醒一次渲染以显示 tooltip，而非每帧 60fps 空转重绘。
+                //   旧方案 tipWaiting() 恒为 true → _needRedraw 恒 true → 60fps 全量重绘，
+                //   在弱 CPU 上仅 hover 表格就能占 30%+ CPU。
+                int tipRemain = tip.tipRemainingMs()
+                if tipRemain >= 0 and tipRemain < timeoutMs { timeoutMs = tipRemain }
+                // ★ Toast 同理（2026-10-30）：淡入淡出期 ~16ms 醒一次，停留期一觉睡到淡出开始，
+                //   到期自动淡出 ⇒ 不用像应用侧那样挂 33ms 定时器常驻 30fps 空转 ✗
+                int toRemain = tst.toastNextEventMs()
+                if toRemain >= 0 and toRemain < timeoutMs { timeoutMs = toRemain }
+                if timeoutMs < 1 { timeoutMs = 1 }
+            }
+            int _t0 = core.getTicks()
+            int _profW0 = core.getPerfCounter()
+            ev.waitTimeout(timeoutMs)
+            if _benchFrames > 0 {
+                _profWaitUs = _profWaitUs + _profAdd(_profW0)
+                _profIters++
+            }
+            // 兜底：若 waitTimeout 提前返回（实际等待 < 5ms 且无事件），
+            // 强制 Sleep 补足，防止事件循环高频空转→CPU 占用异常
+            int _wakeTick = core.getTicks()
+            int _wakeWait = _wakeTick - _t0
+            // ★★ 2026-11-17（实测出的大头）：**有活要干时绝不补睡**。
+            //   原来不管有没有欠帧都补足 5ms，代价是：
+            //     · 基准模式每次迭代白睡 ~5ms ⇒ us_per_frame 被抬高近一倍
+            //       （实测 9962µs/帧 → 补睡去掉后 ~4700µs，其中"循环体外"那 5.3ms 全是这个 Sleep ✗）
+            //     · 正常模式里动画/定时器欠帧时也被推迟最多 5ms：30fps 的 33ms 预算白扔 15%，
+            //       表现为"动画偶发跳一下"（一直查不出的那类抖动 ✓）
+            //   只在**真的没事干**（不欠帧、也不在跑基准）时才补，保留原来"防事件循环空转"的意图 ✓
+            // ★★ 2026-11-18（Aria 播放时 CPU 反哺）：**欠帧但还在节流窗口里**必须把这段预算睡掉。
+            //   原逻辑只在"没事干"时补睡 5ms，欠帧时则不管 —— 实测（LENO_FRAME_TRACE）：
+            //     播放中 iters≈2400/秒、spin≈iters、skip≈iters、evs=0
+            //   也就是每秒空转两千多次（每次还要 malloc×2/free/轮询），一帧都没多画，
+            //   白烧 ~10% 单核（老机器更糟）。原因是 `ev.waitTimeout(n)` 在 Windows/D3D 下
+            //   经常**立刻返回**（没有事件也秒回），靠它做节流等于没有节流 ✗
+            //   为什么补睡安全：这里 `ev.has=false`（没有事件），SDL 的等待本来就会被新事件唤醒；
+            //   补睡只是把"下一帧"推到节流窗口末端 —— 那本来就是它该出帧的时刻 ✓
+            if not ev.has and _benchFrames <= 0 {
+                if _backgrounded {
+                    // ★ 2026-11-21：后台不按帧率醒来（否则手机上是 60 次/秒的空转 ⇒ 实打实掉电）。
+                    //   100ms 一拍只为兜住"前台事件丢了"这种异常；正常情况事件一到立刻醒 ✓
+                    core.delay(100)
+                } else if _needRedraw and not _inputEvent {
+                    int _remMs = _throttleMs - (core.getTicks() - _lastRenderTicks)
+                    if _remMs > 1 { core.delay(_remMs - 1) }
+                } else if not _needRedraw and _wakeWait < 5 {
+                    core.delay(5 - _wakeWait)
+                }
+            }
+            if _trOn and _needRedraw and not ev.has and _wakeWait < 2 { _trSpin = _trSpin + 1 }
+            // ★ Motion 事件合并：鼠标快速移动时 SDL 队列中会堆积大量连续 motion 事件，
+            //   每个都触发全控件 process()。弱 CPU 上导致 CPU 占用飙升。
+            //   合并策略：只保留同窗口的最后一个 motion 事件，丢弃中间的。
+            //   _motionBuf 保存最新 motion，_deferredBuf 保存合并期间遇到的非 motion 事件。
+            // ★ 2026-11-18：这两块 128B 缓冲改成**只分配一次**（模块级，见 `_evBufA/_evBufB`）。
+            //   原来每次循环迭代 malloc×2 + free×2 —— 实测循环体固定开销约 0.36ms/次，
+            //   而播放动画时每秒会醒 1500+ 次（见下面的节流/窗口级限速），白烧半个核 ✗
+            // ★ 2026-11-26：128 换成 SDL_Event.size()（与 sdl_event 的 init/saveRaw 同一事实来源）
+            if _evBufA == null { _evBufA = ffi.malloc(SDL_Event.size()) }
+            if _evBufB == null { _evBufB = ffi.malloc(SDL_Event.size()) }
+            Ptr[u8] _motionBuf = _evBufA
+            Ptr[u8] _deferredBuf = _evBufB
+            bool _hasDeferred = false
+            int _profBody0 = core.getPerfCounter()
+            int _profEv0 = core.getPerfCounter()
+            while ev.has {
+                if _trOn { _trEvs = _trEvs + 1 }
+                // ★ 2026-11-21：每个事件开头清"取消/返回键已消费"标记（见 sdl_event 的说明）——
+                //   只在**同一个事件**内有效，绝不跨事件残留 ✓
+                event.clearDismissHandled()
+                event.clearWheelHandled()   // ★ 2026-12-08：滚轮"已消费"标记同样按事件清零
+                // 鼠标移动(motion)不强制整窗重绘：光标为 OS 级、hover 变化已由控件
+                // markFrameRedraw() 请求重绘；否则每次移动都触发全窗清屏+全控件重绘，
+                // 偶发呈现异常会让控件（如表）整块露出背景而“闪一下”。
+                // 滚轮/点击/resize/键盘等非 motion 事件仍强制重绘。
+                if not ev.isMouseMotion() { _inputEvent = true }   // wid 还没取（下面 1798 才取）⇒ 那里再记归属
+
+                // ★★ 2026-11-21：**Android 生命周期 / GPU 上下文重置**（桌面永不出现 ⇒ 零影响）
+                //   ① 切后台 ⇒ 停止出帧（surface 已销毁，present 无意义且白烧电）
+                //   ② 回前台 ⇒ 强画一帧（后台期间画面/动画都停在旧状态，不重画就是"回来一片残影"✗）
+                //   ③ 渲染设备重置 ⇒ 离屏纹理句柄全部失效，必须**重建**而不是只重画
+                //   ⚠ 一律 `ev.poll(); continue`：这些事件没有 windowID，掉进下面的普通派发
+                //     只会被当成"未知事件"白跑一遍控件树（还会把 wid 记成 0 ⇒ 全脏帧 ✓）
+                if ev.isEnteredBackground() {
+                    _backgrounded = true
+                    ev.poll(); continue
+                }
+                if ev.isEnteredForeground() {
+                    _backgrounded = false
+                    _needRedraw = true
+                    _pendingFull = true        // 强制一次全窗口整画（后台期间可能错过了 resize ✓）
+                    core.markFrameRedraw()
+                    ev.poll(); continue
+                }
+                if ev.isRenderDeviceReset() {
+                    _resetOffscreen()
+                    _needRedraw = true
+                    _pendingFull = true
+                    ev.poll(); continue
+                }
+                // 渲染目标内容被清空：纹理**还在**，只需重画（不必重建 ⇒ 别调 _resetOffscreen 白重建一轮）
+                if ev.isRenderTargetsReset() {
+                    _needRedraw = true
+                    _pendingFull = true
+                    ev.poll(); continue
+                }
+
+                if ev.isQuit() {
+                    for _runWids.len() to i {
+                        // 根销毁：退出前先释放所有控件资源（字体等），沿父子树递归清理
+                        _destroyEntry(i)
+                    }
+                    ev.uninit()
+                    if _windowCount <= 0 { core.quit() }
+                    _runLoopActive = false
+                    return true          // 本调用真的跑完了整个循环 ✓
+                }
+                int wid = ev.windowID()
+                // ★ 2026-11-21：**虚拟子窗口的事件改投**（它没有 OS 窗口 ⇒ SDL 事件带的是父窗口 ID）
+                //   ① 命中哪个子窗口 → 把 wid 换成它的合成 ID（模态时 = 栈顶那个，语义自动正确 ✓）
+                //   ② 坐标换成**子窗口自己的局部坐标**（-= 记录左上角，/= 缩放）⇒ 控件命中判断零改动 ✓
+                //   ★ 密度：SDL 给的事件坐标是**物理像素** ⇒ 先除密度变成父窗口的逻辑坐标
+                //     （桌面 _dens=1.0 ⇒ `(v-0)/1` 恒等，行为零变化 ✓）
+                float _pd = _densOfWid(wid)
+                event.setGeometryOffset(0.0, 0.0, _pd)
+                int _vwHit = _virtHitTarget(wid, ev)
+                if _vwHit > 0 {
+                    int _vj = _virtIndex(_vwHit)
+                    if _vj >= 0 {
+                        // 合成偏移/缩放都是**逻辑坐标** ⇒ 反解要带上密度：
+                        //   子局部 = (物理px/密度 - x) / s = (px - x*密度) / (s*密度) ✓
+                        event.setGeometryOffset(
+                            _virtXOf(_vj) * _pd, _virtYOf(_vj) * _pd, _virtSOf(_vj) * _pd)
+                        wid = _vwHit
+                    }
+                }
+                // ★ 2026-11-17：非 motion 事件 ⇒ 记"需要重绘"，并把**归属窗口**记下来
+                //   （原来只置 `_hadEvent`，渲染时一律 `_fullFrame = true` ⇒ 一个窗口的点击
+                //    会把所有窗口整窗重画，浮窗/对话框跟着白烧 CPU ✗）
+                if not ev.isMouseMotion() { _hadEvent = true; _hadEventWid = wid }
+                // 模态：仅栈顶窗口接收事件，其余全部跳过（含主窗口 + 下层模态）
+                // 注意：必须继续 poll 前进事件队列，否则 ev.has 恒为 true 导致 while 死循环（窗口假死）
+                if _isModal() and wid != _modalTop() {
+                    // ★ 2026-11-29：**不在这里 raise 模态框**。
+                    //   z 序由 OS 拥有者关系保证（见 sdl_dialog.runModal）；这里每收到一次
+                    //   "主窗口按下/获得焦点"就 raise 一次，会让 OS 把随后的焦点/指针消息
+                    //   **补发给对话框** ⇒ 点了后面窗口的按钮，框里却响应（用户实测）。
+                    //   ⇒ 只丢弃事件，不动 z 序 ✓
+                    ev.poll(); continue
+                }
+                // ★ 2026-11-29：模态框收到**挂错窗口**的指针事件 ⇒ 丢弃。
+                //   症状（用户实测）：模态框置顶后，点主窗口的"返回/前进"键，
+                //   设置框的页签却跟着切换。
+                //   原因：这次点击被投给了模态框（windowID=模态框），但坐标还是
+                //   **主窗口的客户区坐标** ⇒ 按框的坐标系去命中，正好落在页签那一行。
+                //   判据：`窗口位置 + 事件坐标` 必须 ≈ 当前全局鼠标位置；对不上
+                //   ⇒ 这条事件不是发生在框里的 ⇒ 丢掉 ✓（纯 SDL，跨平台）
+                //   ⚠ 自测注入的事件时间戳是 1（见 `_pushMouseEvent`），跳过本检查 ✓
+                if _isModal() and wid == _modalTop()
+                    and (ev.isMouseButtonDown() or ev.isMouseButtonUp()
+                         or ev.isMouseWheel() or ev.isMouseMotion())
+                    and ev.getTimestamp() > 1 {
+                    int _mi2 = _virtIndex(wid)
+                    if _mi2 >= 0 and not _virtOn(_mi2) {
+                        var[int, int](_wx, _wy) = core.getWindowPos(_runHnds[_mi2])
+                        var[float, float](_ex, _ey) = ev.mousePos()
+                        var[int, int](_gx, _gy) = core.getGlobalMouse()
+                        // 容差 16px：事件排队期间指针可能微动；而"挂错窗口"的偏差是
+                        // 两个窗口之间的位移（通常上百 px），不会被误放 ✓
+                        if maths.abs(_float(_wx) + _ex - _float(_gx)) > 16.0
+                            or maths.abs(_float(_wy) + _ey - _float(_gy)) > 16.0 {
+                            // motion 被丢掉 ⇒ 之前被它点亮的 hover 需要清一次（否则卡住）
+                            if ev.isMouseMotion() and not _modalHoverDirty {
+                                _pushHoverClear(wid)
+                                _modalHoverDirty = true
+                            }
+                            ev.poll(); continue
+                        }
+                    }
+                }
+                // 真有一条落在框里的 motion ⇒ hover 状态由控件自己维护，下次挂错再补清 ✓
+                //   （自己补发的那条时间戳是 1，不算"真实 motion"，否则会来回互相触发 ✗）
+                if _modalHoverDirty and ev.isMouseMotion() and ev.getTimestamp() > 1 {
+                    _modalHoverDirty = false
+                }
+                // ★ 2026-11-29：模态框只收到"抬起"、没收到"按下"的**孤儿 up** 丢弃。
+                //   场景：按下落在主窗口（已在上面被丢弃），抬起却落在对话框上
+                //   ⇒ 框里的 Slider / ScrollView / 按钮按下态会被一次没有配对的 up 影响。
+                //   正常的一对 down/up 不受影响（down 时置位 ✓）
+                if _isModal() and wid == _modalTop() {
+                    //   只认左键（右键/中键各有自己的语义，不参与配对 ✓）
+                    if ev.isMouseButtonDown() and ev.mouseButton() == 1 {
+                        _modalDownSeen = true
+                    } else if ev.isMouseButtonUp() and ev.mouseButton() == 1 {
+                        bool _paired = _modalDownSeen
+                        _modalDownSeen = false
+                        if not _paired { ev.poll(); continue }
+                    }
+                }
+                // ★ Motion 事件合并：当前事件是鼠标移动时，连续 poll 直到找到最后一个
+                //   同窗口 motion 事件，中间的全部丢弃。若遇到非 motion 事件则暂存，
+                //   处理完 motion 后再处理。这样无论队列堆积多少 motion，每帧只处理 1 个。
+                if ev.isMouseMotion() and not _hasDeferred {
+                    ev.saveRaw(_motionBuf)
+                    bool _coalescing = true
+                    while _coalescing {
+                        ev.poll()
+                        if not ev.has {
+                            ev.restoreRaw(_motionBuf)
+                            ev.has = true
+                            _coalescing = false
+                        } else if ev.isMouseMotion() and ev.windowID() == wid {
+                            ev.saveRaw(_motionBuf)   // 更新为更新的 motion
+                        } else {
+                            // 遇到非 motion 事件（或其它窗口的 motion）：暂存，先处理 motion
+                            ev.saveRaw(_deferredBuf)
+                            ev.restoreRaw(_motionBuf)
+                            ev.has = true
+                            _hasDeferred = true
+                            _coalescing = false
+                        }
+                    }
+                }
+                for _runWids.len() to i {
+                    if _runWids[i] == wid {
+                        // ★ 快捷键优先处理：键按下事件先尝试匹配已注册快捷键，
+                        //   匹配成功则跳过用户事件处理器（避免重复处理）；
+                        //   守卫回调返回 true 时阻止快捷键（如 Edit/Table 编辑中）
+                        bool _shortcutHandled = false
+                        if ev.isKeyDown() { _shortcutHandled = _tryShortcut(i, ev) }
+                        // ★ 2026-10-13：快捷键没接住的键，先给**焦点链**（Tab / Shift+Tab / Enter / Space ✓）
+                        //   放在"广播给所有控件"**之前** ⇒ 换焦点这类键不会漏给每个控件各处理一遍 ✓
+                        if not _shortcutHandled { _shortcutHandled = _focusKey(ev) }
+                        // ★ 关闭拦截：处理器可在 ev.isWindowClose() 里调用 win.cancelClose() ⇒ 不销毁窗口
+                        //   （"关闭到托盘"✓）。标记每次处理前清零 ⇒ 只对本次事件有效、无跨事件残留 ✓
+                        _closeCanceled = false
+                        bool _keepOpen = false
+                        if not _shortcutHandled { _keepOpen = _runEvts[i](ev) }
+                        if not _shortcutHandled and (not _keepOpen or (ev.isWindowClose() and not _closeCanceled)) {
+                            // 模态窗口关闭：弹出栈并恢复焦点到父窗口
+                            int _restoreWid = -1
+                            if _isModal() and _runWids[i] == _modalTop() {
+                                _restoreWid = _modalParent(_runWids[i])
+                                _modalStack.pop()
+                                _modalDownSeen = false
+                                _modalHoverDirty = false
+                                // ★ 模态对话框关闭时清除 tooltip 状态：
+                                //   对话框打开期间主窗口不接收 motion 事件，tipEndMotion 无法触发清除，
+                                //   导致对话框前的 tip 状态残留（_tipText 非空、_tipVisible 可能已为 true）。
+                                //   关闭后残留的 tip 会自动弹出并跟随鼠标，必须在此主动清除。
+                                tip.tipClear()
+                            }
+                            // 根销毁：关闭窗口前先释放所有控件资源（字体等），沿父子树递归清理
+                            _destroyEntry(i)
+                            core.dropPopupCaptures(_runWids[i])   // 窗口没了 ⇒ 它那块弹层捕获区也清掉 ✓
+                            _dropOverlayState(_runWids[i])        // 浮层/点外部状态同样是按窗口的 ✓
+                            // ★ 2026-11-08：窗口自己的定时器一并注销（必须在 remove 之前取 wid）
+                            //   不注销会一直跑 ⇒ 每拍 requestRedraw ⇒ 空闲 CPU 白烧
+                            timer.unregisterByWindow(_runWids[i])
+                            clearLayoutCb(_runWids[i])      // ★ 布局完成回调也一并注销（否则窗口 ID 复用会串 ✗）
+                            _runWids.remove(i);  _runHnds.remove(i)
+                            _runRens.remove(i); _runEvts.remove(i)
+                            _runRends.remove(i); _runWidgets.remove(i); _runWidgetZ.remove(i); _runMenus.remove(i); _runRoots.remove(i); _runRootX.remove(i); _runRootY.remove(i); _runW.remove(i); _runH.remove(i)
+                            _runCtxBar.remove(i); _runCtxIdx.remove(i)
+                            _runDialogHidden.remove(i); _runTransparent.remove(i)
+                            _runOverlays.remove(i)
+                            // ★ 虚拟子窗口状态（必须与 _runWids 对齐 ✓）
+                            _runVOn.remove(i); _runVParent.remove(i); _runVTexD.remove(i)
+                            _runVX.remove(i); _runVY.remove(i); _runVS.remove(i); _runVDrawn.remove(i)
+                            _runDens.remove(i)          // ★ 密度表必须同步移除（否则下标整体错位 ✗）
+                            _runShortcuts.remove(i); _runShortcutGuards.remove(i)
+                            // ★ 2026-11-18：窗口级动画限速的两张表也要跟着删（下标必须对齐）
+                            if i < _winGap.len() { _winGap.remove(i) }
+                            if i < _lastDrawAt.len() { _lastDrawAt.remove(i) }
+                            // 恢复焦点到父窗口（非模态关闭时 _restoreWid 为 -1，跳过）
+                            if _restoreWid >= 0 { raiseWindow(_restoreWid) }
+                            break
+                        }
+                    }
+                }
+                // 自动处理该窗口的所有控件事件
+                // 鼠标运动事件：处理前重置 tip 上报标记，处理后若无人上报则清除
+                // （解决多控件处理顺序导致的 tipClear 覆盖 tipReport 问题）
+                bool _isMotion = ev.isMouseMotion()
+                if _isMotion {
+                    // ★ 2026-10-13（光标帧语义）：**窗口**统一登记"本帧有鼠标移动" ⇒ 帧末 `applyFrameCursor` 才重算 ✓
+                    //   以前只靠控件各自调 `markFrameMotion/Redraw`，而 `markFrameRedraw` 把
+                    //   "要重绘"和"鼠标动过"混为一谈 ✗ ⇒ **按下 / 松开 / 键盘激活**这些帧
+                    //   会被当成"要重算光标"、可那一刻没有任何控件请求 ⇒ 落到 DEFAULT 兜底
+                    //   ⇒ **光标被打回箭头**（"移到按钮上是手型、一按下去变普通形状" ✓）。
+                    //   现在判据唯一：**只有真的收到 motion 事件**才算"鼠标位置变了" ✓
+                    core.markFrameMotion()
+                    tip.tipSetWindow(wid); tip.tipBeginMotion()
+                }
+                // ★ 派发上下文 = 本窗口 ⇒ 弹层捕获区按窗口判定（见 sdl_core 的说明 ✓）
+                core.setDispatchWindow(wid)
+                for _runWids.len() to j {
+                    if _runWids[j] == wid {
+                        // 先处理根布局控件（背景层），再处理 _widgets（覆盖层如 MenuBar）
+                        var rootWid = _runRoots[j]
+                        // ★ 安全网：每帧向根控件下发窗口句柄，确保所有子控件（含动态添加的、
+                        //   或因创建顺序/容器类型遗漏而未收到句柄的）都能拿到 _hwnd。
+                        //   _bind_window 是幂等操作（重复设置同一句柄无副作用），开销可忽略。
+                        if rootWid is Widget { _refreshWindowHandle(rootWid, _runHnds[j], _runW[j], _runH[j]) }
+                        // ★ 控件级模态派发闸门（2026-10-29 引入；2026-11-29 **收紧成含键盘**）：
+                        //   指针事件 ⇒ 落在矩形内才给它（矩形外留给 set_click_outside 判"点外面"）；
+                        //   键盘 / 文本输入 ⇒ **无条件给它**，背景控件一个都收不到 ✓
+                        //   为什么必须拦键盘：不拦的话浮层里的 Edit 收到的同时，后台那个还没失焦的
+                        //   Edit 也会收到同一批字符（广播派发 ✗）⇒ 会"两边一起打字"。
+                        //   只拦这三类：窗口类事件（关闭/缩放/失焦）必须照常广播，否则窗口会卡死 ✗
+                        bool modalHit = false
+                        // ⚠ 只认**本窗口**栈顶那一条：矩形是设它的那个窗口的客户区坐标，
+                        //   拿它去量别的窗口的事件就是"点哪儿都在外面"（2026-11-13 修 ✓ 见顶部注释）
+                        //   嵌套浮层时只有最上面那层拿事件 —— 下面那层既收不到点击也收不到按键 ✓
+                        int mi = _moTopIdx(wid)
+                        if mi >= 0 {
+                            var mw = _moWs[mi]
+                            if ev.isKeyDown() or ev.isKeyUp() or ev.isTextInput() {
+                                modalHit = true
+                                mw?.process(ev)
+                            } else if ev.isMouseMotion() or ev.isMouseButtonDown()
+                                      or ev.isMouseButtonUp() or ev.isMouseWheel() {
+                                var[float, float](mmx, mmy) = ev.mousePos()
+                                if ev.isMouseWheel() { mmx = ev.wheelMouseX(); mmy = ev.wheelMouseY() }
+                                // 矩形用 float 判（接口上调不了 get_x）；派发走 `?.process` 动态派发 ✓
+                                if mmx >= _moXs[mi] and mmx <= _moXs[mi] + _moWws[mi]
+                                    and mmy >= _moYs[mi] and mmy <= _moYs[mi] + _moHhs[mi] {
+                                    modalHit = true
+                                    mw.process(ev)
+                                    // ★ 2026-11-30（Aria 实测反哺）：模态**独吞**了这条 motion ⇒
+                                    //   背景控件再也收不到"指针已离开"，它们用 `tipReportEx(owner,…)`
+                                    //   弹出的气泡**没有人清**（有主气泡不参与 tipEndMotion 的仲裁）。
+                                    //   实测：歌词浮层开着时，鼠标从底栏进度条移进频谱区，进度条的
+                                    //   "光标处时间"气泡一直留在屏幕上（用户报告为"悬停到波浪条上也弹"）。
+                                    //   这里补一次仲裁：本帧模态自己没上报 tip ⇒ 清掉残留气泡 ✓
+                                    if ev.isMouseMotion() and not tip.tipReported() { tip.tipClear() }
+                                    // 气泡之外，背景控件的 **hover 状态**同样卡住（见 `_moHoverCleared`）⇒
+                                    // 首次进入模态矩形时补一条"指针远在窗外"的 motion，让背景自己清。
+                                    if ev.isMouseMotion() and (_moHoverWid != wid or not _moHoverCleared) {
+                                        _moHoverWid = wid
+                                        _moHoverCleared = true
+                                        _pushHoverClear(wid)
+                                    }
+                                } else if _moHoverCleared and _moHoverWid == wid
+                                          and ev.isMouseMotion() and ev.getTimestamp() > 1 {
+                                    // 真实 motion 回到矩形外（背景照常收事件）⇒ 允许下次进入再补一次
+                                    _moHoverCleared = false
+                                }
+                            }
+                        }
+                        // ★ 点外部（2026-10-29）：左键按下且落在矩形外 ⇒ 回调一次，并**吞掉这一下**
+                        //   为什么吞：否则"点列表按钮收起浮层"会变成「先收起、按钮再 toggle 打开」
+                        //   ⇒ 看起来点了没反应（关了又开 ✗）
+                        //   ⚠ 同样必须 `_outWid == wid`（2026-11-13 修）：否则在**另一个窗口**
+                        //     （如 msgBox 对话框）上点按钮，会被主窗口的矩形判成"点了外面" ⇒
+                        //     先关掉浮层、这一下还被吞掉，按钮收不到点击（Aria 实测 ✗）
+                        bool swallowed = false
+                        if _outArmed and _outWid == wid
+                            and ev.isMouseButtonDown() and ev.mouseButton() == 1 {
+                            var[float, float](ox, oy) = ev.mousePos()
+                            if ox < _outX or ox > _outX + _outW
+                                or oy < _outY or oy > _outY + _outH {
+                                swallowed = true
+                                _outArmed = false          // 先撤标记，避免回调里重入
+                                var ocb = _outCb
+                                if ocb != null { ocb() }
+                            }
+                        }
+                        // ★ 2026-12-06：鼠标按下 ⇒ 焦点链跟到点中的可聚焦控件（点谁聚焦谁）。
+                        //   ⚠ 被吞掉的"点浮层外面"那一下不切焦点（那一下的语义是关闭，不是聚焦）；
+                        //   ⚠ 弹层（菜单/下拉）开着时也不切：点在菜单项上时，底下压着的可能是编辑器，
+                        //     不该把焦点送给"菜单下面那个控件"（菜单主人继续持有焦点）。
+                        if (ev.isMouseButtonDown() and (ev.mouseButton() == 1 or ev.mouseButton() == 3))
+                           and not swallowed and not core.hasPopupCapture() {
+                            var[float, float](fmx, fmy) = ev.mousePos()
+                            _syncFocusAt(fmx, fmy)
+                        }
+                        if not modalHit and not swallowed {
+                            // ★★ 2026-11-29（Aria 实测反哺，重要）：**先快照、再派发** ★★
+                            //   `_runWidgets[j]` 是窗口的**实时**控件数组：只要某个回调在派发过程中
+                            //   新建了控件（`win.add(...)` / `addZ(...)`），那条事件就会**继续遍历到
+                            //   新控件**（数组变长）⇒ 症状：点齿轮开设置浮层，浮层在同一条
+                            //   mouse-down 里收到"点了面板外面"⇒ 自己把自己关掉（`dismiss_on_scrim`）
+                            //   ⇒ 用户看到的就是"点了设置毫无反应"✗（探针直接调 open_settings
+                            //   就不复现 —— 因为它不在派发过程中，所以一开始漏了这条）
+                            //   ⚠ 快照必须放在 `rootWid?.process(ev)` **之前**：齿轮这类按钮通常挂在
+                            //     root 子树里，它们 onClick 里新建的控件同样不该收到这一条事件
+                            //   语义上也该如此：**这条事件发生在它出生之前**，不该给它。
+                            Array[Widget] wsSnap = []
+                            var ws = _runWidgets[j]
+                            for ws.len() to i2 { wsSnap.add(ws[i2]) }
+                            // ★ 2026-12-06：**键盘/文本只投焦点控件** —— 不再广播。
+                            //   弹层（菜单/下拉/输入框右键菜单）开着时保持广播：它们要收方向键与 Esc。
+                            //   没有焦点（focusRef == null）或焦点控件已不在当前链里时也保持广播，
+                            //   兼容不点任何可聚焦控件的应用。
+                            // ★ 2026-12-08：**窗口级 ESC 栈** —— 没有模态层、也没有弹层捕获时，
+                            //   ESC 关掉最上层浮层（后开的先关）；这条 ESC 不再往下派发。
+                            //   模态浮层的 ESC 仍归它自己（模态闸门会先把事件送给它 ✓）。
+                            bool _escHandled = false
+                            if ev.isKeyDown() and ev.scancode() == Scancode.ESCAPE
+                               and _moTopIdx(wid) < 0 and not core.hasPopupCapture() {
+                                var _et = _escTop(wid)
+                                if _et is OverlayDialog => _ed {
+                                    _escHandled = true
+                                    _ed.close()      // 与点 ✕ 同一条出口（hide + on_close）
+                                }
+                            }
+                            bool _keyEv = ev.isKeyDown() or ev.isKeyUp() or ev.isTextInput()
+                            bool _routed = _escHandled
+                            if _keyEv and not core.hasPopupCapture() {
+                                var fw = focusRef
+                                if fw != null {
+                                    Array[Widget] kfs = _focusables()
+                                    if _inList(kfs, fw) {
+                                        fw.process(ev)
+                                        _routed = true
+                                    }
+                                }
+                            }
+                            if not _routed {
+                                // ★ 2026-12-06：顶层不再无脑广播 —— root 与 _widgets 也按**命中最上层**
+                                //   投递并捕获（拖动出控件/被别的顶层控件盖住时，移动与松开仍归按下者）。
+                                //   动作用 `fan_cap` 与容器同一套：motion 仍广播（悬停淡出），
+                                //   没实现 HitTest 的老控件照旧收到（兼容）。
+                                bool _ptrEv = ev.isMouseMotion() or ev.isMouseButtonDown()
+                                              or ev.isMouseButtonUp() or ev.isMouseWheel()
+                                if _ptrEv {
+                                    // ★ 2026-12-06 无边框窗口的边缘缩放：先给标题栏一次机会。
+                                    //   按下事件是按"命中最上层"投递的，边缘 6px 落在内容控件上，
+                                    //   标题栏收不到按下 ⇒ 只能悬停变光标、拖不动边（用户实测）。
+                                    bool _edgeDone = false
+                                    for wsSnap to w2 {
+                                        if w2 is TitleBar => tb2 {
+                                            if tb2.handle_edge_event(ev) { _edgeDone = true }
+                                            break
+                                        }
+                                    }
+                                    if not _edgeDone { route.fan_cap(rootWid, wsSnap, ev, topCap) }
+                                } else {
+                                    rootWid?.process(ev)
+                                    for wsSnap to w { w.process(ev) }
+                                }
+                            }
+                        }
+                        // ★ 2026-10-13：**失焦即收起"浮层"**（右键上下文菜单 + 顶部菜单下拉）——
+                        //   这些浮层不是由宿主控件画的，而是按 `isOpen()` **第二遍统一画** ✗（不看宿主在不在 ✓）
+                        //   ⇒ 不收拾的话，Alt+Tab 切走后菜单会**留在屏幕上**，而且点不动也关不掉 ✗✗
+                        //   （同源问题在 `TabControl` 切页时已修过一次 ✓ 见其 closePopups ✓）
+                        //   ⚠ 控件自己的弹层不在这里：ComboBox/Edit 各自在 process 里处理 ✓；PopMenu 是独立窗口 ✓
+                        if ev.isWindowFocusLost() {
+                            menu.closeContextMenus(_runHnds[j])
+                            var bars = _runMenus[j]
+                            for bars to b { b.close() }     // `for arr to x` 里 x **就是元素** ✓（仓库惯例 ✓）
+                        }
+                        break
+                    }
+                }
+                if _isMotion { tip.tipEndMotion() }
+                // 窗口级右击上下文菜单（统一在底层接管，而非示例 onEvent）：
+                // 先让命中控件自行处理右键（Edit/ComboBox 等会弹出自身菜单并占住弹层捕获区），
+                // 若没有任何控件占用弹层，才弹出窗口级菜单，避免「窗口菜单盖住控件菜单」。
+                if ev.isMouseButtonDown() and ev.mouseButton() == 3 {
+                    for _runWids.len() to j {
+                        if _runWids[j] == wid {
+                            var[float, float](_cmx, _cmy) = ev.mousePos()
+                            if _runCtxIdx[j] >= 0 and not core.inPopupCapture(_cmx, _cmy) {
+                                _runCtxBar[j].openContext(_runCtxIdx[j], _cmx, _cmy)
+                            }
+                            break
+                        }
+                    }
+                }
+                core.clearDispatchWindow()      // 派发上下文用完即撤（回到"无窗口"态 ✓）
+
+                // ★★ 2026-11-21：Android 返回键的**分层返回**兜底。
+                //   上面那一整段派发里，凡是真关掉了东西的控件都会调 `ev.consumeDismiss()`
+                //   （下拉框 / 菜单 / 弹出菜单 / 表格编辑 / 模态对话框）⇒ 到这里标记为真，
+                //   说明这个键已经被**最上层**用掉了，直接结束，不许再往上关 ✗
+                //   没人用掉才往上升一层，顺序按 Android 惯例：
+                //     ① 还有虚拟子窗口（非模态弹窗，如设置/关于）⇒ 关最上层那个
+                //     ② 否则 ⇒ 请求关闭本窗口（与 requestClose 同一条路 ⇒ "关闭到托盘"照样生效 ✓）
+                //   ⚠ 只在 isBackKey() 时执行：桌面 ESC 不走这里（ESC 在桌面的语义是"取消当前控件"，
+                //     按一下 ESC 就把窗口关掉是灾难 ✗）
+                if ev.isBackKey() and not event.dismissHandled() {
+                    int _bkTop = _virtTopOf(wid)
+                    if _bkTop > 0 {
+                        _postClose(_bkTop)          // 关弹窗：下一轮 poll 走正常关闭流程（含栈弹出/焦点恢复 ✓）
+                    } else {
+                        _postClose(wid)
+                    }
+                }
+
+                // 窗口缩放：重建 SSAA 离屏纹理 + 更新逻辑尺寸 + 驱动根布局跟随
+                // ★ 不在此处理 WINDOW_MAXIMIZED/WINDOW_RESTORED 事件：这些事件触发时窗口可能尚在
+                //   动画过程中，SDL_GetWindowSize 返回的是最终尺寸而非当前实际尺寸，此时重建 SSAA
+                //   会导致纹理尺寸与窗口实际尺寸不匹配→缩小版。首次最大化的同步由 _sizeSyncRemaining
+                //   在渲染阶段（窗口尺寸已稳定）可靠完成。
+                if ev.isWindowResized() {
+                    for _runWids.len() to k {
+                        if _runWids[k] == wid {
+                            SDL_Point pt = SDL_Point.malloc()
+                            _lib.SDL_GetWindowSize(_runHnds[k], &pt.x, &pt.y)
+                            // ★ 密度：物理像素 → 逻辑像素（下游 resizeSSAA/布局/夹紧全按逻辑 ✓）
+                            float _ds2 = if k < _runDens.len() then _runDens[k] else 1.0
+                            if _ds2 > 1.0 {
+                                pt.x = maths.roundi(_float(pt.x) / _ds2)
+                                pt.y = maths.roundi(_float(pt.y) / _ds2)
+                                if pt.x < 1 { pt.x = 1 }
+                                if pt.y < 1 { pt.y = 1 }
+                            }
+                            _runRens[k].resizeSSAA(pt.x, pt.y)
+                            // ★ 更新逻辑尺寸（背景填充 + Tooltip 夹紧依赖此值）
+                            _runW[k] = pt.x; _runH[k] = pt.y
+                            // 驱动根布局控件跟随窗口大小（带偏移）
+                            var rootWid = _runRoots[k]
+                            rootWid?.set_pos(_runRootX[k], _runRootY[k])
+                            rootWid?.set_size(_float(pt.x) - _runRootX[k], _float(pt.y) - _runRootY[k])
+                            // ★ 自动同步 MenuBar 尺寸到满宽（此前示例需手动 _updateMenuBar）
+                            float _tbH2 = _findTitleBarHeight(_runWidgets[k])
+                            var menus = _runMenus[k]
+                            for menus.len() to m {
+                                MenuBar bar = menus[m]
+                                bar.set_pos(0, _tbH2)
+                                bar.set_size(_float(pt.x), bar.get_h())
+                                bar.setWindowSize(pt.x, pt.y)
+                            }
+                            // ★ 自动同步窗口尺寸到 Table/TreeView/Splitter（供内部右键菜单边界夹紧）
+                            var widgets = _runWidgets[k]
+                            for widgets.len() to w {
+                                lay.passWindowResize(widgets[w], _runHnds[k], pt.x, pt.y)   // 类型表见 sdl_layout ✓
+                            }
+                            // 根控件也要收 resize（根可能是 Splitter ⇒ 不在 `_widgets` 顶层 ✓；类型判断见 sdl_layout ✓）
+                            var rootWid2 = _runRoots[k]
+                            if rootWid2 != null { lay.passWindowResize(rootWid2, _runHnds[k], pt.x, pt.y) }
+                            pt.free()
+                            break
+                        }
+                    }
+                }
+                // 获取队列中下一个事件（或恢复合并期间暂存的非 motion 事件）
+                if _hasDeferred {
+                    ev.restoreRaw(_deferredBuf)
+                    ev.has = true
+                    _hasDeferred = false
+                } else {
+                    ev.poll()
+                }
+            }
+            // 缓冲常驻（见上面的 `_evBufA/_evBufB`），这里不再 free ✓
+            int _profCur0 = core.getPerfCounter()
+            if _trOn { _trEvUs = _trEvUs + _profAdd(_profEv0) }   // [诊断] 本帧事件轮询+派发耗时
+            core.applyFrameCursor()    // 帧末：按本帧各控件的请求统一设置一次光标（避免互相覆盖）
+            int _profCursorTmp = _profAdd(_profCur0)
+            if _runWids.len() == 0 {
+                ev.uninit()
+                if _windowCount <= 0 { core.quit() }
+                _runLoopActive = false
+                return true          // 窗口全关，循环结束 ✓
+            }
+            // 驱动所有定时器（在事件轮询外，确保 idle 期间也能触发定时器与自动重绘）
+            int _profTmr0 = core.getPerfCounter()
+            timer.tickAllTimers()
+            int _profTimerTmp = _profAdd(_profTmr0)
+            if _trOn { _trTimerUs = _trTimerUs + _profTimerTmp }   // [诊断] 定时器回调（含频谱 FFT）每秒总耗时
+            // ★ 程序化退出请求（requestExit()：托盘菜单/定时器等非 onEvent 上下文发起）：
+            //   与 SDL_QUIT 事件同款收尾（控件 dispose → 渲染器/窗口销毁 → 事件反初始化）
+            if _exitRequested {
+                _exitRequested = false
+                for _runWids.len() to _qi {
+                    _destroyEntry(_qi)
+                }
+                // 清空注册表：窗口都已销毁 ⇒ 不能留下失效句柄（run() 返回后应用可能再次 run() ✓）
+                _runWids = []; _runHnds = []; _runRens = []; _runEvts = []; _runRends = []
+                _runWidgets = []; _runWidgetZ = []; _runMenus = []; _runCtxBar = []; _runCtxIdx = []
+                _runRoots = []; _runRootX = []; _runRootY = []; _runW = []; _runH = []
+                _runDialogHidden = []; _runTransparent = []; _runOverlays = []
+                _runVOn = []; _runVParent = []; _runVTexD = []          // ★ 虚拟子窗口状态
+                _runVX = []; _runVY = []; _runVS = []; _runVDrawn = []   //（与 _runWids 同生共死 ✓）
+                _runDens = []                                              // ★ 密度表（同上 ✓）
+                _runShortcuts = []; _runShortcutGuards = []
+                _winGap = []; _lastDrawAt = []     // ★ 窗口级动画限速表（2026-11-18）
+                // 浮层/点外部状态也归零（否则下次 run() 会带着上一次窗口的矩形 ✓）
+                _moWidS = []; _moWs = []; _moXs = []; _moYs = []; _moWws = []; _moHhs = []
+                _outWid = -1; _outCb = null; _outArmed = false; _outW = 0.0; _outH = 0.0
+                ev.uninit()
+                if _windowCount <= 0 { core.quit() }
+                _runLoopActive = false
+                return true          // 退出清理完成，循环结束 ✓
+            }
+            // 事件驱动重绘：非 motion 事件/动画请求/tooltip就绪时才渲染，空闲时跳过以降低 CPU 占用。
+            // 注意：纯鼠标移动(motion)不再触发整窗重绘——其光标为 OS 级、hover 变化由控件
+            // markFrameRedraw() 单独请求；否则每次移动都整窗清屏+重绘会偶发“闪一下”。
+            // ★ Tooltip 优化：旧方案 tipWaiting() 在等待延迟期间恒返回 true，导致每帧 60fps
+            //   全量重绘（即使画面无任何变化）。新方案仅在延迟到期时（tipRemainingMs()==0）
+            //   触发一次重绘以显示 tooltip，等待期间通过 poll 超时挂起，CPU 降至接近 0。
+            // [诊断] 本帧"事件轮询 + 派发"耗时
+            _profLoopFrames++
+            if _benchFrames > 0 {
+                _profEvUs = _profEvUs + _profAdd(_profEv0)
+                _profCursorUs = _profCursorUs + _profCursorTmp
+                _profTimerUs = _profTimerUs + _profTimerTmp
+            }
+            if _hadEvent { _needRedraw = true }
+            // ★ 2026-11-17（F4）：`_fullFrame` 决定这一帧是"所有窗口都画"还是"只画被点名的窗口"。
+            //   初值取 `_needRedraw`（之前就欠一帧的原因：首帧、渲染中 requestRedraw）⇒ 全脏；
+            //   只有 `requestRedrawWindow(wid)` 这一条**不**置全脏 —— 这正是浮窗不拖累主窗口的关键。
+            // ⚠ 初值**不能**取 `_needRedraw`：`_needRedraw` 只表示"欠一帧"，可能只是**某个窗口**
+            //   的请求（per-window）或因节流攒下来的 carry ⇒ 一律当"全脏"就把分窗收益漏回去了 ✗
+            //   真正的兜底在下面：欠一帧但**没有任何窗口被点名**时才全画（首帧 / 渲染中又被请求）✓
+            bool _fullFrame = false
+            // ★ 2026-11-29：从托盘打开、主窗口当时隐藏的情形 —— 等它可见再补拥有者关系
+            _modalParentCatchUp()
+            // ★ 2026-11-17：事件触发的重绘**按事件所属窗口**归属（不再一律全脏）。
+            //   · 有归属（`_hadEventWid > 0`）⇒ 只脏那个窗口；
+            //   · 无归属（SDL 全局事件 / `windowID()==0`）或 `LENO_GLOBAL_MARK=1` ⇒ 全脏（保守 / 逃生阀）。
+            if _hadEvent {
+                if _hadEventWid > 0 and not core.globalMarkForced() {
+                    core.requestRedrawWindow(_hadEventWid)
+                } else {
+                    _fullFrame = true
+                }
+            }
+            // ⚠ 这里**只查看、不消费**：消费放到"确认真要出帧"之后（见下面的渲染分支）——
+            //   提前 consume 会被帧率节流吞掉（标志清了、帧没画 ⇒ 那次重绘永久丢失 ✗ 实测踩到）
+            if _pendingFull or core.hasGlobalRedraw() { _needRedraw = true; _fullFrame = true }
+            if core.hasWindowRedraw() { _needRedraw = true }
+            if tip.tipRemainingMs() == 0 { _needRedraw = true; _fullFrame = true }
+            // ★ Toast 动画期（淡入/淡出）必须连续出帧，否则会"卡两下再出现" ✗
+            //   停留期不在这里——交给上面的 poll 超时按时刻唤醒 ✓
+            if tst.toastAnimating() { _needRedraw = true; _fullFrame = true }
+            if _sizeSyncRemaining > 0 { _fullFrame = true }
+            // 兜底：欠一帧，但**没有任何窗口被点名**（首帧 / 渲染过程中又请求 / 节流攒下的 carry）
+            //   ⇒ 全画一次。否则"只画被点名的窗口"会把首帧和这类请求整个漏掉 ✗
+            if _needRedraw and not _fullFrame and not core.hasWindowRedraw() {
+                _fullFrame = true
+            }
+            // ★ 2026-11-27：空闲让出 CPU。
+            //   主循环是 `while true { poll; render }` 的**非阻塞轮询**，没有任何休眠 ——
+            //   窗口静止时事件队列永远为空、`_needRedraw` 为假，循环却全速转。
+            //   实测：空窗口（无定时器、无控件、只 clear）跑 12 秒吃掉 66% 单核。
+            //   这里只在"既没事件、也没任何窗口要求重绘"时睡 1ms；
+            //   有事件 / 有重绘请求 / 定时器到点（都会置 _needRedraw）⇒ 不睡，帧率不受影响。
+            if not _needRedraw and not _hadEvent { core.delay(4) }
+            // ★ 2026-11-21：后台时**不出帧**（Android surface 已销毁）。
+            //   `_needRedraw` 保留不清 ⇒ 回前台那一拍自然会画（不必额外再置一次 ✓）
+            if _needRedraw and not _backgrounded {
+                int now = core.getTicks()
+                // ★ 输入类事件（滚轮/点击/键盘/resize）**不等节流**，立刻出一帧：
+                //   节流本来是为了压制动画/motion 的 CPU 占用，但把它套在用户输入上，
+                //   就会让滚动/点击"攒着一起动"✗ ⇒ 输入路径放行，其余照旧 ✓
+                if _trOn and not _inputEvent and now - _lastRenderTicks < _throttleMs { _trSkip = _trSkip + 1 }
+                if _inputEvent or now - _lastRenderTicks >= _throttleMs {   // 节流：距上次渲染不足节流间隔则跳过
+                    _lastRenderTicks = now
+                    _needRedraw = false   // 清除标记；动画控件在 render 时可调用 requestRedraw() 请求下一帧
+                    // ★ 2026-11-17：**确认真要出这一帧了**才消费"全脏"标志 ——
+                    //   全脏帧把两个窗口都画了，窗口级标记也随之作废（见 clearWindowRedraws 的注释 ✓）
+                    if _fullFrame {
+                        _pendingFull = false
+                        core.consumeRedrawRequest()
+                        core.clearWindowRedraws()
+                    }
+                    // ★ 安全网尺寸同步：SDL_SyncWindow 已在 registerOnly 中阻塞等待 OS 完成最大化，
+                    //   正常情况下首帧 getSize() 已返回正确尺寸。此多帧检查仅作为极端时序下的
+                    //   兜底（如某些 Windows 版本 SyncWindow 返回后仍有微小延迟），检测到变化
+                    //   立即重建 SSAA 纹理并同步根布局。未变化时仅多一次 SDL_GetWindowSize 调用。
+                    if _sizeSyncRemaining > 0 {
+                        _sizeSyncRemaining--
+                        for _runWids.len() to fi {
+                            if _virtOn(fi) { continue }   // 同上：虚拟子窗口尺寸与父窗口无关 ✓
+                            SDL_Point fpt = SDL_Point.malloc()
+                            _lib.SDL_GetWindowSize(_runHnds[fi], &fpt.x, &fpt.y)
+                            // ★ 密度：物理像素 → 逻辑像素（与上面两处同规则 ✓）
+                            float _ds3 = if fi < _runDens.len() then _runDens[fi] else 1.0
+                            if _ds3 > 1.0 {
+                                fpt.x = maths.roundi(_float(fpt.x) / _ds3)
+                                fpt.y = maths.roundi(_float(fpt.y) / _ds3)
+                                if fpt.x < 1 { fpt.x = 1 }
+                                if fpt.y < 1 { fpt.y = 1 }
+                            }
+                            if fpt.x != _runW[fi] or fpt.y != _runH[fi] {
+                                _runRens[fi].resizeSSAA(fpt.x, fpt.y)
+                                _runW[fi] = fpt.x; _runH[fi] = fpt.y
+                                var fRoot = _runRoots[fi]
+                                fRoot?.set_pos(_runRootX[fi], _runRootY[fi])
+                                fRoot?.set_size(_float(fpt.x) - _runRootX[fi], _float(fpt.y) - _runRootY[fi])
+                                var fMenus = _runMenus[fi]
+                                float _tbH3 = _findTitleBarHeight(_runWidgets[fi])
+                                for fMenus.len() to fmi {
+                                    MenuBar fbar = fMenus[fmi]
+                                    fbar.set_pos(0, _tbH3)
+                                    fbar.set_size(_float(fpt.x), fbar.get_h())
+                                    fbar.setWindowSize(fpt.x, fpt.y)
+                                }
+                                var fWidgets = _runWidgets[fi]
+                                for fWidgets.len() to fwi {
+                                    lay.passWindowResize(fWidgets[fwi], _runHnds[fi], fpt.x, fpt.y)   // 类型表见 sdl_layout ✓
+                                }
+                                var frw = fRoot
+                                if frw != null { lay.passWindowResize(frw, _runHnds[fi], fpt.x, fpt.y) }   // 类型判断见 sdl_layout ✓
+                            }
+                            fpt.free()
+                        }
+                    }
+                    int _gapWaitMs = 0
+                    for _runWids.len() to i {
+                    // ★ 2026-11-21：虚拟子窗口**不自己出帧** —— 它没有窗口可 present，
+                    //   由父窗口那一帧在 `_renderVirtChildren` 里合成（顺序也要靠这个保证 ✓）
+                    if _virtOn(i) { continue }
+                    // ★ 2026-11-17（F4）：这一帧只有"某个窗口欠一帧"时，其余窗口**整个跳过**
+                    //   （不清屏、不 relayout、不 present）—— 浮窗的 20fps 不再拖着主窗口重绘。
+                    //   `_fullFrame` 为真时照旧全画：事件、全局 requestRedraw、toast/tooltip、
+                    //   尺寸同步这些路径都可能是"任何窗口都受影响"的 ✓
+                    if not _fullFrame {
+                        // ★ 2026-11-21：**虚拟子窗口欠帧 ⇒ 父窗口这一帧也要画**
+                        //   （子窗口没有自己的 present；它只在父窗口的帧里合成 ⇒ 不把欠帧传上来
+                        //     就会出现"弹窗内部该刷新但画面不动"✗）
+                        bool _virtDirty = false
+                        for _runWids.len() to cj {
+                            if _virtOn(cj) and _virtParentOf(cj) == _runWids[i]
+                                and core.hasWindowRedrawFor(_runWids[cj]) { _virtDirty = true }
+                        }
+                        // ★ 2026-11-18：先**看**请求、再判窗口级最小间隔、真画了才消费 ✓
+                        //   （原来直接 takeWindowRedraw ⇒ 被节流挡下时请求已经没了，整页 60fps）
+                        if not core.hasWindowRedrawFor(_runWids[i]) and not _virtDirty { continue }
+                        while _winGap.len() <= i { _winGap.add(0) }
+                        while _lastDrawAt.len() <= i { _lastDrawAt.add(0) }
+                        int _gapMs = _winGap[i]
+                        // 用户输入（点击/滚轮/键盘）**不受窗口级限速约束**：拖动/滚动要跟手 ✓
+                        // 基准模式也绕过：`LENO_SDL_FRAMES` 要做**确定性**的每帧渲染，被限速会失真 ✓
+                        if _inputEvent or _benchFrames > 0 { _gapMs = 0 }
+                        if _gapMs > 0 {
+                            int _waitMs = _gapMs - (core.getTicks() - _lastDrawAt[i])
+                            if _waitMs > 0 {
+                                if _trOn { _trGapSkip = _trGapSkip + 1 }
+                                // 还没到点：请求保留、下一轮再看；把"还要等多久"记下来统一补睡
+                                if _waitMs > _gapWaitMs { _gapWaitMs = _waitMs }
+                                continue
+                            }
+                        }
+                        core.dropWindowRedraw(_runWids[i])
+                    }
+                    if _skipRender { continue }
+                    // 每帧清屏：用 fillRect 打满整个窗口代替 SDL_RenderClear
+                    // SDL_RenderClear 在 Win/D3D 后端可能不走 back buffer 缓冲，导致短暂黑闪
+                    // 透明窗口跳过背景填充，保留 alpha=0 区域透明
+                    // 使用主题背景色而非硬编码黑色，消除首帧黑闪
+                    var ren = _runRens[i]
+                    // [诊断] LENO_FRAME_TRACE：本窗口这一帧的起点（关闭时取 0，不算）
+                    int _tW0 = if _trOn then core.getPerfCounter() else 0
+                    // ★ SSAA：每帧渲染前重新设置渲染目标到离屏高分辨率纹理 + 缩放
+                    // present() 每帧执行后会重置渲染目标为窗口、缩放为 1.0，
+                    // 必须在此切回 SSAA 纹理，否则后续 fillRect/控件绘制全部直接画到窗口、SSAA 失效
+                    int _profB0 = core.getPerfCounter()
+                    ren.beginFrame()
+                    core.setFrameGap(0)      // ★ 每次渲染前重置：本帧没人调 setFrameGap ⇒ 该窗口恢复不限速
+                    if not _runTransparent[i] {
+                        Theme th = theme.getTheme()
+                        ren.setColor(th.bg)
+                        ren.fillRect(0, 0, _float(_runW[i]), _float(_runH[i]))
+                    }
+                    if _benchFrames > 0 { _profBeginUs = _profBeginUs + _profAdd(_profB0) }
+                    int _profC0 = core.getPerfCounter()
+                    try {
+                        _runRends[i](_runRens[i])
+                    } catch e {
+                        print("[错误] 渲染异常: " + e)
+                        // 异常导致事件循环中断，手动执行清理（与 isQuit 路径一致）
+                        for _runWids.len() to j {
+                            _destroyEntry(j)
+                        }
+                        ev.uninit()
+                        if _windowCount <= 0 { core.quit() }
+                        _runLoopActive = false
+                        return true          // 全部窗口销毁，循环结束 ✓
+                    }
+                    // [诊断] 应用自己的 render 回调（背景/自绘叠加层）耗时
+                    if _benchFrames > 0 {
+                        _profCbUs = _profCbUs + _int(_float(core.getPerfCounter() - _profC0) * 1000000.0
+                                                     / _float(core.getPerfFrequency()))
+                    }
+                    // [诊断] 本窗口"控件树绘制"耗时（present 之前那段）；基准模式下打印均值
+                    int _profT0 = core.getPerfCounter()
+                    // 控件树 + 弹层 + toast/tip/叠加层（★ 2026-11-21 抽成方法：虚拟子窗口复用同一套）
+                    _drawTree(i, ren, widgetOpac)
+                    // ★ 2026-11-18：收集本帧控件声明的"最小出帧间隔"（见 sdl_core.setFrameGap）
+                    //   放在这里（控件都画完）⇒ 下一帧就用它给这个窗口限速 ✓
+                    while _winGap.len() <= i { _winGap.add(0) }
+                    _winGap[i] = core.frameGap()
+                    // [诊断] present 之前的"控件树绘制"耗时（含 toast/tooltip/叠加层）
+                    //   只在基准模式累计 ⇒ 正常跑图零开销（两个整数加法都不做 ✓）
+                    if _benchFrames > 0 {
+                        _profDrawUs = _profDrawUs + _int(_float(core.getPerfCounter() - _profT0) * 1000000.0
+                                                         / _float(core.getPerfFrequency()))
+                        _profDrawFrames++
+                    }
+                    if _trOn {
+                        int _du = _int(_float(core.getPerfCounter() - _profT0) * 1000000.0
+                                       / _float(core.getPerfFrequency()))
+                        _trDrawUs = _trDrawUs + _du
+                        if _du > _trDrawMax { _trDrawMax = _du }
+                    }
+                    int _profP0 = core.getPerfCounter()
+                    _runRens[i].present()
+                    if _benchFrames > 0 {
+                        _profPresentUs = _profPresentUs + _int(_float(core.getPerfCounter() - _profP0) * 1000000.0
+                                                               / _float(core.getPerfFrequency()))
+                    }
+                    if _trOn {
+                        _trPresUs = _trPresUs + _int(_float(core.getPerfCounter() - _profP0) * 1000000.0
+                                                     / _float(core.getPerfFrequency()))
+                    }
+                    _frameTotal = _frameTotal + 1      // ★ 诊断：累计渲染帧数（供 frameTotal() 查）
+                    while _lastDrawAt.len() <= i { _lastDrawAt.add(0) }
+                    _lastDrawAt[i] = core.getTicks()   // ★ 窗口级最小出帧间隔的起点（2026-11-18）
+                    // [诊断] LENO_FRAME_TRACE：按窗口累计帧数与单帧耗时（微秒）
+                    if _trOn {
+                        while _trN.len() <= i { _trN.add(0); _trUs.add(0) }
+                        _trN[i] = _trN[i] + 1
+                        _trUs[i] = _trUs[i] + _profAdd(_tW0)
+                        _trFrames++
+                    }
+                    // 对话框窗口：首帧渲染完后显示（避免创建时闪现默认背景）
+                    // show 后立即 raise，确保对话框在主窗口前面
+                    if _runDialogHidden[i] {
+                        _lib.SDL_ShowWindow(_runHnds[i])
+                        _lib.SDL_RaiseWindow(_runHnds[i])
+                        _runDialogHidden[i] = false
+                    }
+                }
+                    // ★★ 2026-11-18 修（这条把动画彻底掐死了）：**帧末绝对不能再 clearWindowRedraws()**。
+                    //   全脏帧的窗口级标记已经在帧首清过了（见上面的 consumeRedrawRequest +
+                    //   clearWindowRedraws）；帧末再清一次，会把**渲染过程中**新产生的请求一起抹掉 ——
+                    //   而"动画续帧"（封面自转 / 波形）恰恰就是在 render 里请求下一帧的 ✗
+                    //   实测症状：`gapCalls=5`（每秒只渲染 5 次，动画每帧都请求、每次都被清零）⇒
+                    //   唱片停转、主窗只剩 200ms 一拍；一改成帧首清，25fps 立刻恢复 ✓
+                    if _fullFrame { if _trOn { _trFull = _trFull + 1 } }
+                    // ★ 2026-11-18：有窗口被"最小出帧间隔"挡住 ⇒ 在这里补睡到它到点。
+                    //   为什么不 continue 空转：欠帧标记还在，下一轮会立刻又进来 ⇒ 上千次/秒 ✗
+                    //   封顶 16ms（≈60fps 一帧）：再长的话输入延迟会超过一帧（宁可多醒两次）
+                    if _gapWaitMs > 0 {
+                        core.delay(if _gapWaitMs > 16 then 16 else _gapWaitMs)
+                    }
+                }              // 闭合节流 if
+            }
+            // 动画控件可能在 render 中调用了 requestRedraw() → 下一轮**必须全脏**出帧
+            //   ⚠ 2026-11-17：不能只置 `_needRedraw` —— 那只表示"欠一帧"，下一轮会被
+            //     per-window 请求或帧率节流"顶掉"，全脏的意图就丢了 ⇒ 记到 `_pendingFull`，
+            //     等**真的画出全脏帧**再清（消费点见渲染分支 ✓）
+            if core.consumeRedrawRequest() { _needRedraw = true; _pendingFull = true }
+
+            // ---- [诊断] LENO_FRAME_TRACE：每秒一行（见循环前那段判读说明）----
+            if _trOn {
+                _trIters++
+                int _trNow = core.getTicks()
+                if _trNow >= _trNext {
+                    string _trS = "[FRAME] " + _str(_trNow / 1000) + "s iters=" + _str(_trIters)
+                        + " frames=" + _str(_trFrames) + " full=" + _str(_trFull)
+                    for _runWids.len() to _ti {
+                        int _tn = 0
+                        int _tu = 0
+                        if _ti < _trN.len() { _tn = _trN[_ti]; _tu = _trUs[_ti] }
+                        // 带上窗口尺寸 ⇒ 不用猜是哪个窗（主窗 1000x680 / 桌面歌词 920x96 / 对话框各异 ✓）
+                        _trS = _trS + " | w" + _str(_runWids[_ti])
+                            + "(" + _str(_runW[_ti]) + "x" + _str(_runH[_ti]) + ")"
+                            + " n=" + _str(_tn)
+                        if _tn > 0 { _trS = _trS + " " + _str(_tu / _tn) + "us/f" }
+                        if _ti < _winGap.len() { _trS = _trS + " gap=" + _str(_winGap[_ti]) }
+                    }
+                    _trS = _trS + " | timer=" + _str(_trTimerUs / 1000) + "ms ev=" + _str(_trEvUs / 1000) + "ms"
+                        + " evs=" + _str(_trEvs) + " spin=" + _str(_trSpin) + " skip=" + _str(_trSkip)
+                        + " thr=" + _str(_throttleMs) + " maxfps=" + _str(maxFPS)
+                        + " globReq=" + _str(core._dbgGlobalReqs - _trG0) + " winReq=" + _str(core._dbgWinReqs - _trW0c)
+                        + " gapSkip=" + _str(_trGapSkip) + " gapCalls=" + _str(core._dbgGapCalls - _trGC0)
+                        // 绘制 / present 的分摊（所有窗口合计，除以总帧数）—— 判断"画得重"还是"卡在呈现"
+                        + " draw=" + _str(if _trFrames > 0 then _trDrawUs / _trFrames else 0) + "us"
+                        + " drawMax=" + _str(_trDrawMax) + "us"
+                        + " pres=" + _str(if _trFrames > 0 then _trPresUs / _trFrames else 0) + "us"
+                        + "\n"
+                    _trLog = _trLog + _trS
+                    try { files.write(_trPath, _trLog) } catch e { print("[FRAME] 写 trace 失败：" + _str(e) + "\n") }
+                    print(_trS)
+                    _trN = []; _trUs = []
+                    _trIters = 0; _trFrames = 0; _trFull = 0; _trTimerUs = 0; _trEvUs = 0
+                    _trEvs = 0; _trSpin = 0; _trSkip = 0; _trGapSkip = 0
+                    _trDrawUs = 0; _trPresUs = 0; _trDrawMax = 0; _trPresMax = 0
+                    _trG0 = core._dbgGlobalReqs; _trW0c = core._dbgWinReqs; _trGC0 = core._dbgGapCalls
+                    _trNext = _trNow + 1000
+                }
+            }
+
+            // ---- 确定性 GUI 基准：跑满 _benchFrames 帧后收尾 ----
+            // 摘要里的 `sum`（批处理计数之和）是**负载一致性判据**：两次运行的 sum 相同
+            // 才说明渲染工作量相同，此时比 us_per_frame 才有意义。
+            if _benchFrames > 0 {
+                // [诊断] 整个循环体的耗时（与 us_per_frame 对照，判断"未计入"的部分在体内还是体外）
+                _profBodyUs = _profBodyUs + _profAdd(_profBody0)
+                _benchDone++
+                if _benchDone >= _benchFrames {
+                    int _bus = _int(_float(core.getPerfCounter() - _benchT0) * 1000000.0
+                                    / _float(core.getPerfFrequency()))
+                    int _bfill = renderer.getBatchFillBatched()
+                    int _bline = renderer.getBatchLineBatched()
+                    int _bout  = renderer.getBatchOutBatched()
+                    int _bsum  = _bfill + _bline + _bout
+                    print("[SDL-BENCH] frames=" + _benchDone
+                          + " total_us=" + _bus
+                          + " us_per_frame=" + _int(_float(_bus) / _float(_benchDone))
+                          + " fill=" + _bfill + " line=" + _bline + " out=" + _bout
+                          + " sum=" + _bsum
+                          // [诊断] 每帧里"控件树绘制"占多少微秒（其余 = 清屏/提交/事件/present）
+                          + " draw_us_avg=" + _int(_float(_profDrawUs) / _float(_profDrawFrames))
+                          + " present_us_avg=" + _int(_float(_profPresentUs) / _float(_profDrawFrames))
+                          + " cb_us_avg=" + _int(_float(_profCbUs) / _float(_profDrawFrames))
+                          // 每帧（非每窗口）的分段：事件轮询 / 清屏 / 定时器 / 光标
+                          + " ev_us=" + _int(_float(_profEvUs) / _float(_profLoopFrames))
+                          + " begin_us=" + _int(_float(_profBeginUs) / _float(_profDrawFrames))
+                          + " timer_us=" + _int(_float(_profTimerUs) / _float(_profLoopFrames))
+                          + " cursor_us=" + _int(_float(_profCursorUs) / _float(_profLoopFrames))
+                          + " wait_us=" + _int(_float(_profWaitUs) / _float(_profIters))
+                          + " iters=" + _profIters
+                          + " body_us=" + _int(_float(_profBodyUs) / _float(_benchDone))
+                          + "\n")
+                    // 收尾：与 isQuit 路径一致（控件 dispose → 渲染器/窗口销毁 → 事件反初始化）
+                    for _runWids.len() to i {
+                        _destroyEntry(i)
+                    }
+                    ev.uninit()
+                    if _windowCount <= 0 { core.quit() }
+                    _runLoopActive = false
+                    return true          // 程序化退出（requestExit / 托盘菜单等），循环结束 ✓
+                }
+            }
+        }
+    }
+
+    // 布局调试：打印本窗口的布局树（根布局 + 注册的控件），见文件末尾 _dWalk 的说明 ✓
+    func dumpLayout() {
+        print("[layout] ===== dump =====  窗口 " + _str(_w) + "x" + _str(_h)
+              + "  控件数=" + _str(widgets.len()) + "\n")
+        if root != null { _dWalk(root, 0, "", -1.0, -1.0) }
+        for widgets.len() to i { _dWalk(widgets[i], 0, "", -1.0, -1.0) }
+        print("[layout] ================\n")
+    }
+}
+
+// ==================== 布局调试：dumpLayout ====================
+// 为什么需要它 ✓：布局"没铺开 / 位置不对"时，此前只能**截图扫像素反推** ✗（排障主力，慢且绕 ✗）。
+//   dump 直接给出每个容器的计算尺寸 + 每个子项的 flex 参数 + 剩余空间 ✓ ⇒ 一眼看出根因 ✓：
+//     · `free > 0` 但子项 `grow = 0` ⇒ 它不会跟着变大 ✗（最常见的一种"没铺开" ✓）
+//     · `basis` 被显式写死 ⇒ 窗口变宽它也不动 ✗（`mk_card_h` 曾经就是这样 ✗）
+//     · 容器尺寸与父容器给的不匹配 ⇒ 是上层没给够空间 ✓
+//   ⚠ 纯只读：不改任何布局行为 ✓；也不给 face Widget 加方法（它只有 get_w/get_h/set_pos/set_size ✓）
+//      ⇒ 位置信息用「容器自身 @(x,y) + 子项 w×h + flex 参数」表达，子项坐标可由此推出 ✓
+//   用法：`win.dumpLayout()`（窗口树）或 `SDL3.dumpLayout(某个容器)`（任意子树 ✓）
+func _dInd(int depth): string {
+    string s = ""
+    for 0 : depth - 1 to i { s = s + "  " }
+    return s
+}
+func _dNum(float v): string { return _str(_int(v)) }
+
+// 控件类型名（本模块 import 了全部控件类型，因此能给出准确名字 ✓）
+func _dName(Widget c): string {
+    switch c {
+        case is HBox { return "HBox" }
+        case is VBox { return "VBox" }
+        case is AnchorBox { return "AnchorBox" }
+        case is ScrollView { return "ScrollView" }
+        case is Panel { return "Panel" }
+        case is TabControl { return "TabControl" }
+        case is GroupBox { return "GroupBox" }
+        case is Splitter { return "Splitter" }
+        case is SpinBox { return "SpinBox" }
+        case is Button { return "Button" }
+        case is Label { return "Label" }
+        case is Edit { return "Edit" }
+        case is Table { return "Table" }
+        case is TreeView { return "TreeView" }
+    }
+    return "Widget"
+}
+
+// 只打印「会显著影响布局」的选项，避免刷屏 ✓
+func _dOpts(Dict o): string {
+    string s = ""
+    float g = o.get("grow", 0.0)
+    if o.get("expand", false) and g <= 0.0 { g = 1.0 }
+    if g != 0.0 { s = s + " grow=" + _dNum(g) }
+    float b = o.get("basis", -1.0)
+    if b >= 0.0 { s = s + " basis=" + _dNum(b) }
+    float sh = o.get("shrink", 1.0)
+    if sh != 1.0 { s = s + " shrink=" + _dNum(sh) }
+    int al = o.get("align", 0)
+    if al != 0 { s = s + " align=" + _str(al) }
+    float l = o.get("left", -1.0); if l >= 0.0 { s = s + " left=" + _dNum(l) }
+    float t = o.get("top", -1.0); if t >= 0.0 { s = s + " top=" + _dNum(t) }
+    float r = o.get("right", -1.0); if r >= 0.0 { s = s + " right=" + _dNum(r) }
+    float bt = o.get("bottom", -1.0); if bt >= 0.0 { s = s + " bottom=" + _dNum(bt) }
+    return s
+}
+
+// 打印一行子项（HBox/VBox 的主轴可以是横或竖 ✓），并给出该容器的剩余空间诊断 ✓
+func _dRow(Array[Widget] cs, Array[Dict] opts, Array[float] natW, Array[float] natH,
+           float inner, float spacing, bool horiz, int depth) {
+    int n = cs.len()
+    if n == 0 { print(_dInd(depth + 1) + "(空容器)\n"); return }
+    float totalBasis = 0.0
+    float sumGrow = 0.0
+    for n to i {
+        Dict o = opts[i]
+        float g = o.get("grow", 0.0)
+        if o.get("expand", false) and g <= 0.0 { g = 1.0 }
+        float basis = natH[i]
+        if horiz { basis = natW[i] }
+        float b = o.get("basis", -1.0)
+        if b >= 0.0 { basis = b }
+        totalBasis = totalBasis + basis
+        sumGrow = sumGrow + g
+    }
+    float free = inner - totalBasis - spacing * (n - 1)
+    string hint = ""
+    if free > 0.5 and sumGrow == 0.0 {
+        hint = "   <== 有剩余空间但无人 grow ⇒ 全靠起始边堆着 ✗（写 grow 或 justify ✓）"
+    }
+    print(_dInd(depth + 1) + "inner=" + _dNum(inner) + "  basis合计=" + _dNum(totalBasis)
+          + "  free=" + _dNum(free) + "  sumGrow=" + _str(_int(sumGrow)) + hint + "\n")
+    for n to i {
+        Dict o = opts[i]
+        float g = o.get("grow", 0.0)
+        if o.get("expand", false) and g <= 0.0 { g = 1.0 }
+        string warn = ""
+        if free > 0.5 and g <= 0.0 { warn = "   <== free 未被吸收（grow=0 ⇒ 不随空间变化 ✗）" }
+        _dWalk(cs[i], depth + 2, _dOpts(o) + warn, natW[i], natH[i])
+    }
+}
+
+// 递归打印一个控件；`optStr` 为父容器记录给它的 flex 选项（根为空 ✓）
+// 参数改成 `Widget?`：调用方常从**字段**里取子控件（`root`、`c._content`），
+// 而字段的判断**不会**收窄类型 ⇒ 声明成非可空只会让 12 处 null 静默流进来 ✗。
+// 这里统一在入口判空返回，调用方的判空保留着也无害 ✓。
+func _dWalk(Widget? c, int depth, string optStr, float natW, float natH) {
+    if c == null { return }
+    string natS = ""
+    if natW >= 0.0 { natS = "  nat=" + _dNum(natW) + "x" + _dNum(natH) }
+    print(_dInd(depth) + _dName(c) + "  " + _dNum(c.get_w()) + "x" + _dNum(c.get_h()) + natS + optStr + "\n")
+    switch c {
+        case is HBox {
+            print(_dInd(depth + 1) + "@(" + _dNum(c.x) + "," + _dNum(c.y) + ")  pad="
+                  + _dNum(c.padX) + "," + _dNum(c.padY) + "  spacing=" + _dNum(c.spacing) + "\n")
+            _dRow(c._c, c._opt, c._natW, c._natH, c.w - 2.0 * c.padX, c.spacing, true, depth)
+        }
+        case is VBox {
+            print(_dInd(depth + 1) + "@(" + _dNum(c.x) + "," + _dNum(c.y) + ")  pad="
+                  + _dNum(c.padX) + "," + _dNum(c.padY) + "  spacing=" + _dNum(c.spacing) + "\n")
+            _dRow(c._c, c._opt, c._natW, c._natH, c.h - 2.0 * c.padY, c.spacing, false, depth)
+        }
+        case is AnchorBox {
+            print(_dInd(depth + 1) + "@(" + _dNum(c.x) + "," + _dNum(c.y) + ")  anchor\n")
+            for c._c.len() to i {
+                _dWalk(c._c[i], depth + 2, _dOpts(c._opt[i]), c._natW[i], c._natH[i])
+            }
+        }
+        case is ScrollView {
+            print(_dInd(depth + 1) + "@(" + _dNum(c.x) + "," + _dNum(c.y) + ")  内容="
+                  + _dNum(c._contentW) + "x" + _dNum(c._contentH) + "\n")
+            if c._content != null { _dWalk(c._content, depth + 1, "", -1.0, -1.0) }
+        }
+        case is TabControl {
+            print(_dInd(depth + 1) + "@(" + _dNum(c.x) + "," + _dNum(c.y) + ")  页="
+                  + _str(c._active) + "/" + _str(c._tabs.len()) + "\n")
+            if c._active >= 0 and c._active < c._pageLayouts.len() {
+                if c._hasLayout[c._active] {
+                    _dWalk(c._pageLayouts[c._active] as Widget, depth + 1, "", -1.0, -1.0)
+                }
+            }
+        }
+    }
+}
+
+export func dumpLayout(Widget c) {
+    print("[layout] ===== dump =====\n")
+    _dWalk(c, 0, "", -1.0, -1.0)
+    print("[layout] ================\n")
+}
+
+// 创建窗口实例，opts: {title, w, h, flags}
+export func createWindow(Dict opts): Window {
+    Window win = new Window(); win.init(opts); return win
+}
+
+// ★ 2026-11-21：创建**虚拟子窗口**（不向 OS 申请窗口；画进离屏纹理，由父窗口合成）
+//   opts 与 createWindow 相同（title/w/h 只作记录），额外要求**主窗口已经注册**（registerOnly/run 之后）。
+export func createVirtualWindow(Dict opts): Window {
+    Window win = new Window()
+    win.virt = true
+    win.init(opts)
+    return win
+}
+
+
+

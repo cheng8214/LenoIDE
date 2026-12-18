@@ -1,0 +1,11 @@
+[package]
+name = "LenoFS"
+version = "0.2.0"
+description = "Leno filesystem extras: rmtree / copytree / copy / watch (pure Leno; watch uses ffi on Windows)"
+authors = ""
+license = "Apache-2.0"
+
+[modules]
+root = "lib"
+
+# 纯 Leno，无原生库

@@ -1,0 +1,79 @@
+// Compress.leno -- LenoCompress 门面（纯 Leno，零原生依赖）
+//
+// 现状：**压缩与解压都可用**，外加 CRC32 / Adler-32。
+//   · 写：`deflateRaw` / `deflateLevel` / `gzip` / `zlib`
+//         实现是 **fixed Huffman（BTYPE=01）+ LZ77**（窗口 32KB、匹配 3–258），
+//         单 BFINAL 块。实测 2000 个 'A' ⇒ gzip 34 字节。
+//   · 读：`inflateRaw` / `inflateZlib` / `gunzip`（解码端 **fixed / dynamic 都支持**，
+//         能读 python zlib / 7z / Excel 压出来的流）；坏输入返回 `Result` 的 PARSE，不崩。
+//   · LenoZip 写条目**默认 method 8（deflate）**；`encode(entries, false)` 才用 stored。
+//
+// ⚠ 2026-11-09 更正：本文件头原先写着"下一步：DEFLATE 压缩""LenoZip 用 stored"，
+//   那是**压缩端做完之前**的状态，一直没跟着更新 —— 实测两者都已可用。
+//
+// ★ 2026-11-09（P2 契约收敛）：解压三件从 `GzipResult{ok,data,error,...}` 改成
+//   `Result[Inflated]` —— 失败统一 `ErrCode.PARSE` + 可读 msg，成功给 `Inflated{data,inBytes,outBytes}`。
+//
+// 用法：
+//   import "Compress" as z
+//   import "Result" as res
+//   use res.Result
+//   use z.Inflated
+//   Result[Inflated] r = z.gunzip(bytes)
+//   if r.isErr() { print(r.errText()) } else { print(_str(r.val.outBytes) + " 字节") }
+//   int c = z.crc32("123456789")   // 3421780262
+import "compress_inflate.leno" as inf
+import "compress_crc.leno" as crc
+import "Zlib" as nz
+import strings
+import "Result" as res
+use res.Result
+use inf.Inflated
+
+// 解压优先走原生库（zlib 1.3.1，快）；**失败时**用纯 Leno 解码器复跑一次拿分类错误。
+//   ★ 2026-12-04（修复）：2026-12-03 改成"一律原生、不保留回退"后，原生 zlib 失败只抛一句
+//     笼统的"数据损坏或 wbits 不对" ⇒ 丢失了"魔数 / 压缩方法 / 保留位 / ISIZE / LEN-NLEN"
+//     这些可读原因（LenoWeb 的 test_gzip ⑦ 就断它们）。纯 Leno 版按 RFC 逐项校验、文案齐全，
+//     故把它作为**错误诊断**回退：原生成功照旧走原生；只有原生失败才复跑，正常大文件不受影响。
+func _inflateNative(string raw, int wbits): Result[Inflated] {
+    try {
+        var d = _str(nz.decompress(raw, wbits, 0))
+        return inf.okInflated(d, raw.byte_len(), d.byte_len())
+    } catch e {
+        if (wbits == 31) { return inf.gunzip(raw) }
+        if (wbits == 15) { return inf.inflateZlib(raw) }
+        return inf.inflateRaw(raw)
+    }
+}
+
+// gzip（RFC1952）：头 + DEFLATE + trailer（ISIZE 校验）
+export func gunzip(string raw): Result[Inflated] { return _inflateNative(raw, 31) }
+
+// zlib（RFC1950）
+export func inflateZlib(string raw): Result[Inflated] { return _inflateNative(raw, 15) }
+
+// 裸 DEFLATE 流（RFC1951）
+export func inflateRaw(string raw): Result[Inflated] { return _inflateNative(raw, -15) }
+
+// 魔数判断
+export func isGzip(string raw): bool { return inf.isGzip(raw) }
+
+// RFC1951 码表自检（返回空串表示正常）
+export func rfcTableCheck(): string { return inf.rfcTableCheck() }
+
+// ==================== 压缩 ====================
+// 裸 DEFLATE（zip 条目/XLSX 用）：原生 zlib
+export func deflateRaw(string s): string { return _str(nz.deflateRaw(s, 6)) }
+export func deflateLevel(string s, int level): string { return _str(nz.deflateRaw(s, level)) }
+
+// gzip（RFC1952）：头 + DEFLATE + CRC32/ISIZE
+export func gzip(string s): string { return _str(nz.gzip(s, 6)) }
+
+// zlib（RFC1950）：头 + DEFLATE + adler32
+export func zlib(string s): string { return _str(nz.zlibWrap(s, 6)) }
+
+// ==================== 校验和 ====================
+export func crc32(string s): int { return _int(nz.crc32(s, 0)) }
+export func crc32Bytes(Array[int] bs): int { return _int(nz.crc32(strings.from_bytes(bs), 0)) }
+export func crcTableEntry(int i): int { return crc.table_entry(i) }
+export func adler32(string s): int { return crc.adler32(s) }

@@ -1,0 +1,1397 @@
+// sdl_treeview.leno — 树视图控件（层级节点、展开/折叠、单选/多选、可选复选框、右键节点菜单）
+// 通过 win.addTreeView({...}) 创建。
+//   items: Array[Dict]，每个节点 {text, children:[...], expanded, checked, checkable,
+//                                has_children(懒加载标记), data, id(可选)}
+//   on_change(func(Array[int]))  : 选择变化时回调，收到选中节点 id 数组
+//   on_context(func(int,float,float)) : 右键节点回调（节点 id, 鼠标 x, y）
+//   on_toggle(func(int,bool))    : 节点展开/折叠时回调（节点 id, 是否展开）
+//   on_check(func(int,bool))     : 节点勾选状态变化时回调（节点 id, 是否勾选）
+//   右键菜单：opts.context_menu = true 启用内置 MenuBar，之后用
+//             tv.get_context_menu().addContextItem(tv.get_context_handle(), {...}) 添加项，
+//             tv.get_context_menu().on_select(func(s,id){...}) 处理选择。
+//
+// 数据模型：嵌套 Array[TreeViewNode] 树（_roots）为唯一数据源；节点字段（含 image）即唯一真相。
+// 渲染/命中用的拍平视图（_flatIds/_flatText/...）只是一层"渲染缓存"——基础类型按下标访问安全、
+// 且可避免每帧重建数组（鼠标移动高频重绘抖动的主因）。
+// ★ Leno 结构体语义已验证（见 lang_struct_semantics_test.leno）：
+//   赋值/传参/返回/数组下标读取全部为引用传递（不拷贝），
+//   list[i].children / list[i].image 等变量下标访问可靠，
+//   循环变量下标读取同样可靠。.copy() 方法做显式深拷贝。
+import maths
+import strings
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_font.leno" as fnt; use fnt.Font
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_core.leno" as core; use core.SystemCursor; use core.SDL_Rect; use core.sdl3
+import "sdl_widget.leno" as wgt; use wgt.(Widget, Tickable, HitTest, KeyNav, Visible)
+import "sdl_scrollphys.leno" as sph; use sph.ScrollPhys   // 物理滚动内核（与 ScrollView/Table 共用 ✓）
+import "sdl_animator.leno" as ani; use ani.Tween         // 悬停行渐变 ✓
+import "sdl_tooltip.leno" as tip
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+use theme.Color
+import "sdl_menu.leno" as menu; use menu.MenuBar
+import "sdl_edit.leno" as edt; use edt.Edit   // 行内编辑（重命名 / 新建命名）—— 照 Table 的 _edit 模式
+import "sdl_image.leno" as img
+import "Containers" as ct          // 图标纹理缓存用 ct.ClockLRU（O(1) 命中 + 容量封顶 + 淘汰即销毁）
+
+// 图标纹理淘汰回调（给 ct.ClockLRU 的 on_evict 用）—— 同 sdl_menu / sdl_popmenu 的做法
+func treeTexEvict(string path, Ptr[u8] t) {
+    if t != null { core.lib().SDL_DestroyTexture(t) }
+}
+
+// 节点结构：children 递归构成树；_parent/_depth 为拍平遍历与连接线提供便利
+
+export struct TreeViewNode {
+    int id = -1
+    string text = ""
+    string image = ""    // 节点图标路径（空 = 无图）；作为唯一数据源
+string imageExpanded = ""  // 展开状态图标（空 = 用 image）
+    int imageMode = -1   // 图标内容模式：-1=用全局 _imgMode；0=aspectFit 1=stretch 2=aspectFill
+    // ★ 2026-12-06：**行尾尾注**（右对齐的灰色小字）—— 问题面板的「36」「行 6, 列 13」就是它。
+    //   为什么不在 text 里拼：拼进去会跟着标题一起居中/被裁，而且计数变化会把标题宽度也带抖 ✓
+    //   ⚠ **默认关闭**：空串 = 不画、不占宽（老应用零变化）
+    string badge = ""
+    // ★ 2026-12-06：**节点级 tooltip**（空 = 用控件级 `tip` 选项；默认关闭 ⇒ 老行为不变）
+    //   问题面板要在悬停某一条时显示完整文件路径 + 行列 ✓
+    //   ⚠ 字段名不能叫 `tip`：本文件 `import "sdl_tooltip.leno" as tip` ⇒ 同名字段会遮蔽模块别名
+    //     （编译器直接报「既是模块别名又是字段」），Dictionary 键仍叫 `tip`（键只是字符串，不受遮蔽影响）
+    string hint = ""
+    Array[TreeViewNode] children = []
+    bool expanded = false
+    bool hasChildren = false
+    bool checkable = false
+    bool checked = false
+    Dict data = {}
+    int _depth = 0
+    int _parent = -1
+}
+
+export struct TreeView impl Widget, HitTest, KeyNav, Themeable, Tickable, Visible {
+    float x = 0.0, y = 0.0, w = 200.0, h = 200.0
+    pri int nextId = 1
+    // ===== 规范状态：嵌套树（唯一数据源）=====
+    pri Array[TreeViewNode] roots = []
+    // ===== 当前可见行的拍平视图（基础类型并行数组，渲染/命中复用）=====
+    // 这层是"渲染缓存"而非数据来源：基础类型按下标访问安全、且可只在结构变更时重建，
+    // 避免每帧重建数组导致高频重绘抖动/闪烁。源数据始终存于 _roots 树（节点 image 等字段）。
+    pri Array[int] flatIds = []
+    pri Array[string] flatText = []
+    pri Array[int] flatParent = []     // 每行直接父节点 id（-1=根）
+    pri Array[int] flatDepth = []
+    pri Array[bool] flatHas = []
+    pri Array[bool] flatCheck = []
+    pri Array[bool] flatOn = []
+    pri Array[bool] flatExpanded = []
+    pri Array[string] flatImage = []      // 每行图片路径（渲染缓存，源在节点 image 字段）
+    pri Array[int] flatImgMode = []       // 每行图片内容模式（节点 imageMode，<0 时回退全局 _imgMode）
+    pri Array[string] flatBadge = []      // 每行行尾尾注（右对齐小字，源在节点 badge 字段）
+    pri Array[string] flatHint = []       // 每行悬停提示（源在节点 hint 字段；空 = 用控件级 _tip）
+    pri Color badgeColor = #8A93A5FF      // 行尾尾注颜色
+    pri Array[bool] flatSel = []          // 每行是否选中（拍平时从 _sel/_sel2 生成，render 中 O(1) 读取）
+    pri bool flatDirty = true      // 拍平视图是否过期：结构/选中变更后置位，render 时按需重建，避免每帧重建数组
+
+    // 节点图标（image）绘制参数
+    float _imgSize = 0.0      // 图标边长（0 = 自动：取 _rowH - 8）
+    pri float imgGap = 4.0       // 图标与文字间距
+    pri int   imgMode = 0        // 内容模式：0=aspectFit(保持比例) 1=stretch(拉伸) 2=aspectFill(覆盖裁剪)
+    // 纹理缓存（path -> tex）：跨拍平重建持久存在，避免每帧重载与纹理泄漏
+    // ★ 2026-11-24：两条平行数组 + 线性扫描 + **无上限** ⇒ ct.ClockLRU（O(1) 命中 + 容量封顶 + 淘汰即销毁）
+    pri ct.ClockLRU[Ptr[u8]]? texCache = null
+    pri int treeTexMax = 128
+    // ★ MRU 快路径：连续多行常共用同一图标（如全部是文件夹），单槽快路径连字典都不碰
+    pri string imgLastPath = ""
+    pri Ptr[u8] imgLastTex = null
+    pri float textH = 16.0         // 缓存字体行高，避免渲染时每行重复 measureString
+    pri float textInkMid = 8.5     // ★ 2026-12-16：字体视觉墨迹中心（相对行盒顶部，见 Font.inkCenterY）
+    // ★ 2026-10-15：**空态提示**（`placeholder`）—— 没有节点时居中显示一行暗色文字 ✓
+    //   为什么需要：树被清空、或还没加载数据时，控件只剩一块空底色 ⇒
+    //   使用者分不清"是空的"还是"坏了" ✓
+    //   实测来源：`应用/IDE布局/ide_4way.leno` 早就传了 `placeholder: "资源管理器"` ✗
+    //   但 TreeView 白名单里**没有这个键** ⇒ **静默无效** ✓（被选项对账 `[ui]` 抓出来 ✓）
+    pri string phText = ""
+    // ★ 2026-12-06：空态文字的**折行缓存**（面板变窄时自动换行，原来越界直接裁掉 ✗）
+    pri Array[string] phLines = []
+    pri string phWrapSrc = ""
+    pri float phWrapW = -1.0
+
+    pri float rowH = 24.0
+    float _indent = 16.0
+    pri float padX = 6.0
+    pri float scroll = 0.0
+    pri ScrollPhys phys             // ★ 2026-11-27 物理滚动：滚轮加速 + 撞界回弹（见 dispY/pump_scroll）
+    // ★ 2026-11-27：悬停行底色渐入/渐出（`hovIdA` = 正在渐变的节点 id，鼠标离开后它自己淡出）
+    pri Tween hovA
+    pri int hovIdA = -1
+    // ★ 2026-11-27：**展开动画** —— 新出现的直接子行从上方 12px 滑到位、文字同时淡入（~150ms）
+    //   ⚠ 为什么不做"高度插值"（Flutter AnimatedSize 那种）：`max_scroll()` / 命中判定 /
+    //     虚拟化的可见区间全按 `flatIds.len() * rowH` 算，插值等于让"行索引"和"屏幕 y"脱钩
+    //     ⇒ 滚动上限、`row_at()`、`startRow` 全得重写（风险远大于那点收益 ✗）
+    //   现在这套只动**绘制**：布局立即生效，子行在最后 150ms 内滑入 ✓
+    pri Tween expA
+    pri int expId = -1
+    pri int hover = -1
+    pri int sel = -1
+    pri Array[int] sel2 = []
+    int _mode = 0
+    pri bool showCheck = false
+    float _fontSize = 15.0; pri string fontPath = ""; pri int fontStyle = 0; Font? _font
+    pri Color bgColor = #262830FF
+    pri Color bdrColor = #5A5F6EFF
+    pri Color selColor = #343A46FF
+    pri Color chkColor = #46B278FF   // 勾选框填充色（独立于选中色，避免选中行上蓝框融进蓝背景）
+    pri Color hovColor = #464E5CFF
+    pri Color txtColor = #EBEBF5FF
+    pri Color arrColor = #B0B5C0FF
+    pri Color markColor = #EBEBF5FF   // 勾选标记颜色
+    pri Color sbColor = #787D8CFF
+    pri Color lineColor = #404654FF   // 连接线颜色
+    pri bool showLines = true                              // 是否显示层级连接线
+    int _cursor = SystemCursor.POINTER
+    bool enabled = true, visible = true, _loaded = false
+    string _tip = ""
+    pri bool draggingScroll = false; pri float sbDragOffset = 0.0
+    // 右键上下文菜单
+    pri bool ctxMenuEnabled = false
+    pri MenuBar? ctxMenu
+    pri int ctxHandle = -1
+    Ptr[u8]? _hwnd           // 所属窗口句柄（供内嵌右击菜单按窗口隔离绘制）
+    pri int winW = 0, winH = 0
+    pri func(Array[int]):void onChange
+    pri func(int, float, float):void onContext
+    pri func(int, bool):void onToggle
+    pri func(int, bool):void onCheck
+    // ★ 2026-12-06：**行内编辑**（重命名 / 新建项的命名）—— 照 Table 的 `_edit` 模式：
+    //   Edit 叠在被编辑的那一行上，Enter 提交 / Esc 取消 / 点编辑框外面提交；
+    //   ⚠ 不用浮层对话框：LenoIDE 的「重命名 / 新建文件」原来弹 inputbox，用户要求改成树内输入。
+    pri Edit? _edit
+    pri bool editing = false
+    pri int editId = -1                    // 正在编辑的节点 id
+    pri func(int, string):void onEditCommit
+    pri func(int):void onEditCancel
+
+    pri func ensure_font() {
+        if _font == null or not _font.ok {
+            if _font != null and _font.ok { fnt.releaseFont(_font) }
+            // ★ 2026-12-10：样式在申请时给（字形进池键），不在共享 Font 上 setStyle（否则同字号控件一起变样）
+            if fontPath != "" { _font = fnt.acquireFont(fontPath, _fontSize, fontStyle) }
+            else { _font = fnt.acquireFontAuto(_fontSize, fontStyle) }
+            if _font != null and _font.ok {
+                var[float, float](_agw, _agh) = _font.measureString("Ag")   // 字体加载时缓存行高，避免每帧渲染中调用 measureString
+                textH = _agh
+                textInkMid = _font.inkCenterY()
+                if textInkMid <= 0.0 { textInkMid = textH / 2.0 }
+            }
+        }
+    }
+
+    // ==================== 规范状态构建（嵌套树）====================
+    pri func build_node(Dict d, int parentId, int depth): TreeViewNode {
+        TreeViewNode n = new TreeViewNode()
+        n.id = nextId; nextId = nextId + 1
+        n.text = d.get("text", "")
+        n.image = d.get("image", "")
+// ★ 2026-10-13（选项命名统一）：`imageExpanded`/`imageMode` → **`image_expanded`/`image_mode`** ✓
+        //   （button / card 早就是 `image_mode` ✓）
+        //   ⚠ **旧名已放弃**（不留别名）；节点结构体上的字段名仍叫 `imageExpanded`/`imageMode`
+        //     （那是**公开字段**、不是"字典键"⇒ 不在本次统一范围内 ✓）
+        n.imageExpanded = d.get("image_expanded", "")
+        n.imageMode = d.get("image_mode", -1)
+        n.badge = d.get("badge", "")      // 键名 badge（默认空 = 不显示）
+        n.hint = d.get("tip", "")         // 键名叫 tip、字段叫 hint（见结构体注释的遮蔽说明）
+        n._parent = parentId
+        n._depth = depth
+        n.expanded = d.get("expanded", false)
+        bool hasCh = false
+        var ch = d.get("children", [])
+        if ch is Array[Dict] { if ch.len() > 0 { hasCh = true } }
+        if d.has("has_children") { hasCh = d.get("has_children", false) or hasCh }
+        n.hasChildren = hasCh
+        bool chk = false, on = false
+        if d.has("checkable") { chk = d.get("checkable", false) }
+        if d.has("checked") { chk = true; on = d.get("checked", false) }
+        n.checkable = chk
+        n.checked = on
+        n.data = d.get("data", {})
+        if ch is Array[Dict] {
+            for ch.len() to k { n.children.add(build_node(ch[k], n.id, depth + 1)) }
+        }
+        return n
+    }
+    pri func build_from_dicts(Array[Dict] ds) {
+        roots = []
+        nextId = 1
+        for ds.len() to i { roots.add(build_node(ds[i], -1, 0)) }
+    }
+
+    // 递归复制整棵子列表（创建独立快照，供 _find 等返回只读副本避免外部误改原始树）
+    pri func snap_children(Array[TreeViewNode] list): Array[TreeViewNode] {
+        Array[TreeViewNode] out = []
+        for list.len() to i {
+            TreeViewNode o = new TreeViewNode()
+            o.id = list[i].id; o.text = list[i].text; o.image = list[i].image; o.imageExpanded = list[i].imageExpanded; o.imageMode = list[i].imageMode; o.expanded = list[i].expanded
+            o.hasChildren = list[i].hasChildren; o.checkable = list[i].checkable; o.checked = list[i].checked
+            o.badge = list[i].badge; o.hint = list[i].hint
+            o._depth = list[i]._depth; o._parent = list[i]._parent; o.data = list[i].data
+            o.children = snap_children(list[i].children)
+            out.add(o)
+        }
+        return out
+    }
+    // 按 id 查找节点：返回独立快照（逐字段拷贝，避免外部修改影响原始树；Leno 返回值为引用传递，
+    // 此处手动拷贝是设计选择而非语言限制——见 lang_struct_semantics_test.leno 测试 8 验证）
+    pri func find(int id): TreeViewNode { return find_r(roots, id) }
+    pri func find_r(Array[TreeViewNode] list, int id): TreeViewNode {
+        for list.len() to i {
+            if list[i].id == id {
+                TreeViewNode o = new TreeViewNode()
+                o.id = list[i].id; o.text = list[i].text; o.image = list[i].image; o.imageExpanded = list[i].imageExpanded; o.imageMode = list[i].imageMode; o.expanded = list[i].expanded
+                o.hasChildren = list[i].hasChildren; o.checkable = list[i].checkable; o.checked = list[i].checked
+                o.badge = list[i].badge; o.hint = list[i].hint
+                o._depth = list[i]._depth; o._parent = list[i]._parent; o.data = list[i].data
+                o.children = snap_children(list[i].children)
+                return o
+            }
+            TreeViewNode c = find_r(list[i].children, id)
+            if c.id >= 0 { return c }
+        }
+        TreeViewNode empty = new TreeViewNode()
+        return empty
+    }
+
+    // ==================== 拍平（仅收集已展开节点的可见行）====================
+    pri func flatten() {
+        if not flatDirty { return }   // 结构未变则跳过，避免每帧重建 8 个数组（鼠标移动高频重绘时抖动/闪烁的主因）
+        flatIds = []; flatText = []; flatParent = []; flatDepth = []
+        flatHas = []; flatCheck = []; flatOn = []; flatExpanded = []; flatImage = []; flatImgMode = []; flatSel = []
+        flatBadge = []; flatHint = []
+        flatten_r(roots, -1, 0)
+        flatDirty = false
+    }
+    pri func flatten_r(Array[TreeViewNode] list, int par, int depth) {
+        for list.len() to i {
+            flatIds.add(list[i].id)
+            flatText.add(list[i].text)
+            flatImage.add(if list[i].expanded and list[i].imageExpanded != "" then list[i].imageExpanded else list[i].image)
+            flatImgMode.add(list[i].imageMode)
+            flatBadge.add(list[i].badge)
+            flatHint.add(list[i].hint)
+            flatParent.add(par)
+            flatDepth.add(depth)
+            flatHas.add(list[i].hasChildren)
+            flatCheck.add(list[i].checkable)
+            flatOn.add(list[i].checked)
+            flatExpanded.add(list[i].expanded)
+            // ★ 拍平时预计算选中状态，render 中 _is_selected 变为 O(1) 按下标读
+            bool seld = false
+            if _mode == 0 { seld = (list[i].id == sel) }
+            else { for sel2.len() to s { if sel2[s] == list[i].id { seld = true; break } } }
+            flatSel.add(seld)
+            if list[i].expanded {
+                flatten_r(list[i].children, list[i].id, depth + 1)
+            }
+        }
+    }
+
+    // 节点 id → 当前可见行下标（不可见 = -1）。`hover`/`sel` 存的是 id，而行级缓存按行索引 ⇒ 需要它。
+    pri func flat_row_of(int id): int {
+        for flatIds.len() to i { if flatIds[i] == id { return i } }
+        return -1
+    }
+
+    pri func _texCache(): ct.ClockLRU[Ptr[u8]] {
+        var c = texCache
+        if c != null { return c }
+        var n = new ct.ClockLRU[Ptr[u8]](cap = treeTexMax, on_evict = treeTexEvict)
+        texCache = n
+        return n
+    }
+
+    // 纹理缓存：按 path 取/载纹理，跨拍平重建持久存在，避免每帧重载与纹理泄漏
+    // ★ MRU 快路径：文件管理器中连续多行常共用同一图标（如全部是文件夹），
+    //   单槽快路径连字典都不碰，消除每行 string 比较开销
+    // ★ 2026-11-24：两条平行数组 + 线性扫描 + **无上限**（只增不减 ⇒ 泄漏，树里图标种类
+    //   一多就明显）⇒ 换成 ct.ClockLRU：O(1) 命中、容量封顶（treeTexMax）、淘汰即销毁。
+    pri func get_tex(Renderer r, string path): Ptr[u8] {
+        if path == imgLastPath and imgLastTex != null { return imgLastTex }
+        var cache = _texCache()
+        Ptr[u8] hit = cache.get(path, null)
+        if hit != null {
+            imgLastPath = path; imgLastTex = hit
+            return hit
+        }
+        Ptr[u8] t = img.loadTexture(r.handle, path)
+        cache.put(path, t)          // 满了淘汰一个并当场销毁（on_evict）
+        imgLastPath = path; imgLastTex = t
+        return t
+    }
+
+    pri func total_h(): float { return flatIds.len() * rowH }
+    pri func max_scroll(): float {
+        float m = total_h() - h
+        if m < 0.0 { m = 0.0 }
+        return m
+    }
+    pri func clamp_scroll() {
+        float m = max_scroll()
+        if scroll < 0.0 { scroll = 0.0 }
+        if scroll > m { scroll = m }
+    }
+    // ---- 物理滚动（2026-11-27，与 ScrollView/Table/ListBox 共用 sdl_scrollphys）----
+    //   位置仍是 `scroll`（节点行号、滚动条几何都按它算），内核只管速度 + 弹性越界量
+    pri func dispY(): float { return scroll + phys.overY }
+    // ★ 2026-11-27：**每帧推进交给窗口**（Tickable）—— 滚动 / 悬停渐变 / 展开滑入都在这里推
+    func tick(float dt): bool {
+        if dt <= 0.0 { return false }
+        bool m = false
+        var[float, float](_nx, ny) = phys.step(scroll, scroll, dt, 0.0, max_scroll())
+        if ny != scroll { scroll = ny; m = true }
+        if hovA.step(dt) { m = true }
+        if expA.step(dt) { m = true }
+        if m { core.markFrameRedraw() }
+        bool mv = phys.is_moving() or hovA.is_moving() or expA.is_moving()
+        if mv { core.requestRedraw() }   // 双保险
+        return mv
+    }
+
+    // ==================== 布局接口 ====================
+    func get_w(): float { return w }
+    // ★ 2026-10-29 反哺：⚠ 语义 = 「**有节点被悬停**」（hover 索引 >= 0），不是鼠标在矩形内 ✓
+    func is_hover(): bool { return hover >= 0 }
+    func get_h(): float { return h }
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { w = sw; h = sh }
+
+    // ==================== 滚动条几何 ====================
+    pri func sb_geom(): Array[float] {
+        float maxs = max_scroll()
+        float sw = 8.0
+        float sx = x + w - sw - 2.0
+        float ty0 = y + 2.0
+        float ty1 = y + h - 2.0
+        float trk = ty1 - ty0
+        float thH = maths.max(20.0, maths.min(h * h / total_h(), h - 4.0))
+        float thy = ty0 + (scroll / maxs) * (trk - thH)
+        return [sx, sw, ty0, ty1, thH, thy, maxs]
+    }
+    pri func in_vscroll(float mx, float my): bool {
+        if max_scroll() <= 0.0 { return false }
+        var g = sb_geom()
+        return mx >= g[0] - 2.0 and mx <= g[0] + g[1] + 2.0 and my >= g[2] and my <= g[3]
+    }
+    pri func in_thumb(float mx, float my): bool {
+        if max_scroll() <= 0.0 { return false }
+        var g = sb_geom()
+        return mx >= g[0] - 2.0 and mx <= g[0] + g[1] + 2.0 and my >= g[5] and my <= g[5] + g[4]
+    }
+
+    // ==================== 命中测试 ====================
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + w and my >= y and my <= y + h
+    }
+    pri func row_at(float my): int {
+        int idx = _int((my - y + dispY()) / rowH)   // 与绘制同口径（含越界量）⇒ 回弹时也点得准 ✓
+        if idx < 0 or idx >= flatIds.len() { return -1 }
+        return idx
+    }
+    func _id_at(float mx, float my): int {
+        if not contains(mx, my) { return -1 }
+        int idx = row_at(my)
+        if idx < 0 { return -1 }
+        return flatIds[idx]
+    }
+    pri func in_toggle(int idx, float mx, float my): bool {
+        int depth = flatDepth[idx]
+        float cx = x + padX + depth * _indent
+        float rowY = y - dispY() + idx * rowH
+        return mx >= cx and mx <= cx + 16.0 and my >= rowY and my <= rowY + rowH
+    }
+    pri func in_check(int idx, float mx, float my): bool {
+        if not showCheck { return false }
+        if not flatCheck[idx] { return false }
+        int depth = flatDepth[idx]
+        float cx = x + padX + depth * _indent
+        float rowY = y - dispY() + idx * rowH
+        float bx = cx + 18.0
+        float by = rowY + (rowH - 14.0) / 2.0
+        return mx >= bx and mx <= bx + 14.0 and my >= by and my <= by + 14.0
+    }
+
+    pri func is_selected(int id): bool {
+        if _mode == 0 { return id == sel }
+        for sel2.len() to i { if sel2[i] == id { return true } }
+        return false
+    }
+    // ★ 拍平后按下标读选中状态，render 中调用，避免 _is_selected 线性扫描
+    pri func is_flat_sel(int idx): bool {
+        if idx < 0 or idx >= flatSel.len() { return false }
+        return flatSel[idx]
+    }
+
+    // ==================== set 初始化 ====================
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        bgColor = th.bg
+        bdrColor = th.border
+        selColor = th.bgSel
+        hovColor = th.bgHover
+        txtColor = th.txt
+        sbColor = th.sb
+        lineColor = th.sep
+        arrColor = theme.darken(th.txt, 60)
+        markColor = th.txtOnAccent
+        x         = opts.get("x", 0)
+        y         = opts.get("y", 0)
+        w         = opts.get("w", 200)
+        h         = opts.get("h", 200)
+        rowH     = opts.get("item_h", 24)
+        _indent    = opts.get("indent", 16)
+        padX      = opts.get("pad_x", 6)
+        _fontSize = opts.get("font_size", 15)
+        fontPath = opts.get("font_path", "")
+        fontStyle = opts.get("font_style", 0)
+        _mode     = opts.get("mode", 0)
+        phText    = opts.get("placeholder", "")   // ★ 2026-10-15：空态提示（没有节点时居中显示 ✓）
+        showCheck = opts.get("show_check", false)
+        // ★ 2026-09-30：补上图标尺寸/间距的**选项读取** ✓ —— 此前只有 set_image_size()
+        //   setter ✗ ⇒ 应用写 `createTreeView({…, image_size:16, image_gap:4})` 是
+        //   **静默无效** ✗（选项对账警告抓到的正是这条 ✓：真命中，不是误报 ✓）
+        //   缺省取字段当前值 ⇒ 不传就保持原默认 ✓ 零破坏 ✓
+        _imgSize  = opts.get("image_size", _imgSize)
+        imgGap   = opts.get("image_gap", imgGap)
+
+        var its = opts.get("items", [])
+        if its is Array[Dict] { build_from_dicts(its) }
+        else { roots = [] }
+
+        scroll = 0.0; phys.kill(); hover = -1; sel = -1; sel2 = []
+
+        // 颜色：opts 未传则保持默认值
+        if opts.get("bg_color") is Color => t { bgColor = t }
+        if opts.get("border_color") is Color => t { bdrColor = t }
+        if opts.get("sel_color") is Color => t { selColor = t }
+        if opts.get("hover_color") is Color => t { hovColor = t }
+        if opts.get("text_color") is Color => t { txtColor = t }
+        if opts.get("arrow_color") is Color => t { arrColor = t }
+        if opts.get("scroll_color") is Color => t { sbColor = t }
+        if opts.get("line_color") is Color => t { lineColor = t }
+        if opts.get("check_color") is Color => t { chkColor = t }
+        showLines = opts.get("show_lines", true)
+
+        _cursor = opts.get("cursor", SystemCursor.POINTER)
+        enabled = opts.get("enabled", true)
+        visible = opts.get("visible", true)
+        _tip = opts.get("tip", "")
+
+        ctxMenuEnabled = opts.get("context_menu", false) and opts.has("context_menu")
+        if ctxMenuEnabled and ctxMenu == null {
+            ctxMenu = menu.createMenuBar({})
+            ctxMenu.setWindowSize(winW, winH)
+            ctxHandle = ctxMenu.addContextMenu("tv_ctx")
+            menu.registerContextMenu(ctxMenu)   // 登记（含面板嵌套场景），由窗口第二遍按窗口隔离绘制
+        }
+
+        // ★ 行内编辑框（默认不画；begin_rename 时才叠到行上）—— 与 Table 的内嵌 Edit 同款
+        if _edit == null {
+            _edit = edt.createEdit({x: 0.0, y: 0.0, w: w, h: rowH, font_size: _fontSize,
+                                    border: false, draw_bg: true, radius: 2, pad_x: 6.0})
+        } else {
+            _edit.set_font_size(_fontSize)
+        }
+
+        ensure_font()
+        flatten()
+        clamp_scroll()
+        _loaded = true
+    }
+
+    // ==================== 设置方法 ====================
+    func set_items(Array[Dict] ds) {
+        stop_edit()      // 结构重建 ⇒ 行内编辑静默结束（不回调，避免调用方重建时又收到"取消"）
+        if ds is Array[Dict] { build_from_dicts(ds) }
+        else { roots = [] }
+        scroll = 0.0; phys.kill(); hover = -1; sel = -1; sel2 = []
+        // ★ 2026-12-05：**结构变了就必须重建拍平视图**。
+        //   此前只调 flatten()，而 flatten() 在 flatDirty=false 时直接返回 ——
+        //   控件只要在 set_items **之前**被量过一次（构造/布局都会 flatten），
+        //   flatDirty 就已经是 false ⇒ 这次 fill 的节点永远不进 flatIds/flatText，
+        //   render 里 roots 非空、flat 为空 ⇒ 画出来是 placeholder（"没有打开的工程"）。
+        //   LenoIDE 实测：get_node(1) 能拿到「演示工程」，界面却是空态。
+        flatDirty = true
+        flatten(); clamp_scroll()
+    }
+    func clear() {
+        stop_edit()
+        roots = []
+        scroll = 0.0; phys.kill(); hover = -1; sel = -1; sel2 = []; flatDirty = true; flatten()
+    }
+    func set_enabled(bool e) { enabled = e }
+    func set_visible(bool v) { visible = v }
+    func is_visible(): bool { return visible }
+    func set_font_size(float s) { _fontSize = s; if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null }
+    func set_scroll(float p) { phys.kill(); scroll = p; clamp_scroll() }
+    func get_scroll(): float { return scroll }
+    // ★ 2026-11-27：物理状态只读窗口（自测断言 / 应用做"滚动中"效果）
+    func get_scroll_velocity(): float { return phys.velY }
+    func get_overscroll_y(): float { return phys.overY }
+    func is_scrolling(): bool { return phys.is_moving() }
+    // 悬停行渐变进度（0~1）—— 自测断言用
+    func get_hover_anim(): float { return hovA.value() }
+    // 展开滑入进度（0~1，1 = 已就位）—— 自测断言用
+    func get_expand_anim(): float { return expA.value() }
+    // 层级连接线
+    func set_show_lines(bool v) { showLines = v }
+    func get_show_lines(): bool { return showLines }
+
+    // 节点图标（image）绘制参数
+    func set_image_size(float s) { _imgSize = s }
+    func set_image_gap(float g) { imgGap = g }
+    // 内容模式：0=aspectFit(保持比例,默认) 1=stretch(拉伸) 2=aspectFill(覆盖裁剪)
+    func set_image_mode(int m) { imgMode = m }
+    // 行尾尾注（badge）颜色
+    func set_badge_color(Color c) { badgeColor = c; core.markFrameRedraw() }
+
+    // 展开/折叠（写操作原地递归修改）
+    pri func get_expanded(int id): bool { return get_expanded_r(roots, id) }
+    pri func get_expanded_r(Array[TreeViewNode] list, int id): bool {
+        for list.len() to i {
+            if list[i].id == id { return list[i].expanded }
+            if get_expanded_r(list[i].children, id) { return true }
+        }
+        return false
+    }
+    func expand(int id, bool e) {
+        bool cur = get_expanded(id)
+        if cur != e {
+            set_expanded_r(roots, id, e)
+            flatDirty = true; flatten(); clamp_scroll()
+            if e { start_expand_anim(id) }
+            if onToggle != null { onToggle(id, e) }
+        }
+    }
+    // 展开动画起点：`expId` 的直接子行会从上方 12px 滑入（收起不做，行已经从 flatIds 里消失了）
+    pri func start_expand_anim(int id) {
+        expId = id
+        expA.snap(0.0)
+        expA.set_target(1.0)
+    }
+    pri func set_expanded_r(Array[TreeViewNode] list, int id, bool v): bool {
+        for list.len() to i {
+            if list[i].id == id { list[i].expanded = v; return true }
+            if set_expanded_r(list[i].children, id, v) { return true }
+        }
+        return false
+    }
+    func expand_all() { set_all_expanded(true) }
+    func collapse_all() { set_all_expanded(false) }
+    pri func set_all_expanded(bool e) {
+        set_all_r(roots, e)
+        flatDirty = true; flatten(); clamp_scroll()
+    }
+    pri func set_all_r(Array[TreeViewNode] list, bool e) {
+        for list.len() to i {
+            list[i].expanded = e
+            set_all_r(list[i].children, e)
+        }
+    }
+    pri func toggle_node(int id) {
+        bool e = not get_expanded(id)
+        set_expanded_r(roots, id, e)
+        flatDirty = true; flatten(); clamp_scroll()
+        if e { start_expand_anim(id) }
+        if onToggle != null { onToggle(id, e) }
+    }
+    func toggle(int id) { toggle_node(id) }
+
+    // 复选框（写操作原地递归修改，避免跨函数返回结构体副本导致写不回）
+    func set_checked(int id, bool c) { set_checked_r(roots, id, c); flatDirty = true }
+    pri func set_checked_r(Array[TreeViewNode] list, int id, bool v): bool {
+        for list.len() to i {
+            if list[i].id == id { list[i].checked = v; return true }
+            if set_checked_r(list[i].children, id, v) { return true }
+        }
+        return false
+    }
+    func is_checked(int id): bool { return is_checked_r(roots, id) }
+    pri func is_checked_r(Array[TreeViewNode] list, int id): bool {
+        for list.len() to i {
+            if list[i].id == id { return list[i].checked }
+            if is_checked_r(list[i].children, id) { return true }
+        }
+        return false
+    }
+    func get_checked_ids(): Array[int] {
+        Array[int] out = []
+        collect_checked_r(roots, out)
+        return out
+    }
+    pri func collect_checked_r(Array[TreeViewNode] list, Array[int] out) {
+        for list.len() to i {
+            if list[i].checkable and list[i].checked { out.add(list[i].id) }
+            collect_checked_r(list[i].children, out)
+        }
+    }
+
+    // 选择与查询
+    func get_selected_id(): int {
+        if _mode == 0 { return sel }
+        if sel2.len() > 0 { return sel2[sel2.len() - 1] }
+        return -1
+    }
+    func get_selected_ids(): Array[int] {
+        if _mode == 0 { if sel >= 0 { return [sel] } return [] }
+        return sel2
+    }
+    func get_visible_count(): int { return flatIds.len() }
+    func get_node(int id): TreeViewNode {
+        TreeViewNode src = find(id)
+        TreeViewNode n = new TreeViewNode()
+        if src.id >= 0 {
+            n.id = src.id; n.text = src.text; n.image = src.image; n.imageMode = src.imageMode; n.expanded = src.expanded; n.hasChildren = src.hasChildren
+            n.checkable = src.checkable; n.checked = src.checked; n._depth = src._depth; n.data = src.data
+            // ★ 2026-12-06：新增字段**必须在这里也复制一遍** —— get_node 是应用侧读节点的入口，
+            //   它自己另建一个快照（不是直接返回 find 的结果）⇒ 漏了就是"写进去了、读出来是空"
+            n.imageExpanded = src.imageExpanded
+            n.badge = src.badge; n.hint = src.hint
+            for src.children.len() to i { n.children.add(get_node(src.children[i].id)) }
+        }
+        return n
+    }
+    func get_selected_node(): TreeViewNode { return get_node(sel) }
+    func select(int id) { _select(id, false) }
+    func _select(int id, bool ctrl) {
+        if id < 0 { return }
+        flatDirty = true   // ★ 选中变更后标记拍平视图过期，下次 render 重建 _flatSel
+        if _mode == 0 {
+            if sel != id { sel = id; ensure_visible(id); if onChange != null { onChange([id]) } }
+        } else {
+            if ctrl {
+                bool found = false
+                for sel2.len() to i { if sel2[i] == id { sel2.remove(i); found = true; break } }
+                if not found { sel2.add(id) }
+            } else { sel2 = [id] }
+            sel = id
+            ensure_visible(id)
+            if onChange != null { onChange(sel2.copy()) }
+        }
+    }
+    pri func ensure_visible(int id) {
+        for flatIds.len() to i {
+            if flatIds[i] == id {
+                phys.kill()      // 键盘/程序定位：立即到位，别让惯性把选中的行又推走 ✓
+                float iy = i * rowH
+                if iy < scroll { scroll = iy }
+                else if iy + rowH > scroll + h { scroll = iy + rowH - h }
+                clamp_scroll(); return
+            }
+        }
+    }
+    func set_data(int id, Dict d) { set_data_r(roots, id, d) }
+    pri func set_data_r(Array[TreeViewNode] list, int id, Dict d): bool {
+        for list.len() to i {
+            if list[i].id == id { list[i].data = d; return true }
+            if set_data_r(list[i].children, id, d) { return true }
+        }
+        return false
+    }
+    func get_data(int id): Dict { return get_data_r(roots, id) }
+    pri func get_data_r(Array[TreeViewNode] list, int id): Dict {
+        for list.len() to i {
+            if list[i].id == id { return list[i].data }
+            Dict d = get_data_r(list[i].children, id)
+            if d.len() > 0 { return d }
+        }
+        return {}
+    }
+    // 改节点文字（行内编辑提交时内部用；应用侧"程序化改名"也可用）
+    func set_node_text(int id, string t) {
+        if set_text_r(roots, id, t) { flatDirty = true; core.markFrameRedraw() }
+    }
+    pri func set_text_r(Array[TreeViewNode] list, int id, string t): bool {
+        for list.len() to i {
+            if list[i].id == id { list[i].text = t; return true }
+            if set_text_r(list[i].children, id, t) { return true }
+        }
+        return false
+    }
+    // 增删（支持懒加载）—— 原地递归修改树结构
+    func add_child(int parentId, Dict d): int {
+        int id = add_child_r(roots, parentId, d)
+        if id >= 0 { flatDirty = true; flatten(); clamp_scroll() }
+        return id
+    }
+    // ★ 2026-12-06：向**根层**追加一个节点（add_child 只认已存在的父节点 ⇒ 根层没有父可指）。
+    //   LenoIDE 的「新建文件/文件夹」在工程根下先插一个空文本占位行，再用行内 Edit 命名。
+    func add_root(Dict d): int {
+        TreeViewNode n = build_node(d, -1, 0)
+        roots.add(n)
+        flatDirty = true; flatten(); clamp_scroll()
+        return n.id
+    }
+    pri func add_child_r(Array[TreeViewNode] list, int parentId, Dict d): int {
+        for list.len() to i {
+            if list[i].id == parentId {
+                TreeViewNode n = build_node(d, parentId, list[i]._depth + 1)
+                list[i].children.add(n)
+                list[i].hasChildren = true
+                return n.id
+            }
+            int r = add_child_r(list[i].children, parentId, d)
+            if r >= 0 { return r }
+        }
+        return -1
+    }
+    pri func remove_r(TreeViewNode node, int id): TreeViewNode {
+        if node.id == id { TreeViewNode e = new TreeViewNode(); e.id = -1; return e }
+        TreeViewNode cp = new TreeViewNode()
+        cp.id = node.id; cp.text = node.text; cp.image = node.image; cp.imageMode = node.imageMode; cp._parent = node._parent; cp._depth = node._depth
+        cp.expanded = node.expanded; cp.hasChildren = node.hasChildren; cp.checkable = node.checkable
+        cp.checked = node.checked; cp.data = node.data
+        for node.children.len() to i {
+            TreeViewNode c = remove_r(node.children[i], id)
+            if c.id >= 0 { cp.children.add(c) }
+        }
+        return cp
+    }
+    func remove_node(int id) {
+        if editing and editId == id { stop_edit() }
+        Array[TreeViewNode] out = []
+        for roots.len() to i {
+            TreeViewNode c = remove_r(roots[i], id)
+            if c.id >= 0 { out.add(c) }
+        }
+        roots = out
+        if is_selected(id) { sel = -1 }
+        for sel2.len() to i { if sel2[i] == id { sel2.remove(i); i = i - 1 } }
+        flatDirty = true; flatten(); clamp_scroll()
+    }
+
+    func on_change(func(Array[int]):void cb) { onChange = cb }
+
+    // 运行时改空态提示（如工程打开前后"还没有工程" → "控件树：下一阶段接入"）
+    func set_placeholder(string t) {
+        if phText == t { return }
+        phText = t
+        phWrapSrc = ""          // 文本变了 ⇒ 下一帧重算折行缓存
+        core.markFrameRedraw()
+    }
+    // 空态文字按宽度折行（逐码点累加；显式 \n 也尊重）
+    pri func _wrap_text(string s, float maxW): Array[string] {
+        Array[string] out = []
+        if s == "" { return out }
+        if _font == null or not _font.ok { return out }
+        Array[int] cps = s.to_codepoints()
+        string line = ""
+        for cps to cp {
+            string ch = strings.from_codepoint(cp)
+            if ch == "\n" {
+                out.add(line)
+                line = ""
+                continue
+            }
+            string cand = line + ch
+            var[float, float](cw, _ch) = _font.measureString(cand)
+            if cw > maxW and line != "" {
+                out.add(line)
+                line = ch
+            } else {
+                line = cand
+            }
+        }
+        if line != "" { out.add(line) }
+        return out
+    }
+
+    // ★ 2026-12-06：每次**点中节点**都回调（on_change 只在选中项变化时触发 ⇒ 再点同一个
+    //   节点一声不响：LenoIDE "关掉标签后点同一个文件打不开，先点别的再点它才行"就是这个）。
+    //   箭头展开/勾选框不触发（那是它们自己的语义）。
+    pri func(int):void onClick
+    func on_click(func(int):void cb) { onClick = cb }
+
+    // ==================== 行内编辑（重命名 / 新建项的命名）====================
+    // 打开行内编辑：Edit 叠在该节点/行的文字区上，初始文本 = 节点文字（全选，直接输入即替换）。
+    //   Enter 提交、Esc 取消、点编辑框外面提交 —— 与 Table 的单元格编辑同口径。
+    //   返回 false = 节点不存在 / 编辑框不可用。
+    func begin_rename(int id): bool {
+        if _edit == null { return false }
+        TreeViewNode n = find(id)
+        if n.id < 0 { return false }
+        _select(id, false)              // 高亮 + 滚入视野
+        if not editing { core.beginInlineEdit() }   // 行内编辑中 ⇒ 命中路由退回广播（点外面能提交）
+        editing = true
+        editId = id
+        _edit.set_font_size(_fontSize)
+        _edit.set_text(n.text)
+        _edit.select_all()
+        _edit.focus()
+        core.markFrameRedraw()
+        return true
+    }
+    func is_editing(): bool { return editing }
+    // ★ 2026-12-06：行内 Edit 编辑中 ⇒ 窗口焦点链别截胡 Tab/Enter/Space（见 sdl_widget.KeyNav）
+    func key_nav_enabled(): bool { return not editing }
+    // 提交：回调 (节点 id, 新文本)。⚠ 先退出编辑态再回调 ——
+    //   应用常在回调里 set_items 重建树（新建文件后刷新），编辑态必须已经收干净。
+    func on_edit_commit(func(int, string):void cb) { onEditCommit = cb }
+    // 取消（Esc）：回调 (节点 id)，节点文字保持原样
+    func on_edit_cancel(func(int):void cb) { onEditCancel = cb }
+    pri func commit_edit() {
+        if not editing { return }
+        string t = ""
+        if _edit != null { t = _edit.get_text() }
+        int id = editId
+        editing = false; editId = -1
+        core.endInlineEdit()
+        if _edit != null { _edit.blur() }   // 停光标闪烁定时器（否则每 500ms 空跑重绘）
+        if id >= 0 { set_text_r(roots, id, t); flatDirty = true }
+        focus()                             // 编辑结束：键盘交还树（方向键继续可用）
+        core.markFrameRedraw()
+        if onEditCommit != null { onEditCommit(id, t) }
+    }
+    pri func cancel_edit() {
+        if not editing { return }
+        int id = editId
+        editing = false; editId = -1
+        core.endInlineEdit()
+        if _edit != null { _edit.blur() }
+        focus()
+        core.markFrameRedraw()
+        if onEditCancel != null { onEditCancel(id) }
+    }
+    // 静默结束编辑（节点/整树被重建、控件销毁时用：不触发任何回调）
+    pri func stop_edit() {
+        if not editing { return }
+        editing = false; editId = -1
+        core.endInlineEdit()
+        if _edit != null { _edit.blur() }
+        core.markFrameRedraw()
+    }
+
+    // ==================== 焦点与键盘（供窗口的"焦点链"调用 ✓ 2026-10-13 第七批）====================
+    //   语义：↑/↓ 在**可见行**里移动（`flatten()` 出来的 `flatIds` ✓）、Home/End 首末、
+    //     → 展开当前节点、← 收起当前节点、**Enter = 激活**（新增 `on_activate` ✓ 与 ListBox 同款 ✓）
+    //   ★ 一律复用公开入口：移动用 `select(flatIds[i])` ✓、展开收起用 `expand(id, bool)` ✓
+    //     ⇒ 与鼠标那条路**同口径**（选中回调、滚入视野、重排可见行都在里面 ✓ 不写第二份 ✗）
+    //   ⚠ 本控件**本来没有**键盘导航（先 grep 过 ✓ 与 Table 不同 ⇒ 这次是真要新写 ✓）
+    pri func(int):void onActivate
+    bool focusable = true
+    bool focused = false
+    func set_focusable(bool b) { focusable = b; if not b { focused = false } }
+    func is_focusable(): bool { return focusable }
+    func focus() { if focusable and not focused { focused = true; core.markFrameRedraw() } }
+    func blur() { if focused { focused = false; core.markFrameRedraw() } }
+    func is_focused(): bool { return focused }
+    func on_activate(func(int):void cb) { onActivate = cb }
+    func activate() {
+        int i = get_selected_id()
+        if i < 0 { return }                  // 没选中就不激活 ✓
+        if onActivate != null { onActivate(i) }
+    }
+    pri func nudge_tree(int sc) {
+        if sc == core.Scancode.RIGHT { if sel >= 0 { expand(sel, true) }; return }    // → 展开 ✓
+        eif sc == core.Scancode.LEFT { if sel >= 0 { expand(sel, false) }; return }   // ← 收起 ✓
+        flatten()                            // 先刷可见列表（展开状态可能刚变过 ✓）
+        if flatIds.len() == 0 { return }
+        int idx = -1
+        for flatIds.len() to k { if flatIds[k] == sel { idx = k } }
+        if sc == core.Scancode.DOWN {
+            if idx < 0 { idx = 0 } else { if idx + 1 >= flatIds.len() { idx = flatIds.len() - 1 } else { idx = idx + 1 } }
+        }
+        eif sc == core.Scancode.UP { idx = if idx <= 0 then 0 else idx - 1 }
+        eif sc == core.Scancode.HOME { idx = 0 }
+        eif sc == core.Scancode.END { idx = flatIds.len() - 1 }
+        else { return }
+        if idx >= 0 and idx < flatIds.len() { select(flatIds[idx]) }
+    }
+    func draw_focus_ring(Renderer r) {
+        if not focused { return }
+        Theme th = theme.getTheme()
+        r.setColor(th.accentFocus)
+        r.drawRect(x - 2.0, y - 2.0, get_w() + 4.0, get_h() + 4.0)
+    }
+    func on_context(func(int, float, float):void cb) { onContext = cb }
+    func on_toggle(func(int, bool):void cb) { onToggle = cb }
+    func on_check(func(int, bool):void cb) { onCheck = cb }
+
+    // ==================== 右键菜单接入 ====================
+    func set_window(int ww, int hh) {
+        winW = ww; winH = hh
+        ctxMenu?.setWindowSize(ww, hh)
+        _edit?.set_window_size(ww, hh)
+    }
+    // ★ Widget 接口：窗口 resize 时自动同步尺寸到内部菜单
+    func on_window_resize(int ww, int hh) { set_window(ww, hh) }
+    // 记录所属窗口句柄，供内嵌右击菜单按窗口隔离绘制
+    func set_window_handle(Ptr[u8] hwnd) {
+        _hwnd = hwnd
+        ctxMenu?.setWindowHandle(hwnd)
+        _edit?.set_window(hwnd)          // 内嵌 Edit 的 IME 候选框定位也要窗口句柄
+    }
+    func get_context_menu(): MenuBar? { return ctxMenu }
+    func get_context_handle(): int { return ctxHandle }
+    func set_context_menu_enabled(bool en) { ctxMenuEnabled = en }
+    func is_context_menu_enabled(): bool { return ctxMenuEnabled }
+    pri func open_ctx_menu(float mx, float my) {
+        if ctxMenu == null or ctxHandle < 0 { return }
+        ctxMenu.openContext(ctxHandle, mx, my)
+    }
+
+    // ==================== 交互 ====================
+    func process(Event ev) {
+        if not _loaded { return }
+        if not visible { return }
+        if not enabled { hover = -1; draggingScroll = false; return }
+
+        if ctxMenuEnabled and ctxMenu != null and ctxMenu.isOpen() {
+            if ev.isMouseButtonDown() and ev.mouseButton() == 3 {
+                var[float, float](_ctx_mx, _ctx_my) = ev.mousePos()
+                if contains(_ctx_mx, _ctx_my) {
+                    // ★ 2026-12-06：换节点/空白重开前**按新目标重建菜单**（同 Table 的 open_ctx_menu）——
+                    //   此前只挪位置不回调 onContext ⇒ 在空白处右击仍显示上一个节点的菜单 ✗
+                    int ctxId = _id_at(_ctx_mx, _ctx_my)
+                    if ctxId >= 0 { _select(ctxId, false) }
+                    if onContext != null { onContext(ctxId, _ctx_mx, _ctx_my) }
+                    open_ctx_menu(_ctx_mx, _ctx_my)
+                }
+                else { ctxMenu.close() }
+                return
+            }
+            ctxMenu.process(ev)
+            return
+        }
+
+        // ★ 2026-12-06：**行内编辑中** —— 事件先给 Edit（口径照 Table 的 editing 分支）：
+        //   Edit 自己的右击菜单优先 → 弹层捕获区（别人开的弹层）→ Enter 提交 / Esc 取消 / 点外面提交。
+        var[float, float](mx, my) = ev.mousePos()
+        if ev.isMouseWheel() { mx = ev.wheelMouseX(); my = ev.wheelMouseY() }
+
+        if editing {
+            if _edit != null and _edit.isContextMenuOpen() { _edit.process(ev); return }
+            if core.inPopupCapture(mx, my) { return }
+            if _edit != null {
+                _edit.process(ev)
+                if ev.isKeyDown() and (ev.scancode() == core.Scancode.RETURN
+                                       or ev.scancode() == core.Scancode.KP_ENTER) {
+                    commit_edit()
+                }
+                eif ev.isDismissKey() {
+                    cancel_edit()
+                    ev.consumeDismiss()     // 这一层已用掉 Esc ⇒ 别让主循环接着关窗口
+                }
+                eif ev.isMouseButtonDown() {
+                    if not _edit.contains(mx, my) { commit_edit() }
+                }
+            }
+            return
+        }
+
+        // ★ 2026-10-13：键盘（第七批）—— 只在**自己聚焦**时响应 ✓（键事件广播 ⇒ 必须自己过滤 ✓）
+        //   ⚠ 位置落在主流程、且在**"菜单已展开"分支之后** ✓（菜单开着时键归菜单 ✓）
+        //   ⚠ Enter/Space 归**窗口**（它统一调 `activate()` ✓）⇒ 这里只处理方向/展开键 ✗
+        if focused and ev.isKeyDown() { nudge_tree(ev.scancode()) }
+
+        if core.inPopupCapture(mx, my) { return }
+
+        if ev.isMouseButtonUp() and draggingScroll { draggingScroll = false; return }
+
+        if ev.isMouseButtonDown() and in_vscroll(mx, my) {
+            var g = sb_geom()
+            float maxs = g[6], trk = g[3] - g[2], thH = g[4]
+            if in_thumb(mx, my) {
+                draggingScroll = true; sbDragOffset = my - g[5]
+            } else {
+                draggingScroll = true; sbDragOffset = thH / 2.0
+                phys.kill()       // 点槽跳转：立即到位，别让惯性接着推 ✓
+                float rel = my - g[2] - thH / 2.0
+                if trk - thH > 0.0 { scroll = rel * maxs / (trk - thH) }
+                clamp_scroll()
+            }
+            return
+        }
+        if draggingScroll {
+            if ev.isMouseMotion() {
+                var g = sb_geom()
+                float maxs = g[6], trk = g[3] - g[2], thH = g[4]
+                phys.kill()       // 拖滚动条 1:1 跟手（否则"拽不住"✗）
+                float rel = my - g[2] - sbDragOffset
+                if trk - thH > 0.0 { scroll = rel * maxs / (trk - thH) }
+                clamp_scroll()
+                core.markFrameRedraw()
+            }
+            return
+        }
+
+        if ev.isMouseWheel() {
+            if not contains(ev.wheelMouseX(), ev.wheelMouseY()) { return }
+            // ★ 2026-12-08：标记滚轮已用（嵌在滚动区里时外层别跟着滚，与 Table/ListBox 同一修法）
+            ev.consumeWheel()
+            // ★ 2026-11-27：物理滚动 —— 只叠加速度（一格 = rowH 的位移），推进在 render 的 pump_scroll
+            phys.kick(0.0, -ev.wheelY() * rowH)
+            core.markFrameRedraw()
+            core.requestRedraw()      // 下一帧也得有人要（漏了就"滚了不动"✗）
+            return
+        }
+
+        if ev.isMouseMotion() {
+            int prevHover = hover
+            hover = _id_at(mx, my)
+            if hover != prevHover {
+                // 换节点重新淡入；离开 ⇒ 旧行自己淡出 ✓
+                hovIdA = hover
+                hovA.snap(0.0)
+                hovA.set_target(if hover >= 0 then 1.0 else 0.0)
+                core.markFrameRedraw()
+            } else { core.markFrameMotion() }
+            if hover >= 0 and _cursor >= 0 { core.requestCursor(_cursor) }
+            // ★ 2026-12-06：**节点级 tip 优先**（节点没写 tip 才回落到控件级 `tip` 选项）
+            //   ⚠ `hover` 是**节点 id**（不是行索引，见 `_id_at`）⇒ 要按 flatIds 反查行
+            string ntip = ""
+            if hover >= 0 {
+                int hrow = flat_row_of(hover)
+                if hrow >= 0 and hrow < flatHint.len() { ntip = flatHint[hrow] }
+            }
+            string effTip = if ntip != "" then ntip else _tip
+            if effTip != "" {
+                if hover >= 0 {
+                    // ★ 同一节点内移动用 tipKeep 避免重置延迟计时器（与 Table 同优化）
+                    if hover != prevHover { tip.tipReport(effTip, mx, my) }
+                    else { tip.tipKeep(mx, my) }
+                }
+            }
+        }
+
+        if ctxMenuEnabled and ctxMenu != null and ev.isMouseButtonDown() and ev.mouseButton() == 3 {
+            // ★ 2026-12-06 修复：**只认控件内**的右击（同 Table/ListBox）——
+            //   事件是窗口**广播**给所有控件的 ⇒ 少了这个守卫，在编辑器/终端等任何控件上右击
+            //   都会弹出树的右键菜单（用户实测："菜单从 tree 穿透到任何控件上了"）。
+            //   空白处（id = -1）仍照旧回调并弹菜单，只是"空白"限定在树自己的矩形里。
+            if not contains(mx, my) { return }
+            int id = _id_at(mx, my)
+            if id >= 0 { _select(id, false) }
+            // ★ 2026-12-06：**空白处也回调**（id = -1）并弹菜单 —— 资源管理器要在树下方
+            //   空白区右键「新建文件 / 新建文件夹 / 刷新」。不注册 onContext、菜单为空的老应用
+            //   行为零变化（open_ctx_menu 对空菜单直接 return）。
+            if onContext != null { onContext(id, mx, my) }
+            open_ctx_menu(mx, my)
+            return
+        }
+
+        if ev.isMouseButtonDown() and ev.mouseButton() == 1 {
+            if not contains(mx, my) { return }   // 守卫：仅当点击落在控件内才处理
+            int idx = row_at(my)
+            if idx < 0 { return }
+            int id = flatIds[idx]                   // 基础类型数组，按下标读安全
+            bool hasCh = flatHas[idx]
+            bool chkable = flatCheck[idx]
+            // ★ 2026-12-06：连续快速双击时 SDL 的 clicks 会接着累加（3、4…），
+            //   原来写 `== 2` ⇒ 第二组双击落成 3/4，判断不到，"再双击有时不灵"（用户实测）。
+            //   按"偶数次 = 凑满一组双击"处理：2/4/6 都当作双击切换。
+            if hasCh and ev.mouseClicks() % 2 == 0 { toggle_node(id); return }
+            if hasCh and in_toggle(idx, mx, my) { toggle_node(id); return }
+            if showCheck and chkable and in_check(idx, mx, my) {
+                bool nv = not is_checked(id)
+                set_checked(id, nv)
+                _select(id, false)
+                if onCheck != null { onCheck(id, nv) }
+                return
+            }
+            bool ctrl = (ev.keyMod() & 64) != 0 or (ev.keyMod() & 128) != 0
+            _select(id, ctrl)
+            if onClick != null { onClick(id) }   // 每次点中都回调（与"选中变化"分开）
+        }
+    }
+
+    // ==================== 渲染 ====================
+    func render(Renderer r) {
+        if not _loaded { return }
+        if not visible { return }
+        // 推进（滚动/悬停/展开滑入）由窗口的 Tickable.tick() 负责 ✓
+        ensure_font()
+        if _font == null or not _font.ok { return }   // 字体无效时跳过渲染，避免"有背景无文字"的闪烁
+        flatten()
+
+        Color bgC = bgColor
+        if not enabled { bgC = theme.darken(bgColor, 60) }
+        r.setColor(bgC)
+        r.fillRoundedRect(x, y, w, h, 6.0)
+
+        SDL_Rect clip = SDL_Rect.malloc()
+        clip.x = _int(x); clip.y = _int(y)
+        clip.w = _int(w) + 1; clip.h = _int(h) + 1   // +1 覆盖浮点截断的亚像素
+        r.pushClipRect(clip.to_ptr())
+
+        // ★ 仅遍历可见行区间，避免大树（上万可见行）每帧全量遍历
+        int startRow = _int(scroll / rowH)
+        if startRow < 0 { startRow = 0 }
+        int endRow = startRow + _int(h / rowH) + 2
+        if endRow > flatIds.len() { endRow = flatIds.len() }
+        for startRow : endRow - 1 to i {
+            int id = flatIds[i]
+            float rowY = r.snapY(y - dispY() + i * rowH)
+            // ★ 展开动画：**刚展开那个节点的直接子行**从上方 12px 滑到位（只动绘制，布局已生效）
+            float et = 1.0
+            if expId >= 0 and flatParent[i] == expId {
+                et = expA.value()
+                rowY = r.snapY(rowY - (1.0 - et) * 12.0)
+            }
+            if rowY + rowH < y or rowY > y + h { continue }
+            float checkOff = if showCheck then 18.0 else 0.0
+
+            bool seld = is_flat_sel(i)   // ★ O(1) 按下标读拍平时预计算的选中状态
+            // ★ 2026-11-27：悬停底色从 bgC 渐变到 hovColor（以前硬切，鼠标划过会一行行闪 ✗）
+            bool isHov = (id == hovIdA and hovA.value() > 0.002)
+            Color rowC = bgC
+            if seld { rowC = selColor }
+            //   `mixhl`：底色透明时走 alpha 淡入（裸 mixbg 会先混出黑色 ✗，见 theme.mixhl 注释）
+            else if isHov {
+                rowC = theme.mixhl(bgC, hovColor, hovA.value())
+            }
+            if seld or isHov { r.setColor(rowC); r.fillRoundedRect(x + 2.0, rowY + 1.0, w - 4.0, rowH - 2.0, 4.0) }
+
+            int depth = flatDepth[i]
+
+            // 层级连接线：竖线贯穿各层级、横线连接父到本节点（最后子节点拐弯 └）
+            if showLines and depth >= 1 {
+                int nx = if (i + 1 < flatIds.len()) then flatDepth[i + 1] else 0
+                for depth to kk {
+                    int k = kk
+                    bool within = (i + 1 < flatIds.len()) and (nx >= k)
+                    float seg = if within then rowH else (rowH / 2.0)
+                    // 本节点所在列（k==depth）正是展开三角所在的列：竖线若画满整行，
+                    // 展开后会从向下三角的底尖穿出。钳制为只画到三角中心（上半段），
+                    // 下半段由子节点各自的列（depth+1）继续连接，既去掉穿透又保持主干连续。
+                    if k == depth and flatHas[i] { seg = rowH / 2.0 }
+                    float lx = r.snapX(x + padX + k * _indent + 8.0)
+                    int la = if enabled then 255 else 120
+                    r.setColor(theme.withAlpha(lineColor, la))
+                    r.drawLine(lx, r.snapY(rowY), lx, r.snapY(rowY + seg))
+                }
+                float lx0 = r.snapX(x + padX + (depth - 1) * _indent + 8.0)
+                float lx1 = r.snapX(x + padX + depth * _indent + 8.0)
+                float ly = r.snapY(rowY + rowH / 2.0)
+                int la2 = if enabled then 255 else 120
+                r.setColor(theme.withAlpha(lineColor, la2))
+                r.drawLine(lx0, ly, lx1, ly)
+            }
+
+            if flatHas[i] {
+                float tcx = x + padX + depth * _indent + 8.0
+                float tcy = rowY + rowH / 2.0
+                Color ar = arrColor
+                if not enabled { ar = theme.darken(arrColor, 60) }
+                r.setColor(ar)
+                //   ⚠ 用 `drawTriangleC`（色尺度 0~255 已归一化 ✓）—— 别用 `drawTriangle`
+                //     直接喂 colorR()：那会被钳成纯白 ⇒ 浅色主题下"白底白箭头、看不见" ✗
+                r.drawTriangleC(tcx, tcy, 5.0, if flatExpanded[i] then 180.0 else 90.0, ar)
+            }
+            if showCheck and flatCheck[i] {
+                float cx = x + padX + depth * _indent
+                float bx = cx + 18.0
+                float by = rowY + (rowH - 14.0) / 2.0
+                if flatOn[i] {
+                    Color cr = chkColor
+                    if not enabled { cr = theme.darken(chkColor, 60) }
+                    r.setColor(cr)
+                    r.fillRoundedRect(bx, by, 14.0, 14.0, 3.0)
+                    Color mr = markColor
+                    if not enabled { mr = theme.darken(markColor, 60) }
+                    r.setColor(mr)
+                    r.drawLine(r.snapX(bx + 3.0), r.snapY(by + 7.5), r.snapX(bx + 6.0), r.snapY(by + 10.5))
+                    r.drawLine(r.snapX(bx + 6.0), r.snapY(by + 10.5), r.snapX(bx + 11.0), r.snapY(by + 4.5))
+                } else {
+                    Color br2 = bdrColor
+                    if not enabled { br2 = theme.darken(bdrColor, 60) }
+                    r.setColor(br2)
+                    r.drawRoundedRect(bx, by, 14.0, 14.0, 3.0)
+                }
+            }
+            // 节点图标（image）：绘制在 缩进/展开箭头/复选框 之后、文字之前
+            float imgX = x + padX + depth * _indent + 16.0 + checkOff
+            float imgSize = _imgSize
+            if imgSize <= 0.0 { imgSize = rowH - 8.0 }
+            float imgDrawY = rowY + (rowH - imgSize) / 2.0
+            string ipath = flatImage[i]
+            if ipath != "" {
+                Ptr[u8] itex = get_tex(r, ipath)
+                if itex != null {
+                    int mode = flatImgMode[i]
+                    if mode < 0 { mode = imgMode }   // 节点未指定则用全局模式
+                    var[float, float](nw, nh) = r.getTextureSize(itex)
+                    switch mode {
+                        case 1 {
+                            // stretch：直接拉伸填满（会变形）
+                            r.drawImageCrisp(itex, ipath, imgX, imgDrawY, imgSize, imgSize,
+                                             255, #FFFFFFFF)
+                        }
+                        case 2 {
+                            // aspectFill（裁边填满）：覆盖缩放 + 居中裁剪源矩形
+                            // ★ 2026-12-16：走带源裁切的统一清晰绘制（BOX 预缩放 + 物理像素对齐）
+                            float s = imgSize / nw; if imgSize / nh > s { s = imgSize / nh }
+                            float sw = imgSize / s, sh = imgSize / s
+                            float sx = (nw - sw) / 2.0, sy = (nh - sh) / 2.0
+                            r.drawImageCrispRect(itex, ipath, sx, sy, sw, sh,
+                                                 imgX, imgDrawY, imgSize, imgSize, 255, #FFFFFFFF)
+                        }
+                        default {
+                            // aspectFit（默认，留边）：保持比例完整显示
+                            float s = imgSize / nw; if imgSize / nh < s { s = imgSize / nh }
+                            float dw = nw * s, dh = nh * s
+                            r.drawImageCrisp(itex, ipath, imgX + (imgSize - dw) / 2.0,
+                                             imgDrawY + (imgSize - dh) / 2.0, dw, dh, 255, #FFFFFFFF)
+                        }
+                    }
+                    checkOff = checkOff + imgSize + imgGap   // 文字右移，给图标让位
+                }
+            }
+            bool editRow = editing and id == editId
+            if _font != null and _font.ok and not editRow {
+                float tx = x + padX + depth * _indent + 16.0 + checkOff + 4.0
+                Color tcR = txtColor
+                if not enabled { tcR = theme.darken(txtColor, 60) }
+                // 展开滑入期间文字跟着淡入（et=1 时完全不变 ✓）
+                if et < 0.999 { tcR = theme.withAlpha(tcR, _int(_float(theme.colorA(tcR)) * et)) }
+                // ★ 2026-12-16：按**视觉墨迹中心**（inkCenterY）与行/图标中心对齐，不再用行盒中点：
+                //   行盒含 descent ⇒ 旧式 (rowH - textH)/2 再经 snapY 舍入后文字整体偏低 ~1px（与图标不相对居中）
+                float ty = r.snapY(rowY + rowH / 2.0 - textInkMid)
+                // ★ 行尾尾注（`badge`）：右对齐；文字先裁到它左边，长消息才不会压上去
+                string bdg = if i < flatBadge.len() then flatBadge[i] else ""
+                if bdg != "" {
+                    var[float, float](bw, _bth) = _font.measureString(bdg)
+                    float bdgLeft = x + w - padX - bw - 6.0
+                    var bclip = SDL_Rect.malloc()
+                    bool clipped = false
+                    if bdgLeft - tx > 8.0 {
+                        bclip.x = _int(tx); bclip.y = _int(rowY)
+                        bclip.w = _int(bdgLeft - tx - 4.0); bclip.h = _int(rowH)
+                        r.pushClipRect(bclip.to_ptr())
+                        clipped = true
+                    }
+                    r.drawText(_font, flatText[i], r.snapX(tx), ty, tcR)
+                    if clipped { r.popClipRect() }
+                    bclip.free()
+                    Color bc = badgeColor
+                    if not enabled { bc = theme.darken(badgeColor, 60) }
+                    r.drawText(_font, bdg, r.snapX(bdgLeft), ty, bc)
+                } else {
+                    r.drawText(_font, flatText[i], r.snapX(tx), ty, tcR)
+                }
+            }
+        }
+
+        // ★ 2026-12-06：行内编辑框叠在正在编辑的那一行上（照 Table：行文字跳过、最后统一画 Edit）
+        if editing and _edit != null {
+            int erow = flat_row_of(editId)
+            if erow >= 0 and erow < flatDepth.len() {
+                float erowY = r.snapY(y - dispY() + erow * rowH)
+                int edepth = flatDepth[erow]
+                float echeck = if showCheck then 18.0 else 0.0
+                float ex = x + padX + edepth * _indent + 16.0 + echeck + 4.0
+                string eimg = flatImage[erow]
+                if eimg != "" {
+                    float eisz = _imgSize
+                    if eisz <= 0.0 { eisz = rowH - 8.0 }
+                    ex = ex + eisz + imgGap
+                }
+                ex = ex + 4.0
+                float ew = x + w - padX - 12.0 - ex
+                if ew < 48.0 { ew = 48.0 }
+                _edit.set_pos(ex, erowY + 1.0)
+                _edit.set_size(ew, rowH - 2.0)
+                _edit.render(r)
+            }
+        }
+
+        // ★ 2026-10-15：**空态提示** —— 没有节点时居中显示暗色文字 ✓
+        //   （画在**裁剪区内、边框之前** ⇒ 与内容同层、不会被圆角切掉 ✓；
+        //     `measureString` 只在空态这一支调用 ⇒ 不违反"别在每帧渲染里量字"那条 ✓）
+        //   ★ 2026-12-06：宽度不够时**自动折行**（按码点断，中文没有空格）；折行结果按
+        //     "文本 + 宽度"缓存 ⇒ 空闲空态不会每帧重新量字。
+        if flatIds.len() == 0 and phText != "" {
+            if _font != null and _font.ok {
+                var[float, float](ew, eh) = _font.measureString(phText)
+                Color pc = theme.darken(txtColor, 60)
+                if not enabled { pc = theme.darken(txtColor, 90) }
+                float maxW = w - padX * 2.0 - 14.0
+                if maxW < 40.0 { maxW = 40.0 }
+                if phText != phWrapSrc or maths.abs(maxW - phWrapW) > 1.0 {
+                    phWrapSrc = phText
+                    phWrapW = maxW
+                    phLines = _wrap_text(phText, maxW)
+                }
+                int nl = phLines.len()
+                if nl <= 1 {
+                    float ex = r.snapX(x + (w - ew) / 2.0)
+                    float ey = r.snapY(y + (h - eh) / 2.0)
+                    r.drawText(_font, phText, ex, ey, pc)
+                } else {
+                    float gap = 2.0
+                    float totalH = eh * _float(nl) + gap * _float(nl - 1)
+                    float yy = r.snapY(y + (h - totalH) / 2.0)
+                    for phLines to ln2 {
+                        var[float, float](lw, _lh) = _font.measureString(ln2)
+                        float ex = r.snapX(x + (w - lw) / 2.0)
+                        r.drawText(_font, ln2, ex, yy, pc)
+                        yy = yy + eh + gap
+                    }
+                }
+            }
+        }
+
+        r.popClipRect()
+        clip.free()
+
+        r.setColor(bdrColor)
+        r.drawRoundedRect(x, y, w, h, 6.0)
+
+        float maxs = max_scroll()
+        if maxs > 0.0 {
+            float sw = 8.0
+            float sx = x + w - sw - 2.0
+            r.setColor(theme.withAlpha(sbColor, 180))
+            r.fillRoundedRect(sx, y + 2.0, sw, h - 4.0, sw / 2.0)
+            float ratio = scroll / maxs
+            float thH = maths.max(20.0, maths.min(h * h / total_h(), h - 4.0))
+            float thy = y + 2.0 + ratio * (h - 4.0 - thH)
+            r.setColor(theme.brighten(sbColor, 60))
+            r.fillRoundedRect(sx, thy, sw, thH, sw / 2.0)
+        }
+    }
+
+    func dispose() {
+        stop_edit()
+        if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null
+        _edit?.dispose(); _edit = null
+        ctxMenu?.dispose(); ctxMenu = null
+        // 纹理缓存仅丢弃引用（**不 clear**，也就**不触发 on_evict 销毁**）：其由所属渲染器在
+        // 销毁时统一释放，此处再 SDL_DestroyTexture 会造成 double-free/崩溃
+        // （见 sdl_font.leno 注释 —— 这条语义保持原样，2026-11-24 换容器时没动它）
+        texCache = null
+        imgLastPath = ""; imgLastTex = null
+    }
+
+// ==================== 运行时主题切换 ====================
+func applyTheme(Theme t) {
+    bgColor = t.bg
+    bdrColor = t.border
+    selColor = t.bgSel
+    hovColor = t.bgHover
+    txtColor = t.txt
+    sbColor = t.sb
+    lineColor = t.sep
+    arrColor = theme.darken(t.txt, 60)
+    markColor = t.txtOnAccent
+    // 同步内嵌右键菜单的配色
+    ctxMenu?.applyTheme(t)
+    _edit?.applyTheme(t)
+}
+}
+
+// 工厂
+export func createTreeView(Dict opts): TreeView {
+    TreeView t = new TreeView(); t.set(opts); return t
+}
+
+

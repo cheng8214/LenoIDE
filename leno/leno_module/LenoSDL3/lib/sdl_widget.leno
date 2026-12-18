@@ -1,0 +1,64 @@
+﻿// sdl_widget.leno — 控件统一接口（face）
+// 任何希望被 Window.run() 自动管理（接收事件 + 自动渲染）的控件都必须 impl Widget。
+// 这样新增控件只需 win.add(widget) 一行，无需再修改 sdl_window.leno。
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_renderer.leno" as ren; use ren.Renderer
+
+// ★ 2026-11-27：**可选**的"每帧推进"能力（不是所有控件都要实现）
+//   控件只返回"还在动"，续帧由窗口负责 ⇒ 不用在每个控件的 render 里手写 pump + requestRedraw。
+//   ⚠ 必须**自己**也 `core.requestRedraw()`（双保险）：万一窗口那边的续帧被节流/漏掉，
+//     还有这一条兜底 —— 之前就有一次"删掉控件侧续帧、全靠窗口"结果 Aria 滚不动 ✗
+export face Tickable {
+    func tick(float dt): bool
+}
+
+export face Widget {
+    // 布局所需：返回控件的自然尺寸（用于自动排版）
+    func get_w(): float
+    func get_h(): float
+    // 布局所需：设置控件位置（左上角）
+    func set_pos(float x, float y)
+    // 布局所需：设置控件尺寸（HBox/VBox 的 expand / stretch 会调用）
+    func set_size(float w, float h)
+    // 处理一个事件（鼠标/键盘/窗口等）
+    func process(Event ev)
+    // 用给定渲染器绘制自身
+    func render(Renderer r)
+    // 释放资源（字体、纹理等）
+    func dispose()
+}
+
+// ★ 2026-12-06：**可选**的命中测试能力 —— 容器据此把"鼠标按下 / 滚轮"只投给命中的那个子控件，
+//   不再像以前那样**广播**给所有子控件（漏写 contains 守卫的控件会"穿透"到别的控件上，
+//   例如 TreeView 的右键菜单曾在编辑器/终端上弹出来）。
+//   ⚠ 做成**可选 face** 而不是塞进 Widget：第三方自定义控件不实现它时退回**广播**
+//     ⇒ 老控件/老应用零改动、行为不变（渐进迁移）。
+export face HitTest {
+    func contains(float mx, float my): bool
+}
+
+// ★ 2026-12-07：**可选**的"显隐上报" —— 命中路由据此**跳过隐藏控件**。
+//   为什么必须加（Aria 实测）：窗口/容器的命中路由只问 `contains`，不看 `visible`
+//   ⇒ 隐藏的浮层（`win.add(panel)` + `set_visible(false)`，如 Aria 的歌词层 / 播放列表浮层）
+//     照样**盖住整块内容区抢走 mouse-down**：卡片悬停正常（motion 是广播的），
+//     但点收藏/下载/添加全部没反应，而侧栏、底栏（不在浮层矩形内）一切正常 ✗
+//   ⇒ 命中测试必须把 is_visible()==false 的控件整个跳过（连同它的子树）。
+//   做成**可选** face：没实现的第三方控件按"可见"处理，老行为不变 ✓
+export face Visible {
+    func is_visible(): bool
+}
+
+// ★ 2026-12-06：**可选**的键盘导航闸门 —— 复合控件（Table / TreeView）在"内嵌 Edit 编辑中"返回 false，
+//   窗口焦点链就不截胡 Tab / Enter / Space（否则行内改名按回车提交不了、空格也打不出来）。
+export face KeyNav {
+    func key_nav_enabled(): bool
+}
+
+// ★ 2026-12-06：**可选**的焦点上报 —— 自定义复合控件告诉窗口"真正接收键盘的是我里面那个控件"
+//   （通常是内嵌 Edit）。窗口焦点链会递归收集它 ⇒ 点进自定义复合控件也能正确聚焦、键盘只投焦点控件
+//   之后文字仍输得进去。
+//   · 没有可聚焦子控件时**返回自己**（窗口会忽略"自己" ⇒ 不再往下找）
+//   · 返回的内建控件（Edit/Button/…）窗口会自动 focus/blur；自定义控件请返回内部那个内建 Edit
+export face Focusable {
+    func focus_target(): Widget
+}

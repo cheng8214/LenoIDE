@@ -1,0 +1,544 @@
+// sdl_virtualgrid.leno — 虚拟网格（长列表只构建**可见项**，上万条也不卡）
+// ----------------------------------------------------------------------------
+// 为什么需要它：
+//   卡片墙 = 每项 6~7 个控件（Card + ImageView + 2 Label + 3 Button）。
+//   1000 项就是 7000 个控件 —— 每帧都要布局、绘制、分发事件，实测直接卡成幻灯片
+//   （内存 180MB → 498MB，一帧几百毫秒 ✗）。
+//   应用侧只能自己"分批渲染 + 滚到底再加 60"，既写不完也永远慢半拍。
+//
+// 分层（这才是正确的切法）：
+//   · 本控件只管「哪些项可见、摆在哪、怎么回收复用」
+//   · **长什么样由调用方的 build 回调决定**（框架不认识"歌曲/专辑/商品"）
+//
+// 用法：
+//   VirtualGrid g = SDL3.createVirtualGrid({
+//       w: 900, h: 600, item_w: 236, item_h: 96, gap_x: 16, gap_y: 16,
+//       count: songs.len(),
+//       build: func(int i) -> Widget { return make_card(songs[i]) },
+//   })
+//   g.set_count(n)        // 数据条数变了（切页 / 收藏变化）
+//   g.set_builder(cb)     // 数据源整体换了（闭包捕获的数组变了）
+//   g.set_scroll_y(0.0)   // 回到顶部
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_scrollphys.leno" as sph; use sph.ScrollPhys   // 物理滚动内核（与 ScrollView/Table 共用 ✓）
+import "sdl_animator.leno" as ani; use ani.Tween         // 滚动条折叠/展开渐变 ✓
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_core.leno" as core
+import "sdl_widget.leno" as wgt; use wgt.(Widget, Tickable, HitTest, Visible)
+import "sdl_opts.leno" as dochk
+import "sdl_theme.leno" as theme; use theme.Color
+import maths          // 滚动夹取 / 行列号夹取（2026-11-01 起统一走 maths.clamp(i)）
+
+func _vg_opts_keys(): Array[string] {
+    return ["x", "y", "w", "h", "item_w", "item_h", "gap_x", "gap_y",
+            "pad_x", "pad_y", "cols", "count", "scroll_color", "visible", "bar_w",
+            "bar_auto_hide", "bar_hover_color"]
+}
+
+export struct VirtualGrid impl Widget, HitTest, Tickable, Visible {
+    pri float x = 0, y = 0, w = 300, h = 200
+    pri float itemW = 200, itemH = 90
+    pri float gapX = 16, gapY = 16
+    pri float padX = 0, padY = 0
+    pri int cols = 0                       // 0 = 按宽度自动算
+    pri int count = 0
+    pri bool visible = true
+    bool enabled = true            // ★ 2026-10-29 反哺：见 set_enabled 的注释
+    pri Color sbColor = #B7A3ADAA         // 滚动条（不需要就把 alpha 传 0）
+    // 滚动条宽度（原来写死 4px，太细 ⇒ 看不见、也抓不住 ✗）
+    //   默认 10，跟 ScrollView 的 12 一个量级；要更细可以 `bar_w: 6` ✓
+    pri float barW = 10.0
+    pri bool dragging = false             // 正在拖滚动条
+    pri float barGrab = 0.0               // 按下点相对手柄顶部的偏移（拖动滚动条用）
+    // ---- 观感选项 ----
+    //   · bar_hover_color：鼠标移到控件上时滚动条**变深**（默认按 sbColor 自动加深 28）
+    //   · bar_auto_hide：鼠标不在时**只留一根 3px 提示条**，移上来才展开成完整滚动条 ✓
+    pri bool barHover = false             // 鼠标是否停在本控件上
+    pri bool barAutoHide = true
+    pri Color barHoverColor = #00000000   // 0 = 未指定 ⇒ 用 sbColor 自动加深
+
+    // 构建器：返回该项的控件（每次只对**可见项**调用 ✓）
+    //   返回 `any`（内部 `is Widget` 守卫）—— 这样调用方写 func(int):Widget 即可，
+    //   不用关心接口类型的可空写法 ✓
+    pri func(int):any builder = null
+
+    pri float scrollY = 0.0
+    // ★ 2026-11-27：物理滚动（与 ScrollView / Table 共用 `sdl_scrollphys`）
+    //   位置仍是 scrollY（虚拟化的行列计算按它走），内核只持有速度 + 弹性越界量：
+    //   滚轮不再"一格跳 60px"，撞到底会回弹 ✓
+    pri ScrollPhys phys
+    pri Tween barA          // 滚动条折叠/展开渐变（3px ↔ barW）
+    // ★ 2026-11-27：**触摸拖动滚动**（手机上唯一能滚卡片墙的手势）
+    //   只对"手指"生效（`ev.isTouchLike()`）：桌面鼠标左键要留给卡片的点击/拖拽 ✓
+    //   panSt：0 空闲 / 1 按下但未过阈值（卡片点击照常）/ 2 拖动中
+    pri int panSt = 0
+    pri float panX0 = 0.0, panY0 = 0.0
+    pri float panLastY = 0.0
+    pri int panNs = 0
+    pri float panThr = 6.0
+
+    // ---- 槽位表（真正的"复用"在这里）----
+    //   cells[slot]     = 已建好的控件（null 表示空槽）
+    //   cellItem[slot]  = 该槽当前绑定第几项（-1 = 空槽）
+    //   itemSlot[item]  = 该项占着哪个槽（-1 = 还没建）
+    pri Array[any] cells = []
+    pri Array[int] cellItem = []
+    pri Array[int] itemSlot = []
+
+    pri bool _loaded = false
+    pri bool draggingSb = false
+    pri float dragOff = 0.0
+    // 渲染时把自己裁到矩形内（滚出视口的项不许画出来 ✓）
+    pri core.SDL_Rect? _clipR = null
+
+    // ==================== 初始化 ====================
+    func set(Dict opts) {
+        x = opts.get("x", 0)
+        y = opts.get("y", 0)
+        w = opts.get("w", 300)
+        h = opts.get("h", 200)
+        itemW = opts.get("item_w", 200)
+        itemH = opts.get("item_h", 90)
+        gapX = opts.get("gap_x", 16)
+        gapY = opts.get("gap_y", 16)
+        padX = opts.get("pad_x", 0)
+        padY = opts.get("pad_y", 0)
+        cols = opts.get("cols", 0)
+        visible = opts.get("visible", true)
+        if opts.get("scroll_color") is Color => t { sbColor = t }
+        barW = opts.get("bar_w", 10.0)
+        if barW < 2.0 { barW = 2.0 }
+        barAutoHide = opts.get("bar_auto_hide", true)
+        if opts.get("bar_hover_color") is Color => hc { barHoverColor = hc }
+        if itemW < 1.0 { itemW = 1.0 }
+        if itemH < 1.0 { itemH = 1.0 }
+        int n = opts.get("count", 0)
+        set_count(n)
+        _loaded = true
+    }
+
+    // ==================== 对外接口 ====================
+    func set_count(int n) {
+        if n < 0 { n = 0 }
+        count = n
+        itemSlot = []
+        for n to _ { itemSlot.add(-1) }
+        release_all()                     // 数据条数变了 ⇒ 旧控件全部作废 ✓
+        clamp_scroll()
+        core.markFrameRedraw()
+    }
+
+    func get_count(): int { return count }
+
+    func set_builder(func(int):any cb) {
+        builder = cb
+        release_all()                     // 数据源换了，旧控件绑的是旧数据 ✓
+        core.markFrameRedraw()
+    }
+
+    func set_scroll_y(float v) {
+        phys.kill()          // 程序定位：掐掉残余速度/回弹（否则"设到 0"又被推走 ✗）
+        scrollY = v
+        clamp_scroll()
+        core.markFrameRedraw()
+    }
+    func get_scroll_y(): float { return scrollY }
+    // ★ 2026-11-27：物理状态只读窗口（自测断言 / 应用做"滚动中"效果）
+    //   速度单位 px/秒；越界量正 = 越过下界、负 = 越过上界
+    func get_scroll_velocity(): float { return phys.velY }
+    func get_overscroll_y(): float { return phys.overY }
+    func is_scrolling(): bool { return phys.is_moving() }
+
+    func set_visible(bool v) { visible = v }
+    func is_visible(): bool { return visible }
+    // ★ 2026-10-29 反哺：原来只有 visible、没有 enabled ⇒ 加载中想"显示占位但禁止点"
+    //   做不到（只能藏起来，卡片会闪 ✗）。补成与其它控件一致 ✓
+    func set_enabled(bool v) { enabled = v }
+
+    // ==================== 布局计算 ====================
+    pri func cols_now(): int {
+        int c = cols
+        if c <= 0 {
+            float gw = w - padX * 2.0
+            if gw < itemW { return 1 }
+            c = _int((gw + gapX) / (itemW + gapX))
+        }
+        if c < 1 { c = 1 }
+        return c
+    }
+
+    pri func rows_now(): int {
+        int c = cols_now()
+        if count <= 0 { return 0 }
+        return (count + c - 1) / c          // 向上取整
+    }
+
+    pri func total_h(): float {
+        int r = rows_now()
+        if r <= 0 { return 0.0 }
+        return padY * 2.0 + _float(r) * itemH + _float(r - 1) * gapY
+    }
+
+    pri func max_scroll(): float {
+        return maths.max(0.0, total_h() - h)
+    }
+
+    pri func clamp_scroll() {
+        // ★ 2026-11-01：手写两行夹取 ⇒ maths.clamp（滚动控件统一口径）
+        scrollY = maths.clamp(scrollY, 0.0, max_scroll())
+    }
+    // ---- 物理滚动：绘制偏移（含弹性越界）+ 每帧推进 ----
+    pri func dispY(): float { return scrollY + phys.overY }
+    // ★ 2026-11-27：**每帧推进交给窗口**（Tickable）—— 不再在 render 里 pump
+    func tick(float dt): bool {
+        if dt <= 0.0 { return false }
+        bool m = false
+        // 手指跟手期间不积分（1:1 由 `phys.drag` 直接改位置，再叠惯性就"抢方向盘"✗）
+        if panSt != 2 {
+            var[float, float](_nx, ny) = phys.step(scrollY, scrollY, dt, 0.0, max_scroll())
+            if ny != scrollY { scrollY = ny; m = true }
+        }
+        if barA.step(dt) { m = true }
+        if m { core.markFrameRedraw() }
+        bool mv = phys.is_moving() or barA.is_moving()
+        if mv { core.requestRedraw() }   // 双保险
+        return mv
+    }
+
+    // 可见行区间（上下各留 1 行缓冲，滚动时不会露白 ✓）
+    pri func row_range(): Array[int] {
+        int c = cols_now()
+        int r = rows_now()
+        if r <= 0 or c <= 0 { return [0, -1] }
+        float step = itemH + gapY
+        // 用 `dispY()`（含弹性越界）⇒ 回弹时不会露出没建的空槽 ✓
+        int first = _int((dispY() - padY) / step) - 1
+        int last = _int((dispY() + h - padY) / step) + 1
+        // ★ 2026-11-01：行列号夹取走 maths.clampi（int 版，比 if 更贴语义）
+        first = maths.clampi(first, 0, r - 1)
+        last = maths.clampi(last, 0, r - 1)
+        return [first, last]
+    }
+
+    pri func item_pos(int item): Array[float] {
+        int c = cols_now()
+        if c < 1 { c = 1 }
+        int row = item / c
+        int col = item - row * c
+        float ix = x + padX + _float(col) * (itemW + gapX)
+        float iy = y + padY + _float(row) * (itemH + gapY) - dispY()
+        return [ix, iy]
+    }
+
+    // ==================== 槽位管理 ====================
+    pri func release_all() {
+        for cells.len() to k {
+            var cw = cells[k]
+            if cw is Widget => ww { ww.dispose() }
+            cells[k] = null
+        }
+        cells = []
+        cellItem = []
+    }
+
+    pri func free_slot(): int {
+        for cells.len() to k {
+            if cellItem[k] < 0 { return k }
+        }
+        cells.add(null)
+        cellItem.add(-1)
+        return cells.len() - 1
+    }
+
+    // 按当前可见范围同步槽位：离屏的回收、新进视野的构建（只动跨行的那些 ✓）
+    pri func sync_cells() {
+        if builder == null { return }
+        Array[int] rg = row_range()
+        int first = rg[0]
+        int last = rg[1]
+        if last < first {
+            // 没有任何可见项 ⇒ 全部回收
+            for cellItem.len() to k {
+                if cellItem[k] >= 0 {
+                    var cw = cells[k]
+                    if cw is Widget => ww { ww.dispose() }
+                    itemSlot[cellItem[k]] = -1
+                    cells[k] = null
+                    cellItem[k] = -1
+                }
+            }
+            return
+        }
+        int c = cols_now()
+        int lo = first * c
+        int hi = last * c + c - 1
+        if hi > count - 1 { hi = count - 1 }
+
+        // ① 回收：不在 [lo, hi] 的槽
+        for cellItem.len() to k {
+            int it = cellItem[k]
+            if it < 0 { continue }
+            if it < lo or it > hi {
+                var cw = cells[k]
+                if cw is Widget => ww { ww.dispose() }
+                itemSlot[it] = -1
+                cells[k] = null
+                cellItem[k] = -1
+            }
+        }
+        // ② 构建：视野里还没有控件的项
+        for lo : hi to it {
+            if itemSlot[it] >= 0 { continue }
+            var nw = builder(it)
+            if nw is Widget => ww2 {
+                int slot = free_slot()
+                cells[slot] = ww2
+                cellItem[slot] = it
+                itemSlot[it] = slot
+            }
+        }
+    }
+
+    // ==================== 控件接口 ====================
+    func get_w(): float { return w }
+    func get_h(): float { return h }
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    // ★ 2026-10-29 反哺：内部 `barHover` 就是"鼠标停在本控件上" ⇒ 语义正好，直接暴露 ✓
+    func is_hover(): bool { return barHover }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) {
+        w = sw; h = sh
+        clamp_scroll()
+    }
+
+    // ★ 2026-12-06：HitTest —— 容器把指针按键/滚轮只投给命中的子控件（见 sdl_widget.HitTest）
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + get_w() and my >= y and my <= y + get_h()
+    }
+
+    func process(Event ev) {
+        if not _loaded or not visible or not enabled { return }
+        var[float, float](mx, my) = ev.mousePos()
+        if ev.isMouseWheel() { mx = ev.wheelMouseX(); my = ev.wheelMouseY() }
+
+        // 失焦兜底：拖拽中途 Alt+Tab / 切走窗口会**丢掉 up 事件** ⇒ 必须归零，
+        //   否则 dragging 永远为真、之后鼠标一动就跟着"拖"（照 ScrollView 的纪律 ✓）
+        if ev.isWindowFocusLost() { dragging = false; barHover = false; panSt = 0; phys.velY = 0.0 }
+
+        // ★ 2026-11-27：**手指拖动 = 滚动**（手机上唯一能滚卡片墙的手势；桌面左键语义不变 ✓）
+        if ev.isTouchLike() {
+            if ev.isMouseButtonDown() and ev.mouseButton() == 1 {
+                var[float, float](tx0, ty0) = ev.mousePos()
+                if tx0 >= x and tx0 <= x + w and ty0 >= y and ty0 <= y + h {
+                    panSt = 1; panX0 = tx0; panY0 = ty0; panLastY = ty0
+                    phys.velY = 0.0; panNs = 0
+                }
+            } else if ev.isMouseMotion() and panSt != 0 {
+                var[float, float](pmx, pmy) = ev.mousePos()
+                if panSt == 1 {
+                    if maths.abs(pmx - panX0) > panThr or maths.abs(pmy - panY0) > panThr { panSt = 2 }
+                }
+                if panSt == 2 {
+                    float ddy = pmy - panLastY
+                    panLastY = pmy
+                    // 速度按 move 事件的**真实时间差**算成 px/秒 ⇒ 帧率无关 ✓
+                    int nowNs = core.getTicksNS()
+                    float dts = 0.0166667
+                    if panNs != 0 {
+                        int dn = nowNs - panNs
+                        if dn > 0 {
+                            dts = _float(dn) / 1000000000.0
+                            if dts < 0.002 { dts = 0.002 }
+                            if dts > 0.1 { dts = 0.1 }
+                        }
+                    }
+                    panNs = nowNs
+                    phys.velY = maths.clamp(-ddy / dts, -4000.0, 4000.0)
+                    phys.velDrag = true
+                    var[float, float](_nx, ny) = phys.drag(0.0, ddy, 0.0, scrollY, 0.0, max_scroll())
+                    scrollY = ny
+                    core.markFrameRedraw()
+                    core.requestRedraw()
+                    return
+                }
+            } else if ev.isMouseButtonUp() and panSt != 0 {
+                bool wasPan = (panSt == 2)
+                panSt = 0
+                if wasPan { core.markFrameRedraw(); return }
+            }
+        }
+
+        // 自动隐藏 / 悬停变深：鼠标进出本控件时**只请求一次重绘**（不是每帧 ✓）
+        bool inNow = mx >= x and mx <= x + w and my >= y and my <= y + h
+        if inNow != barHover {
+            barHover = inNow
+            core.markFrameRedraw()
+        }
+
+        // 滚动条交互**优先于内容**（否则按下会被卡片吃掉 ⇒ 拖不动 ✗）
+        if ev.isMouseButtonDown() and ev.mouseButton() == 1 {
+            if on_bar(mx, my) {
+                bar_down(mx, my)
+                core.markFrameRedraw()
+                return
+            }
+        }
+        if ev.isMouseButtonUp() and ev.mouseButton() == 1 {
+            if dragging { dragging = false; return }
+        }
+        if ev.isMouseMotion() and dragging {
+            bar_drag(mx, my)
+            core.markFrameRedraw()
+            return
+        }
+
+        // 滚轮：只在自己身上生效
+        if ev.isMouseWheel() and mx >= x and mx <= x + w and my >= y and my <= y + h {
+            // ★ 2026-12-08：标记滚轮已用（嵌在滚动区里时外层别跟着滚，与 Table/ListBox 同一修法）
+            ev.consumeWheel()
+            // ★ 2026-11-27：物理滚动 —— 只叠加速度，推进在 render 的 pump_scroll ✓
+            phys.kick(0.0, -ev.wheelY() * 60.0)
+            core.markFrameRedraw()
+            core.requestRedraw()      // 下一帧也得有人要（否则"滚了不动"✗）
+            return
+        }
+        // 其余事件转给**当前可见**的项（避免滚动事件被重复消费 ✓）
+        //   ⚠ 子控件的回调里可能 `rebuild_content()` ⇒ `set_count` 会把槽位表清空，
+        //     而循环还在用旧长度 ⇒ 直接数组越界（实测：点卡片播放必崩 ✗）
+        //   ⇒ 每轮都重新取长度，越界就停 ✓
+        int kk = 0
+        while kk < cellItem.len() {
+            if cellItem[kk] >= 0 {
+                var cw = cells[kk]
+                if cw is Widget => ww { ww.process(ev) }
+            }
+            kk++
+            if kk > 10000 { break }          // 兜底：防止回调里疯狂加项导致死循环
+        }
+    }
+
+    func render(Renderer r) {
+        if not _loaded or not visible { return }
+        // 推进（滚动/滚动条）由窗口的 Tickable.tick() 负责 ✓
+        sync_cells()
+        // ★ 必须裁剪到自己这块矩形：滚出视口的项会被画到外面
+        //   （不裁的话卡片会盖住上面的标题、下面的播放条 —— 实测"滚动后穿模" ✗）
+        if _clipR == null { _clipR = core.SDL_Rect.malloc() }
+        _clipR.x = _int(x); _clipR.y = _int(y)
+        _clipR.w = _int(w) + 1; _clipR.h = _int(h) + 1
+        r.pushClipRect(_clipR.to_ptr())
+        int kk = 0
+        while kk < cellItem.len() {
+            int it = cellItem[kk]
+            if it >= 0 {
+                Array[float] pos = item_pos(it)
+                var cw = cells[kk]
+                if cw is Widget => ww {
+                    ww.set_pos(pos[0], pos[1])
+                    ww.set_size(itemW, itemH)
+                    ww.render(r)
+                }
+            }
+            kk++
+        }
+        r.popClipRect()
+        draw_scrollbar(r)
+    }
+
+    // ==================== 滚动条（可见 + 可拖）====================
+    //   手柄几何 [x, y, w, h]；总高不超过视口（m <= 0）时返回全 0 = 不画也不响应 ✓
+    pri func thumb(): Array[float] {
+        Array[float] r = [0.0, 0.0, 0.0, 0.0]
+        float m = max_scroll()
+        if m <= 0.0 { return r }
+        float th = h * h / total_h()
+        if th < 28.0 { th = 28.0 }             // 太短抓不住 ⇒ 下限 28
+        if th > h { th = h }
+        float ty = y + (h - th) * (scrollY / m)
+        r[0] = x + w - barW - 2.0
+        r[1] = ty
+        r[2] = barW
+        r[3] = th
+        return r
+    }
+
+    // 命中区：手柄左右各外扩 4px + 视口高度内（细条也好抓 ✓）
+    pri func on_bar(float mx, float my): bool {
+        var t = thumb()
+        if t[2] <= 0.0 { return false }
+        return mx >= t[0] - 4.0 and mx <= t[0] + t[2] + 4.0 and my >= y and my <= y + h
+    }
+
+    // 按下：落在手柄上 ⇒ 接着拖；落在轨道上 ⇒ 手柄中心跳过来再拖 ✓
+    pri func bar_down(float mx, float my) {
+        var t = thumb()
+        if my >= t[1] and my <= t[1] + t[3] {
+            barGrab = my - t[1]
+        } else {
+            barGrab = t[3] / 2.0
+        }
+        dragging = true
+        bar_drag(mx, my)
+    }
+
+    pri func bar_drag(float mx, float my) {
+        var t = thumb()
+        float m = max_scroll()
+        float span = h - t[3]
+        phys.kill()          // 拖滚动条 1:1 跟手 ⇒ 掐掉惯性/回弹（否则"拽不住"✗）
+        if span > 1.0 { scrollY = (my - barGrab - y) / span * m }
+        clamp_scroll()
+    }
+
+    // 滚动条：总高超过视口才画（宽度 barW，贴右边缘内侧）
+    //   两种观感（默认都开）：
+    //   · 鼠标不在 ⇒ **自动隐藏**成 3px 提示条（让人知道"这里有滚动条"，但不抢视线 ✓）
+    //   · 鼠标移上来 ⇒ 展开成完整轨道 + 手柄，并且**颜色变深**（bar_hover_color / 自动加深）
+    pri func draw_scrollbar(Renderer r) {
+        if theme.colorA(sbColor) <= 0 { return }
+        var t = thumb()
+        if t[2] <= 0.0 { return }
+
+        // ★ 2026-11-27：折叠/展开**渐变**（ba：0 = 3px 细条、1 = 完整轨道+手柄）
+        //   以前是布尔 fold ⇒ 鼠标一进 3px↔barW 硬跳 ✗（与 ScrollView/Table 同一套）
+        bool hot = barHover or dragging
+        barA.set_target(if hot then 1.0 else 0.0)   // 进度在 tick() 里推进 ✓
+        float ba = if barAutoHide then barA.value() else 1.0
+
+        // ① 细提示条（永远画，宽度跟着 ba 长）
+        float hw = 3.0 + (t[2] - 3.0) * ba
+        int ha = theme.colorA(sbColor) / 2
+        r.setColor((ha << 24) | (sbColor & 0x00FFFFFF))
+        r.fillRoundedRect(x + w - hw - 2.0, y + 2.0, hw, h - 4.0, hw / 2.0)
+        if ba <= 0.01 { return }
+
+        // ② 展开部分（轨道 + 手柄）：靠 alpha 淡入
+        Color bar = sbColor
+        if hot {
+            bar = if theme.colorA(barHoverColor) > 0 then barHoverColor
+                  else theme.darken(sbColor, 45)
+        }
+        // 轨道（1/4 透明度）：让人一眼看出"这里有一条滚动条" ✓
+        //   只画手柄时，浅色背景上很容易被当成装饰线看不见 ✗
+        int ta = _int(_float(theme.colorA(bar)) / 4.0 * ba)
+        r.setColor((ta << 24) | (bar & 0x00FFFFFF))
+        r.fillRoundedRect(t[0], y + 2.0, t[2], h - 4.0, t[2] / 2.0)
+        // 手柄（满透明度，按 ba 淡入）
+        r.setColor(theme.withAlpha(bar, _int(255.0 * ba)))
+        r.fillRoundedRect(t[0], t[1], t[2], t[3], t[2] / 2.0)
+    }
+
+    func dispose() {
+        release_all()
+        itemSlot = []
+        builder = null
+    }
+}
+
+// ==================== 工厂 ====================
+export func createVirtualGrid(Dict opts): VirtualGrid {
+    VirtualGrid g = new VirtualGrid()
+    g.set(opts)
+    return g
+}

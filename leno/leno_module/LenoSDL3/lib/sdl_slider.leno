@@ -1,0 +1,342 @@
+// sdl_slider.leno — 滑块控件
+// 通过 win.addSlider({...}) 创建，拖拽 thumb 或在轨道上点击设定数值，回调 on_change(float)
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import "sdl_font.leno" as fnt; use fnt.Font
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_core.leno" as core; use core.SystemCursor
+import "sdl_widget.leno" as wgt; use wgt.(Widget, HitTest, Visible)
+import "sdl_tooltip.leno" as tip
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+use theme.Color
+import maths
+
+
+export struct Slider impl Widget, HitTest, Themeable, Visible {
+    float x = 0.0, y = 0.0, w = 200.0, h = 24.0
+    float minV = 0.0, maxV = 100.0, value = 0.0
+    float step = 0.0
+    pri bool vertical = false
+    pri string fontPath = ""; float _fontSize = 15.0; pri int fontStyle = 0; Font? _font
+    pri Color trkColor = #2C2E36FF     // 轨道背景色
+    pri Color fillColor = #3C96EBFF     // 已选填充色
+    pri Color thumbColor = #EBEBF5FF   // 滑块色
+    pri Color txtColor = #EBEBF5FF     // 文字色
+    pri int cursor = SystemCursor.POINTER
+    bool hover = false; pri bool wasHover = false; bool _dragging = false; bool enabled = true; bool visible = true; bool _loaded = false
+    string _tip = ""           // 悬停提示文本（空 = 不提示）
+    pri bool  showValue = true     // 是否画右侧/下侧的数值文本（show_value ✓）
+    // ★ 2026-11-16：**渐变轨道**（调色盘的 R/G/B/A 滑杆就靠它）
+    //   设了 from/to 就**不画**"单色轨道 + 已选填充"，改成整条画线性渐变（左 from → 右 to）
+    //   ⇒ 一眼能看出"往右更红 / 更绿 / 更不透明"；滑块照旧只表示当前值 ✓
+    //   用法：`createSlider({..., track_from: c1, track_to: c2})` 或运行时 `set_track_gradient(c1, c2)`
+    pri bool  gradOn = false
+    pri Color gradFrom = 0
+    pri Color gradTo = 0
+    pri float fontH = 0.0          // 字体行高缓存（字体不变时为常量，避免每帧 measureString）
+    pri func(float):void onChange
+
+    pri func quantize(float v): float {
+        if step > 0.0 { v = maths.round(v / step) * step }
+        return maths.max(minV, maths.min(v, maxV))
+    }
+
+    pri func ensure_font() {
+        if _font == null or not _font.ok {
+            if _font != null and _font.ok { fnt.releaseFont(_font) }
+            // ★ 2026-12-10：样式在申请时给（字形进池键），不在共享 Font 上 setStyle（否则同字号控件一起变样）
+            if fontPath != "" { _font = fnt.acquireFont(fontPath, _fontSize, fontStyle) }
+            else { _font = fnt.acquireFontAuto(_fontSize, fontStyle) }
+            if _font.ok { var[float, float](_agw, _agh) = _font.measureString("Ag"); fontH = _agh }
+        }
+    }
+
+    // ==================== set 初始化 ====================
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        trkColor = th.bgAlt
+        fillColor = th.accent
+        thumbColor = th.txt
+        txtColor = th.txt
+        x      = opts.get("x", 0)
+        y      = opts.get("y", 0)
+        w      = opts.get("w", 200)
+        h      = opts.get("h", 24)
+        minV   = opts.get("min", 0.0)
+        maxV   = opts.get("max", 100.0)
+        value  = opts.get("value", 0.0)
+        step   = opts.get("step", 0.0)
+        vertical = opts.get("vertical", false)
+        _fontSize = opts.get("font_size", 15)
+        fontPath = opts.get("font_path", "")
+        fontStyle = opts.get("font_style", 0)
+
+        // 颜色：opts 未传则保持默认值
+        if opts.get("track_color") is Color => t { trkColor = t }
+        if opts.get("fill_color") is Color => t { fillColor = t }
+        if opts.get("thumb_color") is Color => t { thumbColor = t }
+        // ★ 2026-10-25：数值文本开关（默认 true = 历史行为不变 ✓）——
+        //   音量条那种"只要一根细条"的场合，右侧多出来的 "68.0" 很碍眼 ✗
+        showValue = opts.get("show_value", true)
+        if opts.get("text_color") is Color => t { txtColor = t }
+        // 渐变轨道：**两端都给**才启用（只给一半没有意义 ⇒ 保持普通单色轨道 ✓）
+        int gN = 0
+        if opts.get("track_from") is Color => a { gradFrom = a; gN = gN + 1 }
+        if opts.get("track_to") is Color => b { gradTo = b; gN = gN + 1 }
+        if gN >= 2 { gradOn = true }
+
+        cursor = opts.get("cursor", SystemCursor.POINTER)
+        enabled = opts.get("enabled", true)
+        visible = opts.get("visible", true)
+        // hover/_wasHover/_dragging 默认见字段声明
+        _tip = opts.get("tip", "")
+        value = maths.max(minV, maths.min(value, maxV))
+        ensure_font()
+        _loaded = true
+    }
+
+    // ==================== 设置方法 ====================
+    // ★ 2026-11-17：值真变了才重绘（见 sdl_label.set_text 的注释 ✓ —— 应用才能关掉定时器 autoRedraw）
+    func set_value(float v)    {
+        float nv = quantize(v)
+        if nv != value {
+            value = nv
+            core.markFrameRedraw()      // 值变了才画（局部重绘已删除 ⇒ 整窗 ✓）
+            if onChange != null { onChange(value) }
+        }
+    }
+    func set_tip(string t)      { _tip = t }
+    func get_value(): float     { return value }
+    func set_range(float lo, float hi) { minV = lo; maxV = hi; value = maths.max(minV, maths.min(value, maxV)) }
+    func set_enabled(bool e)     { enabled = e }
+    func set_visible(bool v)      { visible = v }
+    func is_visible(): bool       { return visible }
+    func set_font_size(float s)  { _fontSize = s; if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null }
+    func get_x(): float          { return x }
+    func get_y(): float          { return y }
+    func get_w(): float          { return w }
+    func get_h(): float          { return h }
+    // ★ 2026-10-29 反哺：内部已有 hover 字段（用于绘制），但没暴露 ⇒ 补齐 ✓
+    func is_hover(): bool        { return hover }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { w = sw; h = sh }
+
+    // ★ 2026-10-31 反哺：**单槽语义** —— 重复注册会**静默顶掉**前一个回调。
+    //   实测踩过：设置窗的「蒙版透明度」滑块注册了两处 `on_change`（新写的带实时预览、
+    //   旧的那份还留在 40 行之后），后注册的把前一个整个替换掉 ⇒ 表现是"拖了没反应"，
+    //   而且编译、运行都不报任何错，只能靠肉眼比对两处代码 ✗
+    //   ⇒ 至少打一行日志让人看见（保留"后覆盖前"的既有语义，不改变行为 ✓）
+    func on_change(func(float):void cb) {
+        if onChange != null and cb != null {
+            print("[warn] Slider.on_change 被重复注册：前一个回调已丢弃（同一控件只有一个槽位）\n")
+        }
+        onChange = cb
+    }
+
+    // ==================== 焦点（供窗口的"焦点链"调用 ✓ 2026-10-13 第三批）====================
+    //   键盘语义：←/↓ 减、→/↑ 加（垂直滑块同样能用 ✓）、Home / End 到两端 ✓
+    //   ★ 微调**只走 `set_value`** ✓ —— 量化 / 夹取 / 回调全在它里面 ⇒ 与鼠标那条路同口径 ✓
+    //   ⚠ `activate()`（Enter/Space）对滑块**没有标准语义** ⇒ 空实现 ✓
+    //     （但仍要有这个方法 ⇒ 它才能进窗口那张类型表、焦点链才能停到它身上 ✓）
+    bool focusable = true
+    bool focused = false
+    func set_focusable(bool b) { focusable = b; if not b { focused = false } }
+    func is_focusable(): bool { return focusable }
+    func focus() { if focusable and not focused { focused = true; core.markFrameRedraw() } }
+    func blur() { if focused { focused = false; core.markFrameRedraw() } }
+    func is_focused(): bool { return focused }
+    func activate() { }                  // 滑块按 Enter/Space 无标准语义 ✓（留给应用自己扩展 ✓）
+    // 键盘微调（由 `process` 调用 ✓）：步长用 `step`，没设就取范围的 1/100 ✓
+    pri func nudge(int sc) {
+        float stp = if step > 0.0 then step else (maxV - minV) / 100.0
+        if stp <= 0.0 { stp = 1.0 }
+        if sc == core.Scancode.LEFT or sc == core.Scancode.DOWN { set_value(value - stp) }
+        eif sc == core.Scancode.RIGHT or sc == core.Scancode.UP { set_value(value + stp) }
+        eif sc == core.Scancode.HOME { set_value(minV) }
+        eif sc == core.Scancode.END { set_value(maxV) }
+    }
+    // 运行时开关渐变轨道（调色盘要按通道换渐变时用；传 0,0 不会触发，用 clear ✓）
+    func set_track_gradient(Color a, Color b) { gradFrom = a; gradTo = b; gradOn = true }
+    func clear_track_gradient() { gradOn = false }
+
+    func draw_focus_ring(Renderer r) {
+        if not focused { return }
+        Theme th = theme.getTheme()
+        r.setColor(th.accentFocus)
+        r.drawRect(x - 2.0, y - 2.0, w + 4.0, h + 4.0)
+    }
+
+    // 当前值在轴上的归一化比例 [0,1]
+    pri func ratio(): float {
+        float span = maxV - minV
+        if span <= 0.0 { return 0.0 }
+        return maths.max(0.0, maths.min((value - minV) / span, 1.0))
+    }
+
+    pri func thumb_radius(): float {
+        if vertical { return maths.max(6.0, maths.min(w * 0.45, 40.0)) }
+        return maths.max(6.0, maths.min(h * 0.45, 40.0))
+    }
+
+    func contains(float mx, float my): bool {
+        float pad = thumb_radius() + 4.0
+        if vertical { return mx >= x - pad and mx <= x + w + pad and my >= y and my <= y + h }
+        return mx >= x and mx <= x + w and my >= y - pad and my <= y + h + pad
+    }
+
+    // 把鼠标坐标换算为值（用于拖拽与点击）
+    pri func value_from_pos(float p): float {
+        float rad = thumb_radius()
+        float span
+        if vertical { span = h - 2.0 * rad } else { span = w - 2.0 * rad }
+        float t
+        if vertical { t = (y + h - rad - p) / span } else { t = (p - (x + rad)) / span }
+        if t < 0.0 { t = 0.0 }
+        if t > 1.0 { t = 1.0 }
+        return quantize(minV + t * (maxV - minV))
+    }
+
+    // ==================== 交互 ====================
+    func process(Event ev) {
+        if not _loaded { return }
+        if not visible { return }
+        if not enabled { hover = false; _dragging = false; return }
+        // 弹层捕获：事件落在“他人的弹层（如打开的菜单/下拉）范围内时忽略，避免穿透到下层控件
+        var[float, float](mx, my) = ev.mousePos()
+        if ev.isMouseWheel() { mx = ev.wheelMouseX(); my = ev.wheelMouseY() }
+        if core.inPopupCapture(mx, my) { return }
+
+        // ★ 2026-10-13：键盘微调 —— `focused` 是**自己**的焦点标记 ✓
+        //   （键事件是"广播给所有控件"的 ⇒ 必须自己按焦点过滤 ✓ 与 Edit 的做法一致 ✓）
+        //   不聚焦时**不消费**任何键 ⇒ 不影响别的控件 ✓（窗口那边只拦 Tab/Enter/Space ✓）
+        if focused and ev.isKeyDown() { nudge(ev.scancode()) }
+
+
+        if ev.isMouseMotion() {
+            wasHover = hover
+            hover = contains(mx, my)
+            // 拖拽中：即使移出控件也要继续更新
+            // 注意：motion 事件不触发整窗重绘，控件必须主动 markFrameRedraw()
+            if _dragging {
+                if vertical { value = value_from_pos(my) } else { value = value_from_pos(mx) }
+                if onChange != null { onChange(value) }
+                core.markFrameRedraw()
+            } else if wasHover != hover {
+                core.markFrameRedraw()   // hover 状态变化也需重绘（thumb 高亮）
+            }
+            if cursor >= 0 {
+                if hover or _dragging {
+                    core.requestCursor(cursor)
+                }
+            }
+            // 悬停提示：hover 时上报；离开由 tipEndMotion 统一清除
+            if hover and _tip != "" { var[float, float](_tx, _ty) = ev.mousePos(); tip.tipReport(_tip, _tx, _ty) }
+        }
+
+        if ev.isMouseButtonUp() { _dragging = false }
+
+        if ev.isMouseButtonDown() and not _dragging {
+            var[float, float](_cx, _cy) = ev.mousePos()
+            if contains(_cx, _cy) {
+                _dragging = true
+                if vertical { value = value_from_pos(_cy) } else { value = value_from_pos(_cx) }
+                if onChange != null { onChange(value) }
+            }
+        }
+    }
+
+    // ==================== 渲染 ====================
+    func render(Renderer r) {
+        if not _loaded { return }
+        if not visible { return }
+        ensure_font()
+        float rad = thumb_radius()
+        float baseWH
+        if vertical { baseWH = w } else { baseWH = h }
+        float tk = maths.max(3.0, maths.min(baseWH * 0.4, 30.0))   // 轨道厚度
+        float span
+        if vertical { span = h - 2.0 * rad } else { span = w - 2.0 * rad }
+
+        // 轨道背景：渐变模式画整条渐变（不再叠"已选填充"，否则渐变被盖掉 ✗）
+        float ratio = ratio()
+        if gradOn {
+            Color g1 = gradFrom
+            Color g2 = gradTo
+            if not enabled { g1 = theme.darken(g1, 60); g2 = theme.darken(g2, 60) }
+            if vertical {
+                // 竖向：下 = from、上 = to（与"从底向上长"的直觉一致 ✓）
+                float tx = x + (w - tk) / 2.0
+                r.fillGradientRoundedRect(tx, y + rad, tk, span, tk / 2.0, g2, g1, 0)
+            } else {
+                float ty = y + (h - tk) / 2.0
+                r.fillGradientRoundedRect(x + rad, ty, span, tk, tk / 2.0, g1, g2, 1)
+            }
+        } else {
+            Color tC = trkColor
+            if not enabled { tC = theme.darken(trkColor, 60) }
+            r.setColor(tC)
+            if vertical {
+                float tx = x + (w - tk) / 2.0
+                r.fillRoundedRect(tx, y + rad, tk, span, tk / 2.0)
+            } else {
+                float ty = y + (h - tk) / 2.0
+                r.fillRoundedRect(x + rad, ty, span, tk, tk / 2.0)
+            }
+
+            // 已选填充
+            Color fC = fillColor
+            if not enabled { fC = theme.darken(fillColor, 60) }
+            r.setColor(fC)
+            if vertical {
+                float tx = x + (w - tk) / 2.0
+                float fillH = tk / 2.0 + ratio * span   // 从底向上填充
+                r.fillRoundedRect(tx, y + h - rad - fillH, tk, fillH, tk / 2.0)
+            } else {
+                float ty = y + (h - tk) / 2.0
+                float fillW = tk / 2.0 + ratio * span
+                r.fillRoundedRect(x + rad, ty, fillW, tk, tk / 2.0)
+            }
+        }
+
+        // thumb
+        float cx, cy
+        if vertical { cx = x + w / 2.0; cy = y + h - rad - ratio * span }
+        else         { cx = x + rad + ratio * span; cy = y + h / 2.0 }
+        Color kC = thumbColor
+        if hover or _dragging { kC = theme.brighten(thumbColor, 15) }
+        if not enabled { kC = theme.darken(thumbColor, 60) }
+        r.setColor(kC)
+        r.fillCircle(cx, cy, rad)
+
+        // 数值文字（show_value:false ⇒ 一根干净的细条 ✓）
+        if showValue and _font != null and _font.ok {
+            string label = value as string
+            float th = fontH
+            float ty; float tx
+            if vertical { ty = y + h + 6.0; var[float, float](_lw, _lh) = _font.measureString(label); tx = x + w / 2.0 - _lw / 2.0 }
+            else { ty = y + h / 2.0 - th / 2.0; tx = x + w + 8.0 }
+            Color tcC = txtColor
+            if not enabled { tcC = theme.darken(txtColor, 60) }
+            r.drawText(_font, label, tx, ty, tcC)
+        }
+    }
+
+    func dispose() {
+        if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null
+    }
+
+    func applyTheme(Theme t) {
+        trkColor = t.bgAlt
+        fillColor = t.accent
+        thumbColor = t.txt
+        txtColor = t.txt
+    }
+}
+
+// 工厂
+export func createSlider(Dict opts): Slider {
+    Slider s = new Slider(); s.set(opts); return s
+}
+
+

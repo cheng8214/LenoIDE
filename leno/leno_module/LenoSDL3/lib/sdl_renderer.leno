@@ -1,0 +1,2201 @@
+// sdl_renderer.leno — SDL3 渲染器封装
+// 封装 SDL_Renderer 的绘制、颜色、纹理等操作
+import ffi
+import maths
+import "sdl_core.leno" as core
+import "sdl3_native.leno" as nat   // ★ 2026-12-16：CPU 侧算法全部下沉到 sdl3_native 原生库
+import "sdl_font.leno" as font
+import "sdl_texcache.leno" as tcx   // 图片纹理共享缓存（销毁渲染器时要一起清 ✓）
+use core.(sdl3, SDL_FRect, SDL_Color, SDL_FColor, SDL_FPoint, SDL_Point, SDL_Rect, SDL_Vertex, Color, FColor, Size, FSize, ScaleMode)
+use font.(Font, TextTexture)
+
+// 模块加载时一次性初始化 DLL，后续直接用 _lib
+sdl3 _lib = core.lib()
+
+// ★ 2026-12-16（第二批下沉）：sdl3_native 的模块级复用 scratch（渲染单线程；按需分配一次）
+Ptr _triParamBuf = null    // 18 个 f64 = 144B（triFillAA 参数块）
+Ptr _triBodyBuf = null     // 3 个顶点 = 96B
+Ptr _triRimBuf = null      // 最多 24*3*6 = 432 顶点 = 13824B
+Ptr _triRimNBuf = null     // 1 个 i32（边带顶点数出参）
+Ptr _gradRectBuf = null    // 6 个顶点 = 192B
+Ptr _clipTmpBuf = null     // 4 个 i32 = 16B（裁剪交集结果，SDL_Rect 布局 x,y,w,h）
+Ptr _rrFanBuf = null       // 576 顶点 = 18432B（fillRoundedGeom 回退三角扇）
+Ptr _rrRingBuf = null      // 261 点 × 8B（drawRoundedGeom 回退折线）
+
+// 批处理统计（性能分析 / 测试用，模块级全局；单渲染器场景精确）
+// Submits = 提交 SDL 批量调用的次数；Batched = 累计经批处理提交的图元数
+bool _rrTgtWarned = false   // "圆角纹理合成不可用"只提示一次（否则每帧每卡刷屏 ✗）
+int _gFillSubmits = 0, _gFillBatched = 0
+int _gOutSubmits = 0, _gOutBatched = 0
+int _gLineSubmits = 0, _gLineBatched = 0
+// 文字/纹理批的提交次数（每次 = 一次 SDL_RenderGeometry，**按纹理分组的**）
+//   用途：表格/列表那种"一格一个不同纹理"的场景，提交次数 ≈ 可见单元格数
+//   ⇒ 这是判断"要不要上静态层缓存"的关键指标。
+int _gTexSubmits = 0, _gTexBatched = 0
+
+// 批处理统计对外接口（模块级全局函数，避免依赖 struct 方法跨模块可见性）
+export func getBatchFillSubmits(): int { return _gFillSubmits }
+export func getBatchFillBatched(): int { return _gFillBatched }
+export func getBatchOutSubmits(): int { return _gOutSubmits }
+export func getBatchOutBatched(): int { return _gOutBatched }
+export func getBatchLineSubmits(): int { return _gLineSubmits }
+export func getBatchLineBatched(): int { return _gLineBatched }
+export func getBatchTexSubmits(): int { return _gTexSubmits }
+export func getBatchTexBatched(): int { return _gTexBatched }
+
+// 调试：暴露行批处理缓冲，供坐标级回归测试直接读回 float 比对（前缀 _dbg，验证后可删除）
+export func _dbgLinePtr(Renderer r): Ptr[f32] { return r.bxLine }
+export func _dbgLineCount(Renderer r): int { return r._bxLineN }
+
+// 调试：暴露文字批处理的**索引缓冲**（模块级复用）与最近一次 flush 的索引个数。
+//   用途：无 TTF / 无窗口的情况下也能回归"索引模式"（每矩形 4k,4k+1,4k+2,4k,4k+2,4k+3）——
+//   这正是 2026-11-12 把 `Array[int] idxArr` 换成复用缓冲时重写的那段逻辑。
+export func _dbgTexIdxPtr(): Ptr[u8] { return _texIdx }
+export func _dbgTexIdxCount(): int { return _texIdxLastCount }
+
+// ==================== 复用的临时 cstruct（省掉每次绘制的 malloc / free / to_ptr）====================
+//   渲染是**单线程**的：这些缓冲区只在一次调用里被写入、随即交给 SDL，用完即弃 ⇒ 可安全复用。
+//   `to_ptr()` 也一起缓存 —— 它每次都会新建一个 Ptr 对象（纯 GC 压力，不带任何信息）。
+//   ⚠ 约定：只在一个调用栈内使用，**不要把这里的指针存起来跨调用用**。
+//   实测（无头 software 渲染器，200k 次）：drawTextureAt 646 → 420 ns/次
+SDL_FRect  _tmpR0  = null
+Ptr[u8]    _tmpR0P = null
+SDL_FRect  _tmpR1  = null
+Ptr[u8]    _tmpR1P = null
+SDL_FPoint _tmpP0  = null
+Ptr[u8]    _tmpP0P = null
+SDL_Color  _tmpC0  = null
+// 文字批处理用的索引缓冲（模块级复用；flushTexBatch 里按需增长）
+Ptr[u8] _texIdx = null
+int     _texIdxCap = 0
+int     _texIdxLastCount = 0
+// ==================== 文字图集 v2（2026-11-13）====================
+//   动机：`flushTexBatch` 按**纹理**分组，而每个不同字符串各是一张纹理 ⇒
+//   表格一帧 138 次 `RenderGeometry`（每次 ~6 µs，只画 1 条）≈ 整帧耗时。
+//   做法：整串文字位图铺进一张大图集 ⇒ 所有文字共用一张纹理 ⇒ 整帧 1 次提交。
+//
+//   ⚠ v1 的教训（真实窗口错位，已回退）：**不能在绘制中途切渲染目标** ——
+//     `SDL_SetRenderTarget` 会重置 viewport，SSAA 下切回来不恢复 scale/clip
+//     就会整片错位。v2 改成：
+//       ① 新文字只**入队**，本帧仍走旧的独立纹理路径（画面永不受影响）；
+//       ② 只在 `present()` 开头批量插入一次（此时批已提交完）；
+//       ③ 插入前后显式保存/恢复 target、scale、clip（scale 用原始 SDL 调用恢复，
+//          绕开 `setScale` 的"值没变就 return"）；
+//       ④ 插入后自检 target 是否恢复，不一致就打印告警。
+struct AtlasReg {
+    float u0 = 0.0
+    float v0 = 0.0
+    float u1 = 0.0
+    float v1 = 0.0
+    float w = 0.0
+    float h = 0.0
+}
+Ptr[u8] _atlasTex = null
+int _atlasW = 1024
+int _atlasH = 1024
+int _atlasX = 0
+int _atlasY = 0
+int _atlasRowH = 0
+Dict? _atlasMap = null
+Array[AtlasReg] _atlasRegs = []
+// 待插入队列（本帧首次出现的文字）——由 present() 统一插入
+Array[Font]   _atlasPendFont = []
+Array[string] _atlasPendText = []
+Array[int]    _atlasPendR = []
+Array[int]    _atlasPendG = []
+Array[int]    _atlasPendB = []
+Array[float]  _atlasPendPt = []
+
+// 文字批处理用的**顶点缓冲**（模块级复用，同 `_texIdx` 的理由）：
+//   原来每次提交都 `SDL_Vertex.malloc_array(vcnt)` + `free()` —— 表格那种"一格一个纹理"
+//   的界面一帧有上百次提交，光分配就上百次（还各带一个 GC 对象）。
+//   用 `Ptr[SDL_Vertex]` 之后 `verts[i].x = …` 走的是 **Ptr[cstruct] 融合写**（一条指令）。
+Ptr[SDL_Vertex] _texVerts = null
+int             _texVertsCap = 0
+
+// ==================== 圆角 9 宫格的**固定索引表**（2026-11-13）====================
+//   为什么：`emitMask9` 原来每块用 6 顶点拼两个三角形 ⇒ 9 块 = **54 个顶点**
+//   （每顶点 8 个字段 ⇒ 432 次写，实测占掉单次圆角矩形 ~5 µs 的绝大部分）。
+//   改用「4 顶点 + 索引」⇒ 36 个顶点（-33% 写入），索引模式对 9 块是**固定**的
+//   （第 q 块 = q*4 + {0,1,2, 0,2,3}）⇒ 一次性预生成，之后每次提交直接复用，
+//   每帧零成本。
+//   ⚠ 只影响 `emitMask9` 内部，不涉及绘制顺序（所以不需要像合批那样做 flush 协调）。
+Ptr[u8] _mask9Idx = null
+
+func _mask9IndexPtr(): Ptr[u8] {
+    if _mask9Idx != null { return _mask9Idx }
+    Ptr[u8] p = ffi.malloc(9 * 6 * 4)
+    if p == null { return null }
+    for 0 : 8 to q {
+        int b = q * 4
+        int o = q * 24
+        ffi.write_int(p, o,      b)
+        ffi.write_int(p, o + 4,  b + 1)
+        ffi.write_int(p, o + 8,  b + 2)
+        ffi.write_int(p, o + 12, b)
+        ffi.write_int(p, o + 16, b + 2)
+        ffi.write_int(p, o + 20, b + 3)
+    }
+    _mask9Idx = p
+    return p
+}
+
+func _tmpRect0(): SDL_FRect {
+    if _tmpR0 == null { _tmpR0 = SDL_FRect.malloc(); _tmpR0P = _tmpR0.to_ptr() }
+    return _tmpR0
+}
+func _tmpRect1(): SDL_FRect {
+    if _tmpR1 == null { _tmpR1 = SDL_FRect.malloc(); _tmpR1P = _tmpR1.to_ptr() }
+    return _tmpR1
+}
+func _tmpPoint0(): SDL_FPoint {
+    if _tmpP0 == null { _tmpP0 = SDL_FPoint.malloc(); _tmpP0P = _tmpP0.to_ptr() }
+    return _tmpP0
+}
+func _tmpColor0(): SDL_Color {
+    if _tmpC0 == null { _tmpC0 = SDL_Color.malloc() }
+    return _tmpC0
+}
+
+// ==================== PixelBuffer（逐像素直写，对标 surface.set_at） ====================
+// 自己管理一块 RGBA8888 像素内存（SDL3 little-endian 内存字节序 = [A,B,G,R]，即 u32 = (r<<24)|(g<<16)|(b<<8)|a），
+// 逐点 ffi.write_int 写内存（无 SDL 调用开销），整帧一次性上传纹理绘制。
+// 用途：烟花/粒子/分形/画板等需要海量逐点绘制的场景，性能远超逐点 SDL_RenderPoint。
+export struct PixelBuffer {
+    // ★ 2026-11-13：类型从 `Ptr[u8]` 改成 `Ptr[i32]` —— 一个像素正好一个 u32
+    //   （`(r<<24)|(g<<16)|(b<<8)|a`）⇒ 可以直接 `pixels[i] = color`，走 VM 的
+    //   `Ptr[i32]` 下标特化指令（单次 ~4 ns；原来 `ffi.write_int(pixels, i*4, …)`
+    //   要 ~9.6 ns）。逐像素场景（粒子/分形/画板）20 万像素/帧能省 ~1 ms。
+    //   memset / memcpy / read_byte / updateTexture 这些接口吃的是通用 `Ptr`，
+    //   换成 `Ptr[i32]` 照样能传 ✓。
+    Ptr[i32] pixels
+    int w = 0; int h = 0     // 尺寸
+    int pitch = 0        // 每行字节数 = w*4
+    bool ok = false
+
+    // 创建像素缓冲（w,h 为宽高），失败返回 ok=false
+    func init(int w_, int h_): bool {
+        w = w_; h = h_; pitch = w * 4
+        // 先落到带类型的局部量再赋给字段：这样指针对象带着 `Ptr[i32]` 的元素类型标注
+        Ptr[i32] buf = ffi.malloc(w * h * 4)
+        pixels = buf
+        ok = pixels != null
+        return ok
+    }
+    // 释放内存
+    func free() { if pixels != null { ffi.free(pixels); pixels = null; ok = false } }
+
+    // 整块填充单色（r,g,b,a 0~255）
+    // ★ 2026-12-16：循环下沉到 sdl3_native.pixel_fill（实测 39×；口径与旧实现逐字节一致）
+    func fill(int r, int g, int b, int a) {
+        if pixels != null { nat.pixel_fill(pixels, w, h, r, g, b, a) }
+    }
+    // 整块清零（全透明黑），用 memset 极快
+    func clear() { ffi.memset(pixels, 0, w * h * 4) }
+    // 从另一个像素缓冲整块拷贝（尺寸需一致），用 memcpy 极快
+    func fillCopy(PixelBuffer src) {
+        ffi.memcpy(pixels, src.pixels, w * h * 4)
+    }
+    // 写单个像素（越界安全：超出则忽略），对标 Python 的 surface.set_at
+    func setPixel(int x, int y, int r, int g, int b, int a) {
+        if 0 <= x and x < w and 0 <= y and y < h {
+            // 元素下标 = 行 * 每行像素数 + 列（pitch 是字节数，这里按 i32 元素算）
+            pixels[y * w + x] = (r << 24) | (g << 16) | (b << 8) | a
+        }
+    }
+    // ==================== 批量写（逐点 setPixel 的替代）====================
+    // 为什么需要：`setPixel` 单次 ~70 ns（方法调用 + 4 个边界比较占九成）；同样 26 万像素，
+    //   逐点调 ≈18 ms，而 fillRect 只要 1.4 ms（13×）⇒ 凡是「连续一片同色」的场景
+    //   （画布笔刷、扫描线圆/渐变、掩码块）都别再逐点调，用下面两个接口。
+    // 越界语义与 setPixel 一致：**自动裁剪**到缓冲范围内，超出部分静默忽略（不抛）。
+
+    // 横向填充一段：从 (x,y) 往右写 len 个像素（y 越界则整段忽略）
+    // ★ 2026-12-16：下沉 sdl3_native.pixel_fill_span（裁剪/颜色口径一致）
+    func fillSpan(int x, int y, int len, int r, int g, int b, int a) {
+        if pixels != null { nat.pixel_fill_span(pixels, w, h, x, y, len, r, g, b, a) }
+    }
+
+    // 填充矩形块 (x,y,bw,bh)—— 画布笔刷 / 背景块 / 掩码块
+    // ★ 2026-12-16：下沉 sdl3_native.pixel_fill_rect（裁剪/颜色口径一致）
+    func fillRect(int x, int y, int bw, int bh, int r, int g, int b, int a) {
+        if pixels != null { nat.pixel_fill_rect(pixels, w, h, x, y, bw, bh, r, g, b, a) }
+    }
+    // 读回单个像素的 R 通道（0~255；越界返回 0）。常用于把灰度/亮度掩码存进 R 通道再读回上色。
+    // 像素布局 [A,B,G,R]，R 在最高字节（offset+3）
+    func getR(int x, int y): int {
+        if 0 <= x and x < w and 0 <= y and y < h {
+            return ffi.read_byte(pixels, y * pitch + x * 4 + 3)
+        }
+        return 0
+    }
+}
+
+export struct Renderer {
+    // ==================== 关联常量 ====================
+const BX_EMPTY  = 0   // 批处理空闲
+const BX_FILL   = 1   // 批处理填充矩形
+const BX_STROKE = 2   // 批处理描边矩形
+const BX_LINE   = 3   // 批处理线段
+const BX_TEX    = 4   // 批处理文字纹理
+
+    Ptr[u8] handle; bool ok = false
+    // 超采样抗锯齿（SSAA）：整帧渲染到 scale 倍离屏纹理，再以 1x 缩放贴回窗口得到平滑边缘
+    pri Ptr[u8] ssaaTex; pri float ssaaScale = 0.0; pri int ssaaWinW = 0; pri int ssaaWinH = 0; pri bool ssaa = false
+    // ★ 2026-11-21：**屏幕密度**（物理像素 / 逻辑像素）。Android 上 SDL 报的是物理像素，
+    //   而框架里所有尺寸/字号都是逻辑像素 ⇒ 靠渲染缩放把逻辑坐标映射到物理像素。
+    //   1.0 = 不缩放（桌面默认，行为与改动前逐字一致 ✓）；2.75 = 常见 Android 屏。
+    pri float dens = 1.0
+    // PixelBuffer 复用纹理（懒创建）：blitBuffer 上传用，尺寸匹配时复用
+    pri Ptr[u8] pixTex; pri int pixTexW = 0; pri int pixTexH = 0
+    // ── 圆角矩形抗锯齿：CPU 预生成「覆盖率蒙版」纹理，GPU 只采样 ✓ ──
+    //   见 _rrMask 注释：平滑由**像素数据**提供，不依赖 SDL 光栅器（它不做图元 AA ✗）
+    pri Array[Ptr[u8]] rrTex    // 蒙版纹理（白 + alpha=覆盖率 ✓）
+    pri Array[int] rrM          // 对应半径（物理像素 ✓）
+    pri Array[int] rrLW         // 对应环宽（0 = 实心 ✓）
+    pri float rrScale = 0.0     // 生成时的渲染缩放；变了整体重建（SSAA 会把它设成 2 ✓）
+    // 抗锯齿线段的 1D 剖面纹理（跨线方向 = 三角覆盖率 ✓）—— 与半径无关，全局一张 ✓
+    pri Ptr[u8] lnTex
+    // ── 圆角**纹理**合成用离屏 target（2026-10-13 新增 ✓，见 drawTextureRounded）──
+    //   渲染器级**共享一张**、按尺寸缓存 ⇒ 不是"每张卡一张纹理" ✗（海报墙 22 张卡就是 22 张 ✗）
+    pri Ptr[u8] rrTgt; pri int rrTgtW = 0, rrTgtH = 0
+    pri int maskAlphaMode = -1        // 「只乘 alpha」的自定义混合模式（懒创建；见 maskAlphaBlend ✓）
+
+    // ---- 批处理缓冲：透明自动合并连续同材质 fillRect/drawRect/drawLine ----
+    pri Ptr[f32] bxFill; pri int bxFillN = 0, bxFillCap = 0
+    pri Ptr[f32] bxOut;  pri int bxOutN = 0, bxOutCap = 0
+    Ptr[f32] bxLine; int _bxLineN = 0, _bxLineCap = 0
+    pri int bxCur = 0        // 批处理状态（BX_EMPTY/FILL/STROKE/LINE/TEX，切换即 flush 保序）
+    // ---- 文字纹理批处理缓冲：同纹理连续 drawText 合并为一次 SDL_RenderGeometry ----
+    // 每条目 6 floats：dstX, dstY, dstW, dstH, alphaMod, texHandle(低32位)
+    // texHandle 高位丢弃（纹理指针通常 < 4GB），用于同纹理分组
+    pri Ptr[f32] bxTexCoords; pri int bxTexN = 0, bxTexCap = 0   // 坐标+alpha 缓冲
+    pri Array[Ptr[u8]] bxTexPtrs   // 与 _bxTexN 并行的纹理指针数组（用于提交时取真实指针）
+    pri int bxR = 0, bxG = 0, bxB = 0, bxA = 0
+    pri bool bxIsFloat = false
+    pri float bxFr = 0.0, bxFg = 0.0, bxFb = 0.0, bxFa = 0.0
+    pri int bxBlend = 0
+    pri Ptr[u8] bxClipPtr 
+    pri bool bxClip = false, bxClipOwned = false  // _bxClipOwned：_bxClipPtr 是否由我们 alloc（需 free）
+    // 裁剪栈：每个入口存储 {ptr: Ptr[u8], owned: bool, changed: bool}
+    pri Array[Ptr[u8]] clipStack
+    pri Array[bool]    clipStackOwned
+    // ★ 2026-10-25：这一层是否**真的改过** SDL 的裁剪状态。
+    //   为什么需要：`pushClipRect` 算完交集后，若交集与当前裁剪**完全相同**（子控件正好填满
+    //   父容器 —— 极常见），那层裁剪没有任何视觉效果 ⇒ 不 flush、不 malloc、不调
+    //   SDL_SetRenderClipRect；`popClipRect` 也就什么都不用恢复 ✓
+    pri Array[bool]    clipStackChanged
+    // ★ 2026-10-25：交集矩形的**复用池**（按下标 = 栈深度）。
+    //   原来嵌套 push 每次 `SDL_Rect.malloc()`、pop 再 free ⇒ 每帧每层一次分配
+    //   （20 张卡 × 3 层就是 60 次 malloc/free）。池化后稳态**零分配** ✓
+    //   ⚠ 存的是 **malloc 出来的 SDL_Rect 本身**，不是 `Ptr[u8]`：cstruct 的
+    //     `from_ptr(p).to_ptr()` 不保证原样往返（实测把它塞进 SDL_SetRenderClipRect
+    //     会拿到野指针 ⇒ 0xC0000005 访问违例 ✗），而 `malloc() + 直接写字段 + to_ptr()`
+    //     正是既有代码一直在用的写法 ✓
+    pri Array[SDL_Rect] clipPool
+    pri Ptr[u8] bxTarget
+    // 注意默认值是 1.0（不是 0.0）：与 initDefault 里的赋值一致。
+    // 若默认成 0.0，未走 initDefault 的渲染器会让 _rrUsable() 的
+    // `_bxSx <= 0.0` 判真 ⇒ 圆角矩形/圆从「抗锯齿蒙版」回退到硬边几何路径 ✗
+    // （实测：数据看板 p0 有一处圆弧边缘的灰阶由平滑变成台阶）
+    pri float bxSx = 1.0, bxSy = 1.0, bxCScale = 1.0
+
+    // 创建默认渲染器（关联到窗口）
+    func initDefault(Ptr[u8] window): bool {
+        // 说明：SDL3 的 2D 渲染 API 本身不支持图元抗锯齿；真正的抗锯齿靠 enableSSAA()
+        //       （超采样：渲染到 2x 离屏纹理再降采样贴回）。
+        //
+        // ★★ 2026-09-30：这里原来有两条 SDL_SetHint —— **已删除**（一直是空操作，且真生效反而有害 ✗）★★
+        //   原来写的是 `SDL_SetHint("SDL_HINT_RENDER_DRIVER", "direct3d")` 与
+        //   `SDL_SetHint("SDL_HINT_RENDER_LINE_METHOD", "2")` —— **名字错了** ✗：
+        //   只有 MACRO 名带 `HINT_` 前缀，**字符串值不带** ⇒ 这两条从来没生效过 ✗
+        //   （核对方式：在仓库里的 SDL3.dll 里查字面量 —— "SDL_RENDER_DRIVER" ✓ 在、
+        //     "SDL_HINT_RENDER_DRIVER" ✗ 不在 ✓ 另一个同理 ✓）
+        //   实测（用 `Renderer.driver_name()` 读**实际**驱动，跑三组）：
+        //     名字对 + 值 "direct3d"  ⇒ 渲染器 = direct3d
+        //     名字对 + 值 "software"  ⇒ 渲染器 = software     ← 证明名字修对后确实生效 ✓
+        //     名字错 + 值 "software"  ⇒ 渲染器 = direct3d11   ← 证明旧写法完全空操作（走默认）✓
+        //   ⇒ 结论：修对名字后**确实生效**，但效果只是把驱动从默认 `direct3d11` 换成 `direct3d`
+        //     （横向切换、没有可见收益 ✗），还会改变渲染路径 ⇒ 按"没用就删"的原则**整段移除** ✓
+        //   ⚠ 今后若确实想"强制 D3D 驱动"（防止个别机器落到 opengl/software 回退），把名字写成
+        //     `SDL_RENDER_DRIVER`（**不带 HINT_** ✓）加回来即可，并用 driver_name() 复核 ✓
+        handle = _lib.SDL_CreateRenderer(window, null as string)
+        ok = handle != null
+        if ok {
+            // ★ 设置默认混合模式为 BLEND（SDL3 创建渲染器后默认为 NONE，alpha 被忽略）
+            // 若保持 NONE，按钮阴影 setColor(0,0,0,40) 的 alpha=40 会被丢弃→纯黑，
+            // 阴影偏移 2px 在右下角露出两条纯黑线条（而非预期的半透明灰色阴影）。
+            // 同理影响所有带 alpha 的图元绘制（边框 alpha、tooltip 半透明背景等）。
+            _lib.SDL_SetRenderDrawBlendMode(handle, core.BlendMode.BLEND)
+            // 批处理状态快照复位为 SDL 默认绘制状态
+            bxR = 255; bxG = 255; bxB = 255; bxA = 255; bxIsFloat = false
+            bxFr = 1.0; bxFg = 1.0; bxFb = 1.0; bxFa = 1.0
+            bxBlend = core.BlendMode.BLEND; bxClip = false; bxClipPtr = null; bxClipOwned = false; bxTarget = null
+            clipStack = []; clipStackOwned = []; clipStackChanged = []; clipPool = []
+            bxSx = 1.0; bxSy = 1.0; bxCScale = 1.0; bxCur = BX_EMPTY
+            pixTex = null; pixTexW = 0; pixTexH = 0
+            lnTex = null; rrScale = 0.0
+            _gFillSubmits = 0; _gFillBatched = 0
+            _gOutSubmits = 0;  _gOutBatched = 0
+            _gLineSubmits = 0; _gLineBatched = 0
+            // 预分配批处理缓冲（ffi 连续内存）：fill/out 各 2048 个矩形，line 8192 个点
+            //   ⚠ 先落到**带类型的局部量**再赋给字段：`self.字段 = ffi.malloc(...)` 这条
+            //   路径目前不会给指针补 `Ptr[f32]` 的元素类型标注（裸 Ptr ⇒ `bxFill[i]` 会报
+            //   「无类型 Ptr」）。局部量有标注，赋给字段后同一个对象继续带着标注 ✓。
+            bxFillCap = 2048
+            Ptr[f32] fillBuf = ffi.malloc(bxFillCap * 16); bxFill = fillBuf
+            bxOutCap  = 2048
+            Ptr[f32] outBuf = ffi.malloc(bxOutCap * 16); bxOut = outBuf
+            _bxLineCap = 4096
+            Ptr[f32] lineBuf = ffi.malloc(_bxLineCap * 16); bxLine = lineBuf
+            bxFillN = 0; bxOutN = 0; _bxLineN = 0
+            // 文字纹理批处理：每条目 5 floats (dstX, dstY, dstW, dstH, alpha)
+            bxTexCap = 1024
+            // 每条目 9 个 float（x,y,w,h,alpha,u0,v0,u1,v1）—— 图集要按子矩形 UV 采样
+            Ptr[f32] texBuf = ffi.malloc(bxTexCap * 36); bxTexCoords = texBuf
+            bxTexN = 0; bxTexPtrs = []
+        }
+        return ok
+    }
+
+    // 销毁渲染器，释放资源
+    func destroy() {
+        if ok {
+            flushBatches()
+            // 释放裁剪栈里残留的 rect（池化后不再有 owned 的栈项，保险起见仍按标记释放）
+            for clipStack.len() to i {
+                if clipStackOwned[i] and clipStack[i] != null { ffi.free(clipStack[i]) }
+            }
+            clipStack.clear(); clipStackOwned.clear(); clipStackChanged.clear()
+            // 交集矩形池：归渲染器所有 ⇒ 一次性释放
+            for clipPool.len() to i {
+                clipPool[i].free()
+            }
+            clipPool.clear()
+            // 释放当前裁剪 rect（如果由我们拥有）
+            if bxClipOwned and bxClipPtr != null { ffi.free(bxClipPtr); bxClipOwned = false }
+            bxClip = false; bxClipPtr = null
+            if bxFill != null { ffi.free(bxFill); bxFill = null }
+            if bxOut != null { ffi.free(bxOut); bxOut = null }
+            if bxLine != null { ffi.free(bxLine); bxLine = null }
+            if bxTexCoords != null { ffi.free(bxTexCoords); bxTexCoords = null }
+            bxTexPtrs = []
+            if ssaaTex != null { _lib.SDL_DestroyTexture(ssaaTex); ssaaTex = null }
+            if pixTex != null { _lib.SDL_DestroyTexture(pixTex); pixTex = null }
+            rrClear()   // 释放圆角 AA 蒙版纹理 ✓
+            if lnTex != null { _lib.SDL_DestroyTexture(lnTex); lnTex = null }
+            // 渲染器销毁前：先使字体库中由本渲染器创建的纹理缓存失效。
+            // 否则销毁后这些纹理悬空，SDL 复用同一指针再建渲染器时会命中失效纹理 → 字体不显示。
+            font.invalidateRendererTextures(handle)
+            // 图片纹理共享缓存同理：本渲染器名下的纹理得先真销毁再从缓存里清掉，
+            //   否则渲染器一死这些句柄就悬空，SDL 复用同一指针建新渲染器后会贴到废纹理 ✗
+            tcx.invalidateRenderer(handle)
+            _lib.SDL_DestroyRenderer(handle); handle = null; ok = false
+        }
+    }
+
+    // 清空渲染目标（用当前颜色填充整个画面）
+    // SSAA 开启时：清的是离屏高分辨率纹理，并把坐标缩放切到 scale
+    func clear(): bool {
+        flushBatches()
+        // ★ 密度也要带上：SSAA 纹理是按"逻辑 × ssaaScale × dens"分配的（见 enableSSAA），
+        //   这里只设 ssaaScale 的话，一清屏就会把坐标空间缩回 1/dens ✗
+        if ssaa { setRenderTarget(ssaaTex); setScale(ssaaScale * dens, ssaaScale * dens) }
+        return _lib.SDL_RenderClear(handle)
+    }
+
+    // 呈现渲染结果到屏幕（交换缓冲区）
+    // SSAA 开启时：把高分辨率离屏纹理以 1x 缩放贴回窗口，GPU 双线性降采样 -> 平滑边缘
+    func present(): bool {
+        flushBatches()
+        // ★ 图集插入只在这里做（批已提交、画面已画完）⇒ 不会把排队图元画进图集，
+        //   也不会在绘制中途改变 scale/clip 影响本帧的其它图元。
+        _atlasFlushPending()
+        if ssaa {
+            setRenderTarget(null)
+            // ★ 2026-11-21：这里**不能**用 1.0 —— 目标矩形用的是逻辑尺寸（ssaaWinW/H），
+            //   而窗口是物理像素 ⇒ 缩放必须等于密度，否则画面只占左上角 1/dens 的区域
+            //   （Android 2.75x 屏上就是"内容缩在左上角一小块"，实测踩到 ✓）
+            setScale(dens, dens)
+            SDL_FRect dst = _tmpRect0()          // 复用临时矩形（每帧省一次 malloc/free）
+            dst.x = 0.0; dst.y = 0.0; dst.w = ssaaWinW; dst.h = ssaaWinH
+            _lib.SDL_RenderTexture(handle, ssaaTex, null, _tmpR0P)
+        }
+        return _lib.SDL_RenderPresent(handle)
+    }
+
+    // 开启超采样抗锯齿：把整帧渲染到 scale 倍离屏纹理，再以 1x 缩放贴回窗口
+    // scale 建议 2.0（=4x 像素，兼顾画质与性能）；纹理创建失败则自动回退普通渲染
+    func enableSSAA(int winW, int winH, float scale): bool {
+        if scale <= 0.0 { return false }
+        // ★ 2026-11-21：入参 winW/winH 是**逻辑**尺寸，离屏纹理要按**物理**像素分配
+        //   ⇒ 倍率里乘上密度（桌面 dens=1.0 ⇒ 与改动前完全一致 ✓）
+        float f = scale * dens
+        int tw = _int(_float(winW) * f)
+        int th = _int(_float(winH) * f)
+        if tw <= 0 or th <= 0 { return false }
+        // SDL_TEXTUREACCESS_TARGET = 2
+        Ptr[u8] tex = createTexture(core.PIXELFORMAT_RGBA8888, 2, tw, th)
+        if tex == null {
+            print("[LenoSDL3] SSAA 离屏纹理创建失败，回退普通渲染")
+            return false
+        }
+        // ★ 关键：显式设置线性缩放模式，确保降采样时 GPU 使用双线性插值平滑边缘
+        _lib.SDL_SetTextureScaleMode(tex, core.ScaleMode.LINEAR)
+        ssaaTex = tex
+        ssaaScale = scale
+        ssaaWinW = winW; ssaaWinH = winH
+        ssaa = true
+        setRenderTarget(ssaaTex)
+        setScale(f, f)
+        return true
+    }
+
+    // 窗口缩放时重建离屏 SSAA 纹理，使其匹配新的逻辑尺寸（否则内容只覆盖旧尺寸区域）
+    // 仅 SSAA 开启时有效；非 SSAA（直接绘制到窗口）由 SDL 自动跟随窗口，无需处理
+    // ★ 2026-11-21：**GPU 上下文丢失后重建离屏纹理**（Android 切后台回来 / 驱动重置 /
+    //   发来 SDL_EVENT_RENDER_DEVICE_RESET 时由窗口层调用）。
+    //   与 resizeSSAA 的关键区别：**绝不 SDL_DestroyTexture 旧句柄** —— 设备重置后它已悬空，
+    //   拿它去销毁是未定义行为（实测会崩）。直接丢指针、按记录的逻辑尺寸重新分配 ✓
+    //   无 SSAA 的窗口（只靠 density 缩放的）没有离屏纹理 ⇒ 直接 false，无需任何动作 ✓
+    func rebuildSSAA(): bool {
+        if not ssaa { return false }
+        ssaaTex = null          // 丢指针，不销毁 ✗（见上）
+        ssaa = false            // enableSSAA 成功后会重新置真；失败则保持 false ⇒ 自动降级为直绘 ✓
+        return enableSSAA(ssaaWinW, ssaaWinH, ssaaScale)
+    }
+
+    func resizeSSAA(int newW, int newH): bool {
+        if not ssaa { return false }
+        if newW <= 0 or newH <= 0 { return false }
+        // ★ 同上：newW/newH 是逻辑尺寸 ⇒ 纹理按物理像素（× dens）分配
+        float f = ssaaScale * dens
+        int tw = _int(_float(newW) * f)
+        int th = _int(_float(newH) * f)
+        if tw <= 0 or th <= 0 { return false }
+        Ptr[u8] tex = createTexture(core.PIXELFORMAT_RGBA8888, 2, tw, th)
+        if tex == null { return false }
+        _lib.SDL_SetTextureScaleMode(tex, core.ScaleMode.LINEAR)   // 重建纹理也需设置线性缩放
+        if ssaaTex != null { _lib.SDL_DestroyTexture(ssaaTex) }
+        ssaaTex = tex
+        ssaaWinW = newW; ssaaWinH = newH
+        setRenderTarget(ssaaTex)
+        setScale(f, f)
+        return true
+    }
+
+    // ★ 帧开始：SSAA 开启时，重新设置渲染目标到离屏纹理 + 设置缩放
+    // present() 每帧执行后会重置渲染目标为 null（窗口）和缩放为 1.0，
+    // 下一帧开始前必须重新切回 SSAA 离屏纹理，否则所有绘制直接画到窗口、SSAA 失效。
+    // 窗口主循环在每帧绘制前调用此方法。
+    func beginFrame() {
+        if ssaa {
+            flushBatches()
+            setRenderTarget(ssaaTex)
+            setScale(ssaaScale * dens, ssaaScale * dens)
+        } else if dens != 1.0 {
+            flushBatches()
+            setScale(dens, dens)
+        }
+    }
+
+    // 设置屏幕密度（逻辑→物理的缩放）。窗口注册时调一次；改完要重新 beginFrame ✓
+    func setDensity(float d) {
+        dens = if d > 0.05 then d else 1.0
+    }
+    func getDensity(): float { return dens }
+
+    // 当前的"逻辑→物理"总倍率（SSAA 与密度相乘）
+    pri func _renderFactor(): float {
+        float f = dens
+        if ssaa and ssaaScale > 0.0 { f = f * ssaaScale }
+        return f
+    }
+
+    // 返回当前渲染倍率（**SSAA 倍率 × 屏幕密度**；两者都为 1 时返回 0.0 = "不放大"）。
+    // 控件用它把字体栅格化到物理分辨率：倍率 3 时 13px 的字按 39px 出图，再缩回逻辑坐标
+    // ⇒ 密度 3 的屏上文字是**清晰的**，而不是把小位图放大 3 倍（发虚）。
+    func getSSAA(): float {
+        float f = _renderFactor()
+        if f <= 1.0001 { return 0.0 }
+        return f
+    }
+
+    // 把逻辑坐标吸附到 SSAA 物理整数像素边界（physical = logical*scale 取整），
+    // 避免文字/图元在亚像素位置被双线性重采样导致的发虚与滚动抖动；
+    // 各互相对齐的偏移量均为整数倍 1/scale，独立吸附后仍严格对齐。
+    func snapX(float v): float {
+        float f = _renderFactor()
+        if f > 1.0001 {
+            float p = v * f
+            float rp = maths.roundi(p)
+            if p < 0.0 { rp = _int(p - 0.5) }
+            return rp / f
+        }
+        return v
+    }
+    func snapY(float v): float {
+        float f = _renderFactor()
+        if f > 1.0001 {
+            float p = v * f
+            float rp = maths.roundi(p)
+            if p < 0.0 { rp = _int(p - 0.5) }
+            return rp / f
+        }
+        return v
+    }
+
+
+    // ==================== 全局 alpha 缩放（控件级 `opacity` 的地基）====================
+    //   ★ 2026-10-13 加：框架原来**没有**通用控件透明度 —— 只有 `imageview/scrim/separator` 各自
+    //     一个语义化的 `alpha` key ✓，想"把某个控件整体淡出"做不到 ✗
+    //   语义：所有"带颜色/纹理的绘制"（矩形 · 线 · 圆角矩形 · 文字 · 纹理批）统一乘上它 ✓
+    //   谁用它：`sdl_window` 在渲染某个控件**前后** push/pop ⇒ **一处覆盖全部控件** ✓、
+    //     控件侧零改动 ✓；且容器被设透明度时**整个子树一起淡出** ✓（子控件都在它的 render 里画 ✓）
+    //   ⚠ v1 已知边界：`drawTextureAt/Rect/FromTo` 与 `drawTextureRounded` 这几条**直绘纹理**的
+    //     路径没走批处理 ⇒ 暂不参与缩放 ✗（圆角海报/直贴图不会淡出，见速查附录 C ✓）
+    pri float alphaScale = 1.0
+    func setAlphaScale(float s) {
+        if s < 0.0 { s = 0.0 }
+        if s > 1.0 { s = 1.0 }
+        alphaScale = s
+    }
+    func getAlphaScale(): float { return alphaScale }
+
+    // 设置绘制颜色（#RRGGBBAA 打包整数，Alpha 在最高字节）
+    func setColor(Color color): bool {
+        int aa = (color >> 24) & 0xFF
+        int rr = (color >> 16) & 0xFF
+        int gg = (color >> 8) & 0xFF
+        int bb = color & 0xFF
+        if alphaScale < 1.0 { aa = _int(_float(aa) * alphaScale) }   // ★ 缩放要放在"缓存比较"**之前** ✓
+        if not bxIsFloat and rr == bxR and gg == bxG and bb == bxB and aa == bxA {
+            return true
+        }
+        flushBatches()
+        bxIsFloat = false; bxR = rr; bxG = gg; bxB = bb; bxA = aa
+        return _lib.SDL_SetRenderDrawColor(handle, rr, gg, bb, aa)
+    }
+
+    // 设置绘制颜色（浮点 RGBA，0.0~1.0；a 默认完全不透明）
+    func setColorFloat(float r, float g, float b, float a = 1.0): bool {
+        if alphaScale < 1.0 { a = a * alphaScale }      // ★ 同上：放缓存比较之前 ✓
+        if bxIsFloat and r == bxFr and g == bxFg and b == bxFb and a == bxFa {
+            return true
+        }
+        flushBatches()
+        bxIsFloat = true; bxFr = r; bxFg = g; bxFb = b; bxFa = a
+        return _lib.SDL_SetRenderDrawColorFloat(handle, r, g, b, a)
+    }
+
+    // 获取当前绘制颜色（打包为 0xAARRGGBB 整数）
+    func getColor(): Color {
+        SDL_Color c = SDL_Color.malloc()
+        _lib.SDL_GetRenderDrawColor(handle, &c.r, &c.g, &c.b, &c.a)
+        Color d = (c.a << 24) | (c.r << 16) | (c.g << 8) | c.b
+        c.free(); return d
+    }
+
+    // 获取当前绘制颜色（浮点 RGBA）
+    func getColorFloat(): [float, float, float, float] {
+        SDL_FColor c = SDL_FColor.malloc()
+        _lib.SDL_GetRenderDrawColorFloat(handle, &c.r, &c.g, &c.b, &c.a)
+        var r = c.r; var g = c.g; var b = c.b; var a = c.a
+        c.free(); return r, g, b, a
+    }
+
+    // 获取渲染器输出尺寸
+    func getOutputSize(): [int, int] {
+        SDL_Point pt = SDL_Point.malloc()
+        _lib.SDL_GetRenderOutputSize(handle, &pt.x, &pt.y)
+        var w = pt.x; var h = pt.y
+        pt.free(); return w, h
+    }
+
+    // 填充矩形（x, y, w, h）—— 透明自动批处理：同材质连续调用合并为一次 SDL_RenderFillRects
+    func fillRect(float x, float y, float w, float h): bool {
+        if bxFill == null { return emitFill(x, y, w, h) }
+        if bxCur != BX_EMPTY and bxCur != BX_FILL { flushBatches() }
+        if bxFillN >= bxFillCap { flushBatches() }
+        // ★ 2026-11-12：改用 `Ptr[f32]` 下标写（VM 内联快路径，见 07_collections.inc）
+        //   —— 比 `ffi.write_float(缓冲, 字节偏移, …)` 少一次跨 TU 调用。
+        int o = bxFillN * 4
+        bxFill[o]      = x
+        bxFill[o + 1]  = y
+        bxFill[o + 2]  = w
+        bxFill[o + 3]  = h
+        bxFillN++
+        bxCur = BX_FILL
+        return true
+    }
+
+    // 填充矩形（传入 SDL_FRect 指针，避免重复创建）—— 立即提交
+    func fillRectPtr(Ptr[u8] rect): bool {
+        flushBatches()
+        return _lib.SDL_RenderFillRect(handle, rect)
+    }
+
+    // 填充整个渲染目标（传 null 给 SDL 即表示全屏）—— 立即提交
+    func fillFull(): bool {
+        flushBatches()
+        return _lib.SDL_RenderFillRect(handle, null)
+    }
+
+    // 绘制矩形边框（x, y, w, h）—— 透明自动批处理：同材质连续调用合并为一次 SDL_RenderRects
+    func drawRect(float x, float y, float w, float h): bool {
+        if bxOut == null { return emitRect(x, y, w, h) }
+        if bxCur != BX_EMPTY and bxCur != BX_STROKE { flushBatches() }
+        if bxOutN >= bxOutCap { flushBatches() }
+        int o = bxOutN * 4
+        bxOut[o]      = x
+        bxOut[o + 1]  = y
+        bxOut[o + 2]  = w
+        bxOut[o + 3]  = h
+        bxOutN++
+        bxCur = BX_STROKE
+        return true
+    }
+
+    // 绘制线段（x1, y1）→（x2, y2）—— 透明自动批处理：连续调用先收集进 _bxLine，
+    // 刷新时逐条 SDL_RenderLine 提交（避免连续折线把独立线段连成斜线）
+    func drawLine(float x1, float y1, float x2, float y2): bool {
+        if bxLine == null { return emitLine(x1, y1, x2, y2) }
+        if bxCur != BX_EMPTY and bxCur != BX_LINE { flushBatches() }
+        if _bxLineN >= _bxLineCap { flushBatches() }
+        int o = _bxLineN * 4
+        bxLine[o]      = x1
+        bxLine[o + 1]  = y1
+        bxLine[o + 2]  = x2
+        bxLine[o + 3]  = y2
+        _bxLineN++
+        bxCur = BX_LINE
+        return true
+    }
+
+    // 绘制点（x, y）—— 立即提交（点通常不批量，且需在后续图元前生效）
+    func drawPoint(float x, float y): bool {
+        flushBatches()
+        return _lib.SDL_RenderPoint(handle, x, y)
+    }
+
+    // 设置垂直同步模式：0=关闭, 1=开启, -1=自适应
+    func setVSync(int mode): bool {
+        return _lib.SDL_SetRenderVSync(handle, mode)
+    }
+
+    // 绘制圆形边框（cx, cy 圆心，radius 半径）—— **抗锯齿** ✓
+    //   正圆 = 「半径取半宽的圆角矩形」⇒ 直接复用蒙版路径 ✓（老实现是 64 段硬折线 ✗，
+    //   钟表/仪表盘的明显锯齿就来自这里 ✓）；条件不满足时 fillRoundedRect 内部自动回退几何路径 ✓
+    func drawCircle(float cx, float cy, float radius): bool {
+        if radius <= 0.0 { return true }
+        return drawRoundedRect(cx - radius, cy - radius, radius * 2.0, radius * 2.0, radius)
+    }
+
+    // 填充实心圆形（**抗锯齿** ✓）—— 同上，走圆角矩形蒙版 ✓
+    //   （老实现是逐扫描线画 line ✗ ⇒ 边缘是台阶 ✓ 且半径被 _int 截断 ✗）
+    func fillCircle(float cx, float cy, float radius): bool {
+        if radius <= 0.0 { return true }
+        return fillRoundedRect(cx - radius, cy - radius, radius * 2.0, radius * 2.0, radius)
+    }
+
+    // 填充扇形（饼图/环形图）：圆心(cx,cy)，半径 r，起止角度 a0→a1（单位：度，0=正右，顺时针为正）
+    //   ★ 抗锯齿（2026-09-27）✓：**内缩 0.5px 的三角扇** + **沿弧与起始半径的 AA 线段** ✓
+    //     为什么不能套圆角矩形那套蒙版：蒙版按「半径」缓存、只认正圆/圆角矩形 ✗，
+    //       而扇形是**任意角度**的图元 ⇒ 换成"按角度的蒙版"会在饼图入场动画里每帧重生成 3 张 ✗；
+    //       但**弧本身可以拆成折线**，于是直接复用现成的线段剖面几何（`_pushAALine` ✓，
+    //       与 spinner 的 `_draw_arc` 同款 ✓）——扇体只管"填实"，软过渡交给 AA 线段 ✓
+    //     为什么扇体要内缩 0.5px：线段剖面是「以路径为中心、±1px 的三角覆盖率」✓
+    //       ⇒ 扇体画到 r−0.5、弧线走在 r−0.5 时，合成覆盖率正好是「以 r 为中心、1px 线性斜坡」
+    //       = 理想 AA ✓（不内缩会整体胖半个像素 ✗）
+    //     边界规则：每片只画**起始半径**一条边 ⇒ 相邻两片共享的那条边界只叠一次 ✓（不叠深 ✗）
+    //     非 BLEND（顶点 alpha 无效）或半径过小时退回老的无 AA 三角扇 ⇒ 语义不变 ✓
+    func fillPie(float cx, float cy, float r, float a0, float a1, int cr, int cg, int cb, int ca): bool {
+        flushBatches()
+        if r <= 0.0 { return true }
+        int segs = nat.pie_segs(a0, a1)
+        if segs == 0 { return true }
+        bool soft = bxBlend == core.BlendMode.BLEND and r > 2.0
+        int sflag = if soft then 1 else 0
+        // ★ 2026-12-16：扇体/扇边顶点生成下沉 sdl3_native（逐字节一致；扇边 33×）
+        Ptr vb = ffi.malloc(segs * 3 * 32)
+        if vb == null { return false }
+        int vn = nat.pie_body(vb, cx, cy, r, a0, a1, cr, cg, cb, ca, sflag)
+        var ok = true
+        if vn > 0 { ok = _lib.SDL_RenderGeometry(handle, null, vb, vn, null, 0) }
+        ffi.free(vb)
+        if not soft { return ok }
+        Ptr[u8] ltex = lineTex()
+        if ltex == null { return ok }                   // 剖面纹理建不出来 ⇒ 保持老观感 ✓
+        Ptr rb = ffi.malloc((segs + 1) * 6 * 32)
+        if rb == null { return ok }
+        int rvn = nat.pie_rim(rb, cx, cy, r, a0, a1, cr, cg, cb, ca, sflag)
+        var ok2 = true
+        if rvn > 0 { ok2 = _lib.SDL_RenderGeometry(handle, ltex, rb, rvn, null, 0) }
+        ffi.free(rb)
+        return ok and ok2
+    }
+
+    // 批量绘制线段（pts 为 float 对数组，count 为点数）
+    func drawLines(Ptr[u8] pts, int count): bool { flushBatches(); return _lib.SDL_RenderLines(handle, pts, count) }
+
+    // 批量绘制点
+    func drawPoints(Ptr[u8] pts, int count): bool { flushBatches(); return _lib.SDL_RenderPoints(handle, pts, count) }
+
+    // 批量绘制矩形边框
+    func drawRects(Ptr[u8] rects, int count): bool { flushBatches(); return _lib.SDL_RenderRects(handle, rects, count) }
+
+    // 批量填充矩形
+    func fillRects(Ptr[u8] rects, int count): bool { flushBatches(); return _lib.SDL_RenderFillRects(handle, rects, count) }
+
+    // 设置渲染缩放（sx, sy 缩放因子）
+    func setScale(float sx, float sy): bool {
+        if sx == bxSx and sy == bxSy { return true }
+        flushBatches(); bxSx = sx; bxSy = sy
+        return _lib.SDL_SetRenderScale(handle, sx, sy)
+    }
+
+    // ★ 2026-12-06：读回当前缩放（可视化设计器要"放大画一份、画完还原"，
+    //   没有 getter 就只能猜 1.0，遇到 DPI/dens 缩放会把后面的界面画歪）
+    func getScale(): Array[float] { return [bxSx, bxSy] }
+
+    // ==================== 子帧渲染（★ 2026-12-06）====================
+    // 用途：把一张"离屏纹理"当成临时画布画（可视化设计器的窗口预览、缩略图、海报墙预渲染）。
+    //   · 控件在纹理里按 1:1 坐标画 ⇒ 不受缩放影响，外观和真程序完全一致
+    //   · 画完 endSubFrame() 把 目标/视口/裁剪/缩放 全部还原，再贴回主画布
+    // ⚠ 为什么必须成对：SDL_SetRenderTarget 会把 viewport/clip 重置成整张纹理，
+    //   切回后不还原就是"整片错位"（框架 2026-11 的文字图集 v1 正是栽在这上面）。
+    // ⚠ 切换前后都要 flush：批次是在"当前状态"下提交的，晚一步就会画到错误的表面上。
+    Ptr[u8]   _sfPrevTarget = null
+    SDL_Rect  _sfPrevVp = null
+    SDL_Rect  _sfPrevClip = null
+    float     _sfPrevSx = 1.0
+    float     _sfPrevSy = 1.0
+    bool      _sfActive = false
+    SDL_Rect  _sfVpR = null
+    SDL_Rect  _sfClipR = null
+    // ★ 关键：原来/现在有没有**显式设过**视口/裁剪。SDL_GetRenderViewport 在没有视口时
+    //   也会返回"整块输出尺寸"，照着还原等于把渲染器**钉死在旧尺寸**上 ⇒ 窗口一最大化，
+    //   画面只画在左上角那一块、其余全白（用户实测就是这么发现的）。
+    bool      _bxVpSet = false
+    bool      _sfPrevVpSet = false
+    bool      _sfPrevClipSet = false
+
+    // w/h = 子帧画布尺寸：显式给"整块视口 + 整块裁剪"（不能留 null ——
+    // 控件 render 内部会 pushClipRect，和"未设置"的裁剪求交会算出空区 ⇒ 后半截控件全丢）
+    func beginSubFrame(Ptr[u8] tex, int w, int h): bool {
+        if tex == null or _sfActive { return false }
+        if _sfVpR == null { _sfVpR = SDL_Rect.malloc() }
+        if _sfClipR == null { _sfClipR = SDL_Rect.malloc() }
+        _sfVpR.x = 0; _sfVpR.y = 0; _sfVpR.w = w; _sfVpR.h = h
+        _sfClipR.x = 0; _sfClipR.y = 0; _sfClipR.w = w; _sfClipR.h = h
+        flush()
+        if _sfPrevVp == null { _sfPrevVp = SDL_Rect.malloc() }
+        if _sfPrevClip == null { _sfPrevClip = SDL_Rect.malloc() }
+        _sfPrevVpSet = _bxVpSet
+        _sfPrevClipSet = bxClip
+        if _bxVpSet { _lib.SDL_GetRenderViewport(handle, _sfPrevVp.to_ptr()) }
+        if bxClip { _lib.SDL_GetRenderClipRect(handle, _sfPrevClip.to_ptr()) }
+        _sfPrevTarget = _lib.SDL_GetRenderTarget(handle)
+        _sfPrevSx = bxSx
+        _sfPrevSy = bxSy
+        _sfActive = true
+        bool ok = _lib.SDL_SetRenderTarget(handle, tex)
+        // ★ 2026-12-15：绑目标失败（典型：纹理属于上一代 renderer —— 窗口重建/主题切换后
+        //   应用仍拿着旧纹理句柄）时绝不能继续写视口/裁剪/缩放！否则调用方看到 false 提前返回、
+        //   不调 endSubFrame，整块 renderer 的 viewport 永久卡在离屏纹理尺寸 ⇒ 窗口只剩左上角一块。
+        if not ok {
+            _sfActive = false
+            return false
+        }
+        // 绑上纹理后 SDL 会把视口/裁剪重置成整张纹理；缩放是我们自己维护的，也归 1
+        _lib.SDL_SetRenderViewport(handle, _sfVpR.to_ptr())
+        // ⚠ 必须走 setClipRect（它会同步 bxClip/bxClipPtr）：控件 render 里会 pushClipRect
+        //   和"当前裁剪"求交，缓存还指着上一处（画布）就会把内容裁没 ✗
+        setClipRect(_sfClipR.to_ptr())
+        _lib.SDL_SetRenderScale(handle, 1.0, 1.0)
+        bxSx = 1.0
+        bxSy = 1.0
+        return true
+    }
+
+    func endSubFrame(): bool {
+        if not _sfActive { return false }
+        flush()
+        bool ok = _lib.SDL_SetRenderTarget(handle, _sfPrevTarget)
+        // 原来没有视口就还原成"没有"（不能把读回来的整块尺寸当视口写死，见字段注释）
+        if _sfPrevVpSet {
+            _lib.SDL_SetRenderViewport(handle, _sfPrevVp.to_ptr())
+            _bxVpSet = true
+        } else {
+            _lib.SDL_SetRenderViewport(handle, null)
+            _bxVpSet = false
+        }
+        if _sfPrevClipSet {
+            setClipRect(_sfPrevClip.to_ptr())
+        } else {
+            setClipRect(null)
+        }
+        _lib.SDL_SetRenderScale(handle, _sfPrevSx, _sfPrevSy)
+        bxSx = _sfPrevSx
+        bxSy = _sfPrevSy
+        _sfActive = false
+        return ok
+    }
+
+    func isInSubFrame(): bool { return _sfActive }
+
+    // 设置混合模式：NONE=0, BLEND=1, ADD=2, MOD=4, MUL=8
+    func setBlendMode(int mode): bool {
+        if mode == bxBlend { return true }
+        flushBatches(); bxBlend = mode
+        return _lib.SDL_SetRenderDrawBlendMode(handle, mode)
+    }
+
+    // 设置裁剪矩形（只在此区域内绘制）
+    //   ⚠ 与 push/pop 混用时**不接管所有权**：调用方仍自己 free（原来这里没重置
+    //     `bxClipOwned` ⇒ 上一轮 push 留下的 true 会被带进来，pop 时 free 掉**调用方**
+    //     的矩形 ⇒ 野指针 / 双重释放 ⇒ 裁剪区乱跳（看着就是"闪"）✗
+    func setClipRect(Ptr[u8] rect): bool {
+        flushBatches(); bxClip = rect != null; bxClipPtr = rect; bxClipOwned = false
+        return _lib.SDL_SetRenderClipRect(handle, rect)
+    }
+
+    // 清除裁剪区域（恢复全屏绘制）
+    func clearClip(): bool {
+        if not bxClip and bxClipPtr == null { return true }
+        flushBatches(); bxClip = false; bxClipPtr = null; bxClipOwned = false
+        return _lib.SDL_SetRenderClipRect(handle, null)
+    }
+
+    // 取第 depth 层的交集矩形（池化；首次用到才分配，之后一直复用）
+    pri func clipSlot(int depth): SDL_Rect {
+        while clipPool.len() <= depth {
+            clipPool.add(SDL_Rect.malloc())
+        }
+        return clipPool[depth]
+    }
+
+    // ---- 裁剪栈（push/pop）：解决嵌套组件裁剪相互覆盖的问题 ----
+    // 用法：替换 setClipRect/clearClip 对，自动保存/恢复上一层裁剪。
+    // 参考：Qt QPainter::setClipRect(Qt::IntersectClip)、HTML Canvas clip()
+    //
+    // 关键设计：pushClipRect 会计算新 rect 与当前 clip 的**交集**，
+    // 确保子组件永远不会绘制到父容器裁剪区之外（如 ScrollView 内的按钮）。
+    //
+    // ★ 2026-10-25 两条优化（行为逐像素不变，省的是 flush / malloc）：
+    //   ① **无变化不落笔**：交集与当前裁剪完全相同时（子控件正好填满父容器 —— 极常见），
+    //      这层裁剪没有任何视觉效果 ⇒ 不 flush、不 malloc、不调 SDL；pop 也直接返回。
+    //   ② **交集矩形池化**：按栈深度复用一块 SDL_Rect（`clipPool`），稳态零分配
+    //      （原来每帧每层一次 malloc + free）。
+    func pushClipRect(Ptr[u8] rect): bool {
+        // ---- 先纯计算目标裁剪（C 侧，不 flush、不分配）----
+        bool haveCur = bxClip and bxClipPtr != null
+        int interState = 0   // 0=未算 / 1=交集已写 _clipTmpBuf
+        if rect != null and haveCur {
+            // ★ 2026-12-16（第二批）：SDL_Rect 交集计算下沉 sdl3_native.clip_intersect
+            //   （0 = 与当前裁剪完全一致 ⇒ 此层无收紧效果；1 = 收紧，结果在 _clipTmpBuf）
+            if _clipTmpBuf == null { _clipTmpBuf = ffi.malloc(16) }
+            int changed = nat.clip_intersect(bxClipPtr, rect, _clipTmpBuf)
+            if changed == 0 {
+                clipStack.add(bxClipPtr); clipStackOwned.add(bxClipOwned)
+                clipStackChanged.add(false)
+                return true
+            }
+            interState = 1
+        } else if rect == null and not haveCur {
+            clipStack.add(bxClipPtr); clipStackOwned.add(bxClipOwned)
+            clipStackChanged.add(false)
+            return true
+        }
+
+        // 保存上一级裁剪（含所有权标记）
+        clipStack.add(bxClipPtr)
+        clipStackOwned.add(bxClipOwned)
+        clipStackChanged.add(true)
+        flushBatches()
+
+        if rect == null {
+            bxClip = false; bxClipPtr = null; bxClipOwned = false
+            return _lib.SDL_SetRenderClipRect(handle, null)
+        }
+
+        if interState == 1 {
+            // ② 池化：只改内容，不分配
+            SDL_Rect inter = clipSlot(clipStack.len() - 1)
+            ffi.memcpy(inter.to_ptr(), _clipTmpBuf, 16)
+            bxClip = true; bxClipPtr = inter.to_ptr(); bxClipOwned = false
+            return _lib.SDL_SetRenderClipRect(handle, inter.to_ptr())
+        }
+
+        // 无当前裁剪：直接设置为 rect（调用方拥有，我们不 free）
+        bxClip = true; bxClipPtr = rect; bxClipOwned = false
+        return _lib.SDL_SetRenderClipRect(handle, rect)
+    }
+
+    // ★ 2026-11-17：当前裁剪区的只读快照（[x, y, w, h]；无裁剪时 [-1, -1, 0, 0]）。
+    //   为什么不直接暴露 bxClipPtr：它是 pri 字段，且有效位在 bxClip 里（两者要一起看）。
+    //   ⚠ 原本的消费方是"容器按视口裁剪跳过屏幕外子项"，那版已撤回（63c35229：搜索/移动时
+    //     闪烁）⇒ 目前**框架内没有调用方**，保留是因为它是纯只读访问器，做下一轮视口剔除
+    //     （或局部重绘的外扩判定）时还会用到；应用侧想要也能直接用 ✓
+    func clipBounds(): [float, float, float, float] {
+        if not bxClip or bxClipPtr == null { return -1.0, -1.0, 0.0, 0.0 }
+        SDL_Rect rc = SDL_Rect.from_ptr(bxClipPtr)
+        return _float(rc.x), _float(rc.y), _float(rc.w), _float(rc.h)
+    }
+
+    func popClipRect(): bool {
+        if clipStack.len() == 0 {
+            if not bxClip and bxClipPtr == null { return true }
+            flushBatches()
+            bxClip = false; bxClipPtr = null; bxClipOwned = false
+            return _lib.SDL_SetRenderClipRect(handle, null)
+        }
+        int last = clipStack.len() - 1
+        bool changed = clipStackChanged[last]
+        Ptr[u8] prev = clipStack[last]
+        bool prevOwned = clipStackOwned[last]
+        clipStack.remove(last); clipStackOwned.remove(last); clipStackChanged.remove(last)
+        // ① 这层没动过 SDL 状态 ⇒ 只恢复记账（不 flush、不调 SDL）
+        if changed {
+            flushBatches()
+            bxClipPtr = prev; bxClipOwned = prevOwned; bxClip = (prev != null)
+            return _lib.SDL_SetRenderClipRect(handle, prev)
+        }
+        bxClipPtr = prev; bxClipOwned = prevOwned; bxClip = (prev != null)
+        return true
+    }
+
+    // 设置逻辑分辨率（坐标映射到 w×h，自动缩放）
+    func setLogicalSize(int w, int h): bool {
+        flushBatches()
+        return _lib.SDL_SetRenderLogicalSize(handle, w, h)
+    }
+
+    // 设置视口区域
+    func setViewport(Ptr[u8] rect): bool { flushBatches(); _bxVpSet = rect != null; return _lib.SDL_SetRenderViewport(handle, rect) }
+
+    // 重置视口为全屏
+    func resetViewport(): bool { flushBatches(); return _lib.SDL_SetRenderViewport(handle, null) }
+
+    // ==================== 直绘纹理的 alpha 缩放（`opacity` 的补口）====================
+    //   为什么单独做：下面这几条路**没走批处理**（`pushTexBatch` 那条线已经覆盖了矩形/线/文字/
+    //   批量纹理 ✓），可"整块控件淡出"必须对**图片**也成立 ✓ —— 圆角海报走的正是
+    //   `drawTextureRounded` → 最后一步 `drawTextureAt` 贴回 ✓ ⇒ 补这里就自动覆盖了它 ✓
+    //   做法：临时把缩放**并进纹理自己的 alpha 调制**，画完**还原旧值** ✓
+    //     ⚠ 不能一律还原成 255 ✗ —— 纹理可能被别人设过永久调制（`setTextureAlpha` 那类 ✓）
+    //   `_texScalePush` 返回"需要还原的旧值"，-1 = 没动过（alphaScale>=1 或空纹理）⇒ 免还原 ✓
+    pri func _texScalePush(Ptr[u8] texture): int {
+        if alphaScale >= 1.0 or texture == null { return -1 }
+        // ⚠ 出参用 cstruct 字段取址（`&局部量` 不被允许 ✗）；照 `getColor` 的现成写法 ✓
+        //   这个函数在**每次带透明度地绘制纹理**时都会跑（淡入淡出/动画）⇒ 复用临时色，
+        //   否则每次绘制都 malloc + free 一个 SDL_Color。
+        SDL_Color c = _tmpColor0()
+        _lib.SDL_GetTextureAlphaMod(texture, &c.r)
+        int old = c.r
+        _lib.SDL_SetTextureAlphaMod(texture, _int(_float(old) * alphaScale))
+        return old
+    }
+    pri func _texScalePop(Ptr[u8] texture, int old) {
+        if old >= 0 and texture != null { _lib.SDL_SetTextureAlphaMod(texture, old) }
+    }
+
+    // ★ 2026-12-16：图标/图片清晰绘制（全 SDL3 控件统一入口）——
+    //   源纹理像素明显大于目标物理像素时，改用 tcx.acquireScaled 的 BOX 面积平均预缩放纹理，
+    //   按目标物理像素 1:1 绘制 + 物理像素对齐（避免 LINEAR 在大幅缩小时跳采样造成锯齿/发虚）。
+    //   path 为空或未缩小时等同原 drawTextureAt；alpha 0~255，color 为纹理调制色。
+    func drawImageCrisp(Ptr[u8] tex, string path, float x, float y, float w, float h,
+                        int alpha, Color color): bool {
+        if tex == null or w <= 0.0 or h <= 0.0 { return false }
+        float sf = _renderFactor()
+        Ptr[u8] useTex = tex
+        float uw = w; float uh = h
+        if path != "" {
+            int ptw = maths.roundi(w * sf); if ptw < 1 { ptw = 1 }
+            int pth = maths.roundi(h * sf); if pth < 1 { pth = 1 }
+            var[float, float](sw, sh) = getTextureSize(tex)
+            if _float(ptw) < sw - 0.01 or _float(pth) < sh - 0.01 {
+                Ptr[u8] st = tcx.acquireScaled(handle, path, ptw, pth)
+                if st != null { useTex = st; uw = _float(ptw) / sf; uh = _float(pth) / sf }
+            }
+        }
+        setTextureAlpha(useTex, alpha)
+        setTextureColor(useTex, color)
+        float gx = _float(maths.roundi(x * sf)) / sf
+        float gy = _float(maths.roundi(y * sf)) / sf
+        return drawTextureAt(useTex, gx, gy, uw, uh)
+    }
+
+    // ★ 2026-12-16：带源矩形裁切的清晰绘制（aspectFill 等"裁源填满"场景）——
+    //   源矩形 (sx,sy,sw,sh) 取自纹理自然像素坐标，目标逻辑矩形 (dx,dy,dw,dh)。
+    //   源区域大于目标物理像素时，按同一比例把整张图 BOX 预缩放到缓存纹理，
+    //   再在缩放后的纹理上映射裁切源矩形，按物理像素对齐 1:1 绘制。
+    func drawImageCrispRect(Ptr[u8] tex, string path,
+                            float sx, float sy, float sw, float sh,
+                            float dx, float dy, float dw, float dh,
+                            int alpha, Color color): bool {
+        if tex == null or sw <= 0.0 or sh <= 0.0 or dw <= 0.0 or dh <= 0.0 { return false }
+        float sf = _renderFactor()
+        Ptr[u8] useTex = tex
+        float usx = sx; float usy = sy; float usw = sw; float ush = sh
+        float udw = dw; float udh = dh
+        if path != "" {
+            var[float, float](nw, nh) = getTextureSize(tex)
+            int ptw = maths.roundi(dw * sf); if ptw < 1 { ptw = 1 }
+            int pth = maths.roundi(dh * sf); if pth < 1 { pth = 1 }
+            if nw > 0.0 and nh > 0.0 and (_float(ptw) < sw - 0.01 or _float(pth) < sh - 0.01) {
+                // 源裁切 → 目标物理像素的比例（aspectFill 下 x/y 同一比例 ⇒ 整图等比预缩放）
+                float kx = _float(ptw) / sw
+                float ky = _float(pth) / sh
+                int nwI = maths.roundi(nw); int nhI = maths.roundi(nh)
+                int fw = maths.roundi(nw * kx); if fw < 1 { fw = 1 }
+                int fh = maths.roundi(nh * ky); if fh < 1 { fh = 1 }
+                if fw > nwI { fw = nwI }
+                if fh > nhI { fh = nhI }
+                if fw < nwI or fh < nhI {
+                    Ptr[u8] st = tcx.acquireScaled(handle, path, fw, fh)
+                    if st != null {
+                        useTex = st
+                        float ax = _float(fw) / nw
+                        float ay = _float(fh) / nh
+                        usx = sx * ax; usy = sy * ay
+                        usw = sw * ax; ush = sh * ay
+                        udw = usw / sf; udh = ush / sf
+                    }
+                }
+            }
+        }
+        setTextureAlpha(useTex, alpha)
+        setTextureColor(useTex, color)
+        float gx = _float(maths.roundi(dx * sf)) / sf
+        float gy = _float(maths.roundi(dy * sf)) / sf
+        return drawTextureFromTo(useTex, usx, usy, usw, ush, gx, gy, udw, udh)
+    }
+
+    // 在指定位置绘制纹理（按 w×h 缩放）
+    func drawTextureAt(Ptr[u8] texture, float x, float y, float w, float h): bool {
+        flushBatches()
+        SDL_FRect rect = _tmpRect0()          // 复用：单线程、用完即弃
+        rect.x = x; rect.y = y; rect.w = w; rect.h = h
+        int oldA = _texScalePush(texture)                    // ★ 直绘纹理也吃 opacity ✓
+        bool ok = _lib.SDL_RenderTexture(handle, texture, null, _tmpR0P)
+        _texScalePop(texture, oldA)
+        return ok
+    }
+
+    // 绘制纹理（指定源矩形和目标矩形，null 表示完整）
+    func drawTextureRect(Ptr[u8] texture, Ptr[u8] srcrect, Ptr[u8] dstrect): bool {
+        flushBatches()
+        int oldA = _texScalePush(texture)                    // ★ 同上
+        bool ok = _lib.SDL_RenderTexture(handle, texture, srcrect, dstrect)
+        _texScalePop(texture, oldA)
+        return ok
+    }
+
+    // 绘制纹理的裁剪区域到目标位置
+    // sx, sy, sw, sh: 源矩形；dx, dy, dw, dh: 目标矩形
+    func drawTextureFromTo(Ptr[u8] texture,
+                          float sx, float sy, float sw, float sh,
+                          float dx, float dy, float dw, float dh): bool {
+        flushBatches()
+        SDL_FRect src = _tmpRect0()           // 两个独立临时矩形（一次调用内同时用）
+        SDL_FRect dst = _tmpRect1()
+        src.x = sx; src.y = sy; src.w = sw; src.h = sh
+        dst.x = dx; dst.y = dy; dst.w = dw; dst.h = dh
+        int oldA = _texScalePush(texture)                    // ★ 同上
+        bool ok = _lib.SDL_RenderTexture(handle, texture, _tmpR0P, _tmpR1P)
+        _texScalePop(texture, oldA)
+        return ok
+    }
+
+    // 旋转+翻转绘制纹理
+    // angle: 角度（度），顺时针；center: null 则绕目标中心旋转
+    // flip: FLIP_NONE / FLIP_HORIZONTAL / FLIP_VERTICAL
+    func drawTextureRotated(Ptr[u8] texture, float x, float y, float w, float h,
+                            float angle, float cx, float cy, int flip): bool {
+        flushBatches()
+        SDL_FRect dst = _tmpRect0()
+        dst.x = x; dst.y = y; dst.w = w; dst.h = h
+
+        SDL_FPoint center = _tmpPoint0()
+        center.x = cx; center.y = cy
+
+        bool ok = _lib.SDL_RenderTextureRotated(handle, texture, null, _tmpR0P,
+                                                  angle, _tmpP0P, flip)
+        return ok
+    }
+
+    // 获取纹理尺寸（浮点）
+    func getTextureSize(Ptr[u8] texture): [float, float] {
+        SDL_FPoint pt = _tmpPoint0()          // 复用：布局阶段每个控件每帧都会问一次尺寸
+        _lib.SDL_GetTextureSize(texture, &pt.x, &pt.y)
+        return pt.x, pt.y
+    }
+
+    // 便捷绘制文字（创建/复用纹理→绘制一步完成）
+    // SSAA 激活时：临时把字号放大到 _ssaaScale 倍渲染，使文字纹理本身为 2x 分辨率，
+    // 再按逻辑尺寸绘制（被 setScale 映射回 1:1 的离屏像素），下采样后清晰不糊。
+    // 文字纹理经 Font 内部缓存（_getCachedTex），命中时跳过每帧 2x 栅格化与 GPU 上传，显著省 CPU/带宽。
+    func drawText(Font f, string text, float x, float y, Color color) {
+        int r = (color >> 16) & 0xFF
+        int g = (color >> 8) & 0xFF
+        int b = color & 0xFF
+        float alphaMod = 1.0
+        if ((color >> 24) & 0xFF) < 255 { alphaMod = ((color >> 24) & 0xFF) / 255.0 }
+        if ssaa and ssaaScale > 0.0 {
+            // ★ 2026-11-13：不再"每个标签两次 setFontSize"（setFontSize = SetFontSize + 三个
+            //   getter，8 次 SDL 调用/标签/帧）—— 目标字号作为参数传下去，**只在真正
+            //   创建纹理时**临时切一次（见 Font._getCachedTex 的 pt 参数）。
+            float rpt = f._pt * ssaaScale
+            // 图集命中 ⇒ 同一张纹理 + 一段 UV（整帧文字合成一次提交）；未命中走旧路径
+            AtlasReg rg = _atlasLookup(f, text, r, g, b, rpt)
+            if rg.w > 0.0 {
+                pushTexBatch(_atlasTex, x, y, rg.w / ssaaScale, rg.h / ssaaScale, alphaMod,
+                             rg.u0, rg.v0, rg.u1, rg.v1)
+                return
+            }
+            TextTexture tex = f._getCachedTex(handle, text, r, g, b, rpt)
+            if tex.ok {
+                float dw = tex.width  / ssaaScale
+                float dh = tex.height / ssaaScale
+                pushTexBatch(tex.texture, x, y, dw, dh, alphaMod)
+            }
+            return
+        }
+        // 1x 模式（无 SSAA）：逻辑像素 == 物理像素。把文字吸附到整数像素，
+        // 避免纹理在亚像素位置被双线性重采样而发虚（SSAA 模式由调用方 snapX/snapY 已处理）。
+        x = maths.roundi(x)
+        y = maths.roundi(y)
+        TextTexture tex = f._getCachedTex(handle, text, r, g, b)
+        if tex.ok {
+            pushTexBatch(tex.texture, x, y, tex.width, tex.height, alphaMod)
+        }
+    }
+
+    // 懒创建图集（TARGET 模式：要把整串文字画进去）
+    pri func _atlasEnsure(): bool {
+        if _atlasTex != null { return true }
+        Ptr[u8] t = createTexture(core.PIXELFORMAT_RGBA8888, 2, _atlasW, _atlasH)
+        if t == null { return false }
+        _atlasTex = t
+        if _atlasMap == null { _atlasMap = {} }
+        _atlasX = 0; _atlasY = 0; _atlasRowH = 0
+        return true
+    }
+
+    // 查图集；未命中则**入队**（本帧仍由调用方走旧纹理路径），返回 w<=0 表示"这次没有"
+    pri func _atlasLookup(Font f, string text, int r, int g, int b, float pt): AtlasReg {
+        AtlasReg none = new AtlasReg()
+        if text == "" { return none }
+        // ⚠ 不能在这里 `if _atlasMap == null { return none }` —— 图集是**懒创建**的
+        //   （第一次 flush 时才建），那样会"永远不排队 ⇒ 永远不创建"死锁，
+        //   实测表现为 tex 提交次数一直不降（120 次/帧）。
+        string key = $"{pt}\x01{r}\x01{g}\x01{b}\x01{text}"
+        if _atlasMap != null and _atlasMap.has(key) {
+            int hi = _int(_atlasMap[key])
+            if hi >= 0 and hi < _atlasRegs.len() { return _atlasRegs[hi] }
+        }
+        // 未命中：入队（去重靠"下一帧会命中图集"，重复入队最多浪费一次插入）
+        _atlasPendFont.add(f)
+        _atlasPendText.add(text)
+        _atlasPendR.add(r); _atlasPendG.add(g); _atlasPendB.add(b)
+        _atlasPendPt.add(pt)
+        return none
+    }
+
+    // 在 present() 开头统一插入待排队的文字（**绝不在绘制中途切目标**）
+    pri func _atlasFlushPending() {
+        if _atlasPendText.len() == 0 { return }
+        if not _atlasEnsure() {
+            _atlasPendFont.clear(); _atlasPendText.clear()
+            _atlasPendR.clear(); _atlasPendG.clear(); _atlasPendB.clear(); _atlasPendPt.clear()
+            return
+        }
+        Ptr[u8] prevT = bxTarget
+        float sx = bxSx
+        float sy = bxSy
+        Ptr[u8] prevClip = bxClipPtr
+        bool hadClip = bxClip
+        setRenderTarget(_atlasTex)
+        _lib.SDL_SetRenderScale(handle, 1.0, 1.0)
+        _lib.SDL_SetRenderClipRect(handle, null)
+        for _atlasPendText.len() to pi {
+            Font pf = _atlasPendFont[pi]
+            string s = _atlasPendText[pi]
+            int pr = _atlasPendR[pi]
+            int pg = _atlasPendG[pi]
+            int pb = _atlasPendB[pi]
+            float ppt = _atlasPendPt[pi]
+            TextTexture tt = pf._getCachedTex(handle, s, pr, pg, pb, ppt)
+            if not tt.ok { continue }
+            int w = tt.width
+            int h = tt.height
+            if w <= 0 or h <= 0 or w > _atlasW or h > _atlasH { continue }
+            if _atlasX + w > _atlasW { _atlasX = 0; _atlasY = _atlasY + _atlasRowH; _atlasRowH = 0 }
+            if _atlasY + h > _atlasH { break }          // 满了 ⇒ 剩下的不再尝试（下次也装不下）
+            SDL_FRect dr = _tmpRect0()
+            dr.x = _float(_atlasX); dr.y = _float(_atlasY)
+            dr.w = _float(w); dr.h = _float(h)
+            _lib.SDL_RenderTexture(handle, tt.texture, null, _tmpR0P)
+            AtlasReg reg = new AtlasReg()
+            reg.u0 = _float(_atlasX) / _float(_atlasW)
+            reg.v0 = _float(_atlasY) / _float(_atlasH)
+            reg.u1 = _float(_atlasX + w) / _float(_atlasW)
+            reg.v1 = _float(_atlasY + h) / _float(_atlasH)
+            reg.w = _float(w); reg.h = _float(h)
+            _atlasRegs.add(reg)
+            string k2 = $"{ppt}\x01{pr}\x01{pg}\x01{pb}\x01{s}"
+            _atlasMap[k2] = _atlasRegs.len() - 1
+            _atlasX = _atlasX + w
+            if h > _atlasRowH { _atlasRowH = h }
+        }
+        // 恢复：目标 → scale（原始调用，绕开 setScale 的"没变就 return"）→ clip
+        setRenderTarget(prevT)
+        _lib.SDL_SetRenderScale(handle, sx, sy)
+        if hadClip and prevClip != null { _lib.SDL_SetRenderClipRect(handle, prevClip) }
+        else { _lib.SDL_SetRenderClipRect(handle, null) }
+        if bxTarget != prevT { print("[LenoSDL3] 图集插入后渲染目标未恢复（请报告）") }
+        _atlasPendFont.clear(); _atlasPendText.clear()
+        _atlasPendR.clear(); _atlasPendG.clear(); _atlasPendB.clear(); _atlasPendPt.clear()
+    }
+
+    // 文字纹理批处理：收集到缓冲，不打断 fillRect/drawRect/drawLine 的批处理
+    // 当缓冲满或纹理切换（由 _flushBatches 统一处理）时批量提交
+    // ★ 2026-11-13（文字图集 v2）：多带一组 UV（默认整张纹理）。
+    //   图集方案里所有文字共用同一张纹理，每段只占一个子矩形 ⇒ 顶点按子矩形 UV 采样。
+    pri func pushTexBatch(Ptr[u8] texture, float x, float y, float w, float h, float alpha,
+                          float u0 = 0.0, float v0 = 0.0, float u1 = 1.0, float v1 = 1.0) {
+        // ★ 2026-10-13：这里是**纹理批的唯一收口** ⇒ 全局 alpha 缩放放这一处最省 ✓
+        //   ⚠ 文字也走这里（drawText 的两个分支都调它 ✓）⇒ **不要在 drawText 里再乘一次** ✗
+        //     否则会"平方淡化"（0.5 × 0.5 = 0.25 ✗）
+        if alphaScale < 1.0 { alpha = alpha * alphaScale }
+        // 如果当前批处理类型不是 TEX，先 flush 之前的状态（fillRect/drawRect 等）
+        if bxCur != BX_EMPTY and bxCur != BX_TEX { flushBatches() }
+        // 缓冲满则先提交
+        if bxTexN >= bxTexCap { flushBatches() }
+        int o = bxTexN * 9
+        bxTexCoords[o]      = x
+        bxTexCoords[o + 1]  = y
+        bxTexCoords[o + 2]  = w
+        bxTexCoords[o + 3]  = h
+        bxTexCoords[o + 4]  = alpha
+        bxTexCoords[o + 5]  = u0
+        bxTexCoords[o + 6]  = v0
+        bxTexCoords[o + 7]  = u1
+        bxTexCoords[o + 8]  = v1
+        bxTexPtrs.add(texture)
+        bxTexN++
+        bxCur = BX_TEX
+    }
+
+    // 调试/基准用（`_dbg` 前缀，与模块级 `_dbgLinePtr` 同一约定）：把一条纹理条目
+    //   推进批处理 —— 等价 drawText 内部做的事 ⇒ 无 TTF 环境也能测/回归 flushTexBatch。
+    func _dbgPushTex(Ptr[u8] texture, float x, float y, float w, float h, float alpha) {
+        pushTexBatch(texture, x, y, w, h, alpha)
+    }
+    func _dbgFlushBatches(): bool { return flushBatches() }
+
+    // 居中绘制文字（在 [x, x+w] 范围内水平居中）
+    func drawTextCentered(Font f, string text, float x, float w, float y, Color color) {
+        var[float, float](msw, msh) = f.measureString(text)
+        float cx = x + (w - msw) / 2.0
+        drawText(f, text, cx, y, color)
+    }
+
+    // 设置背景色并清屏（setColor + clear 一步完成）
+    func clearColor(Color color) {
+        setColor(color); clear()
+    }
+
+    // 当前渲染器**实际**用的驱动名：如 "direct3d11" / "direct3d12" / "opengl" / "software" ✓
+    //   用途：核对 `SDL_RENDER_DRIVER` 这类 hint 到底有没有生效（自测 / 排查用 ✓）
+    //   （这类 hint 的名字写错时**完全静默**：不报错、只是不生效 ✗ —— 实测踩过 ✓）
+    func driver_name(): string {
+        if handle == null { return "" }
+        return _lib.SDL_GetRendererName(handle)
+    }
+
+    // 渲染到纹理（null 恢复渲染到窗口）
+    func setRenderTarget(Ptr[u8] texture): bool {
+        flushBatches(); bxTarget = texture
+        bool ok = _lib.SDL_SetRenderTarget(handle, texture)
+        // ★ 2026-11-21：**切目标会把 SDL 侧的渲染缩放重置成 1.0**，而 `bxSx/bxSy` 缓存还
+        //   停在旧值 ⇒ 之后 `setScale(旧值)` 命中"值没变就 return"的短路 ⇒ SDL 永远停在 1.0 ✗
+        //   症状（模拟器实测）：Android 上虚拟弹窗的内容只画进纹理左上角 1/dens 的一块，
+        //   周围全黑；桌面因为 dens=1.0 恰好两边都是 1.0，所以从来不会暴露。
+        //   ⇒ 切目标后必须把缓存**诚实地**同步成 SDL 的实际值（不然后面所有 setScale 都是假的）
+        bxSx = 1.0; bxSy = 1.0
+        return ok
+    }
+
+    // 设置纹理透明度调制（0~255）
+    func setTextureAlpha(Ptr[u8] texture, int alpha): bool {
+        return _lib.SDL_SetTextureAlphaMod(texture, alpha)
+    }
+
+    // 设置纹理颜色调制（打包色 0xAARRGGBB，提取 RGB 分量传给 SDL）
+    func setTextureColor(Ptr[u8] texture, Color color): bool {
+        int r = (color >> 16) & 0xFF
+        int g = (color >> 8) & 0xFF
+        int b = color & 0xFF
+        return _lib.SDL_SetTextureColorMod(texture, r, g, b)
+    }
+
+    // 强制刷新渲染命令
+    // ---- 批处理：立即提交（供复合图元内部使用，避免嵌套进缓冲打乱顺序） ----
+    pri func emitFill(float x, float y, float w, float h): bool {
+        SDL_FRect rect = _tmpRect0()
+        rect.x = x; rect.y = y; rect.w = w; rect.h = h
+        return _lib.SDL_RenderFillRect(handle, _tmpR0P)
+    }
+    pri func emitRect(float x, float y, float w, float h): bool {
+        SDL_FRect rect = _tmpRect0()
+        rect.x = x; rect.y = y; rect.w = w; rect.h = h
+        return _lib.SDL_RenderRect(handle, _tmpR0P)
+    }
+    pri func emitLine(float x1, float y1, float x2, float y2): bool {
+        return _lib.SDL_RenderLine(handle, x1, y1, x2, y2)
+    }
+
+    // ---- 批处理：提交缓冲（切换绘制状态 / 立即绘制 / 帧末时调用） ----
+    // 三种图元各自缓冲，但 _bxCur 保证「跨类型切换即 flush」，从而不破坏绘制顺序：
+    // 同类型连续调用合并为一次 SDL 批量提交，不同类型按调用先后分段提交。
+    pri func flushBatches(): bool {
+        bool ok = true
+        if bxFill != null and bxFillN > 0 {
+            if not _lib.SDL_RenderFillRects(handle, bxFill, bxFillN) { ok = false }
+            _gFillSubmits++
+            _gFillBatched = _gFillBatched + bxFillN
+            bxFillN = 0
+        }
+        if bxOut != null and bxOutN > 0 {
+            if not _lib.SDL_RenderRects(handle, bxOut, bxOutN) { ok = false }
+            _gOutSubmits++
+            _gOutBatched = _gOutBatched + bxOutN
+            bxOutN = 0
+        }
+        if bxLine != null and _bxLineN > 0 {
+            // 注意：SDL_RenderLines 绘制的是「连续折线」（p0->p1->p2->…），
+            // 若把多条独立线段塞进同一数组，相邻线段端点会被斜线相连 -> 出现多余斜线。
+            // 因此逐条提交：既保留缓冲收集（减少调用方每帧提交次数），又保证线段彼此独立 ✓。
+            // ★ 抗锯齿：斜线 / 半像素位置的线段走「1D 剖面纹理 + 四边形几何」✓（见 _lineTex 注释）；
+            //   轴对齐且整数落点的线段仍走 SDL_RenderLine ⇒ 既有发丝线零位移零模糊 ✓。
+            //   两类可能在同一批里交替 ⇒ 按**连续同类段**分组提交，严格保住绘制顺序 ✓
+            Ptr[u8] ltex = null
+            Ptr av = null
+            var[float, float, float, float](acr, acg, acb, aca) = getColorFloat()
+            int i = 0
+            while i < _bxLineN {
+                int o1 = i * 4
+                float l1x = bxLine[o1]
+                float l1y = bxLine[o1 + 1]
+                float l2x = bxLine[o1 + 2]
+                float l2y = bxLine[o1 + 3]
+                if not lineAA(l1x, l1y, l2x, l2y) {
+                    if not emitLine(l1x, l1y, l2x, l2y) { ok = false }
+                    i++
+                    continue
+                }
+                if ltex == null { ltex = lineTex() }
+                if ltex == null {   // 剖面纹理建不出来 ⇒ 回退硬线（不影响功能 ✓）
+                    if not emitLine(l1x, l1y, l2x, l2y) { ok = false }
+                    i++
+                    continue
+                }
+                // ★ 2026-12-16：连续斜线段的顶点生成整段交给 sdl3_native.aa_lines_run
+                //   （原来每段一次 push_aa_line 调用；现在 1 次调用生成整段，缓冲复用）
+                if av == null { av = ffi.malloc(_bxLineN * 6 * 32) }
+                int got = nat.aa_lines_run(av, bxLine, i, _bxLineN, acr, acg, acb, aca)
+                if got > 0 {
+                    if not _lib.SDL_RenderGeometry(handle, ltex, av, got * 6, null, 0) { ok = false }
+                    i = i + got
+                } else {
+                    // 兜底（谓词口径漂移时防死循环）：按硬线画掉这一条
+                    if not emitLine(l1x, l1y, l2x, l2y) { ok = false }
+                    i++
+                }
+            }
+            if av != null { ffi.free(av) }
+            _gLineSubmits++
+            _gLineBatched = _gLineBatched + _bxLineN
+            _bxLineN = 0
+        }
+        bxCur = BX_EMPTY
+        // ---- 文字纹理批处理提交：按纹理分组，同纹理用一次 SDL_RenderGeometry ----
+        if bxTexN > 0 {
+            flushTexBatch()
+        }
+        return ok
+    }
+
+    // 提交文字纹理缓冲：按纹理指针分组，同纹理的多个矩形合并为一次 SDL_RenderGeometry
+    // 每个矩形 = 4 顶点（三角形对），6 索引（2 个三角形）
+    pri func flushTexBatch() {
+        if bxTexN == 0 { return }
+        // 逐条提交：同纹理连续的合并为一次 RenderGeometry
+        int i = 0
+        while i < bxTexN {
+            Ptr[u8] curTex = bxTexPtrs[i]
+            // 收集连续同纹理条目
+            int j = i + 1
+            while j < bxTexN and bxTexPtrs[j] == curTex { j = j + 1 }
+            int count = j - i   // 同纹理条目数
+            // 构建顶点数组：每矩形 4 顶点，每顶点 8 floats (x,y,r,g,b,a,u,v) = 32 bytes
+            int vcnt = count * 4
+            // 顶点缓冲模块级复用（按需增长）；`verts[i].x` 走 Ptr[cstruct] 融合写
+            if vcnt > _texVertsCap {
+                if _texVerts != null { ffi.free(_texVerts); _texVerts = null }
+                _texVertsCap = vcnt * 2
+                Ptr[SDL_Vertex] fresh = ffi.malloc(_texVertsCap * SDL_Vertex.size())
+                _texVerts = fresh
+            }
+            Ptr[SDL_Vertex] verts = _texVerts
+            // 索引缓冲：**模块级复用**（按需增长）—— 原来每次 flush 都要
+            //   `Array[int] idxArr = []` + 6×count 次 add + `ffi.malloc` + 再逐条拷进指针，
+            //   等于一个中间数组 + 一次分配 + 一次全量拷贝。索引模式是固定的，
+            //   直接在下面填顶点的同一个循环里写进复用缓冲即可。
+            int idxCount = count * 6
+            if idxCount > _texIdxCap {
+                if _texIdx != null { ffi.free(_texIdx); _texIdx = null }
+                _texIdxCap = idxCount * 2
+                _texIdx = ffi.malloc(_texIdxCap * 4)
+            }
+            Ptr[u8] idxPtr = _texIdx
+            // ★ 2026-12-16：顶点/索引填充下沉 sdl3_native.tex_batch_verts（逐字节一致；53×）
+            Ptr entries = ffi.offset(bxTexCoords, i * 36)
+            nat.tex_batch_verts(verts, idxPtr, entries, count)
+            // 构建索引指针
+            _texIdxLastCount = idxCount          // 供 _dbgTexIdxCount 回归用
+            _gTexSubmits++
+            _gTexBatched = _gTexBatched + count
+            _lib.SDL_RenderGeometry(handle, curTex, verts, vcnt, idxPtr, idxCount)
+            i = j
+        }
+        bxTexN = 0
+        bxTexPtrs.clear()      // 复用数组：原来 `= []` 每次 flush 都新建一个 Array 对象
+    }
+
+
+    // 强制刷新渲染命令：先提交批处理缓冲，再让 SDL 把已入队命令刷到 GPU
+    func flush(): bool {
+        flushBatches()
+        return _lib.SDL_FlushRenderer(handle)
+    }
+
+    // 截取当前渲染画面
+    func readPixels(Ptr[u8] rect): Ptr[u8] {
+        flushBatches()
+        return _lib.SDL_RenderReadPixels(handle, rect)
+    }
+
+    // 截取当前渲染画面（便捷重载：直接传入 x, y, w, h）
+    func readPixelsAt(int x, int y, int w, int h): Ptr[u8] {
+        flushBatches()
+        // ★ 2026-11-21：入参是**逻辑**坐标（与所有其它绘制调用一致），而回读的是当前渲染目标的
+        //   **物理**像素 ⇒ 必须乘上渲染倍率。不乘的话在 Android（2.75x）上截出来的只是左上角
+        //   1/2.75 的一块（实测：截图里只有一个巨大按钮的角 ✗）。
+        //   倍率取 `_renderFactor()`：SSAA 开启时目标是 ssaa 纹理（ssaaScale*dens），否则是窗口（dens）。
+        //   桌面 dens=1.0 且未开 SSAA ⇒ 倍率 1.0，行为与改动前完全一致 ✓
+        float f = _renderFactor()
+        SDL_Rect rect = SDL_Rect.malloc()
+        if f <= 1.0001 {
+            rect.x = x; rect.y = y; rect.w = w; rect.h = h
+        } else {
+            rect.x = _int(_float(x) * f); rect.y = _int(_float(y) * f)
+            rect.w = _int(_float(w) * f); rect.h = _int(_float(h) * f)
+        }
+        var surface = _lib.SDL_RenderReadPixels(handle, rect.to_ptr())
+        rect.free()
+        return surface
+    }
+
+    // 创建纹理（返回 Ptr，用完 SDL_DestroyTexture）
+    func createTexture(int format, int access, int w, int h): Ptr[u8] {
+        return _lib.SDL_CreateTexture(handle, format, access, w, h)
+    }
+
+    // 更新纹理像素数据
+    // pixels 用**通用 Ptr**：像素缓冲现在是 `Ptr[i32]`（一个像素一个 u32），
+    //   SDL 侧只关心地址 ⇒ 让调用方两种类型都能传（Ptr[u8] / Ptr[i32]）。
+    func updateTexture(Ptr[u8] texture, Ptr[u8] rect, Ptr pixels, int pitch): bool {
+        return _lib.SDL_UpdateTexture(texture, rect, pixels, pitch)
+    }
+
+    // 将 PixelBuffer 像素一次性上传并绘制到 (dx, dy)（尺寸可选缩放）
+    // 内部复用流式纹理：尺寸匹配时懒创建一次，全程零分配。返回 false 表示失败。
+    func blitBuffer(PixelBuffer buf, float dx, float dy, float dw, float dh): bool {
+        if not buf.ok or buf.w <= 0 or buf.h <= 0 { return false }
+        if pixTex == null or pixTexW != buf.w or pixTexH != buf.h {
+            if pixTex != null { _lib.SDL_DestroyTexture(pixTex); pixTex = null }
+            // SDL_TEXTUREACCESS_STREAMING = 1
+            pixTex = createTexture(core.PIXELFORMAT_RGBA8888, 1, buf.w, buf.h)
+            if pixTex == null { return false }
+            pixTexW = buf.w; pixTexH = buf.h
+            // 设为 BLEND：透明像素可透出底下的已绘制内容（用于字符特效叠加等场景）
+            _lib.SDL_SetTextureBlendMode(pixTex, core.BlendMode.BLEND)
+        }
+        flushBatches()
+        if not _lib.SDL_UpdateTexture(pixTex, null, buf.pixels, buf.pitch) { return false }
+        return drawTextureAt(pixTex, dx, dy, dw, dh)
+    }
+
+    // 锁定/解锁纹理以直接操作像素（需 TEXTUREACCESS_STREAMING）
+    func lockTexture(Ptr[u8] texture, Ptr[u8] rect): bool {
+        return _lib.SDL_LockTexture(texture, rect, null, null)
+    }
+    func unlockTexture(Ptr[u8] texture) {
+        _lib.SDL_UnlockTexture(texture)
+    }
+
+    // 设置颜色缩放（HDR/亮度调节，不影响 alpha）
+    func setColorScale(float scale): bool {
+        if scale == bxCScale { return true }
+        flushBatches(); bxCScale = scale
+        return _lib.SDL_SetRenderColorScale(handle, scale)
+    }
+
+    // 九宫格渲染（UI 边框不拉伸）
+    func drawTexture9Grid(Ptr[u8] texture, float lw, float rw, float th, float bh, float scale, Ptr[u8] dst): bool {
+        return _lib.SDL_RenderTexture9Grid(handle, texture, null, lw, rw, th, bh, scale, dst)
+    }
+
+    // 平铺渲染
+    func drawTextureTiled(Ptr[u8] texture, float scale, Ptr[u8] dst): bool {
+        return _lib.SDL_RenderTextureTiled(handle, texture, null, scale, dst)
+    }
+
+    // 几何渲染（三角形/多边形），vertices 为 SDL_Vertex 数组 to_ptr()
+    func drawGeometry(Ptr[u8] vertices, int count, Ptr[u8] indices, int idxCount): bool {
+        flushBatches()
+        return _lib.SDL_RenderGeometry(handle, null, vertices, count, indices, idxCount)
+    }
+
+    // ==================== 三角形：填实 + 三条边补 AA（与 fillPie 同一套手法 ✓） ====================
+    //   手法（2026-09-27）：主体与**边带都画在内缩 0.5px 的三角形**上 ✓
+    //     · fillPie 验证过的关键点：边带中心必须与主体边界**重合**（都走内缩边）⇒
+    //       合成覆盖率 = 「以真实边为中心、1px 线性斜坡」= 理想 AA ✓
+    //       （首版把边带画在真实边上 ⇒ 边带比主体边界外移 0.5px，剖面成了 239/75 的
+    //         「帐篷形」、整体胖 ~0.7px ✗ —— 探针实测抓出来的 ✓）
+    //     · 三角形内缩 = 绕内心等比缩放：内心到三边等距 ⇒ 缩放后距离恰好各减 0.5px ✓ 精确 ✓
+    //     · 渐变色：三条边按段拆开、端点色线性插值 ⇒ 分段常量色（误差 = 段长 × 色差 ✓ 可忽略）
+    //   ★ 2026-12-16：小三角形也做 AA（原守卫 rin ≤ 4px 不做 —— combobox / menu / treeview
+    //     的 size=5 下拉/展开箭头 rin ≈ 3.1 在浅色底上锯齿明显 ⇒ 已放开到 rin > 0.75，
+    //     仅真·退化微三角不补边带；阈值与注释在 sdl3_native.c 的 l3_tri_fill）
+    pri func triFillAA(float x0, float y0, float x1, float y1, float x2, float y2,
+                    float r0, float g0, float b0, float a0,
+                    float r1, float g1, float b1, float a1,
+                    float r2, float g2, float b2, float a2, bool grad): bool {
+        flushBatches()
+        // ★ 2026-12-16（第二批）：内心/内切半径/内缩/segPer/三条边带全部下沉
+        //   sdl3_native.tri_fill（参数 18 个 f64 打包进复用块；rim 最大 24*3*6=432 顶点复用）
+        if _triParamBuf == null {
+            _triParamBuf = ffi.malloc(18 * 8)
+            _triBodyBuf = ffi.malloc(3 * 32)
+            _triRimBuf = ffi.malloc(432 * 32)
+            _triRimNBuf = ffi.malloc(4)
+        }
+        Ptr[f64] p = _triParamBuf
+        p[0] = x0; p[1] = y0; p[2] = x1; p[3] = y1; p[4] = x2; p[5] = y2
+        p[6] = r0; p[7] = g0; p[8] = b0; p[9] = a0
+        p[10] = r1; p[11] = g1; p[12] = b1; p[13] = a1
+        p[14] = r2; p[15] = g2; p[16] = b2; p[17] = a2
+        int blendOk = if bxBlend == core.BlendMode.BLEND then 1 else 0
+        int gradi = if grad then 1 else 0
+        int bodyN = nat.tri_fill(_triBodyBuf, _triRimBuf, _triParamBuf, blendOk, gradi, _triRimNBuf)
+        if bodyN <= 0 { return true }
+        var ok = _lib.SDL_RenderGeometry(handle, null, _triBodyBuf, bodyN, null, 0)
+        int rvn = _int(ffi.read_int(_triRimNBuf, 0))
+        if rvn <= 0 { return ok }
+        Ptr[u8] ltex = lineTex()
+        if ltex == null { return ok }                   // 剖面纹理建不出来 ⇒ 保持老观感 ✓
+        var ok2 = _lib.SDL_RenderGeometry(handle, ltex, _triRimBuf, rvn, null, 0)
+        return ok and ok2
+    }
+
+    // 一条边的 AA 线（可拆 segs 段、端点色线性插值）→ ★ 2026-12-16 下沉 sdl3_native.edge_aa
+    //   （原 edgeAA 的 Leno 循环已删除；实测 24 段渐变 31×）
+
+    // 填充任意三角形（三顶点自由，**带 AA** ✓；颜色用 0~255 整数，与 fillPie 一致 ✓）
+    func fillTri(float x0, float y0, float x1, float y1, float x2, float y2,
+                 int cr, int cg, int cb, int ca = 255): bool {
+        float fr = cr / 255.0, fg = cg / 255.0, fb = cb / 255.0, fa = ca / 255.0
+        return triFillAA(x0, y0, x1, y1, x2, y2, fr, fg, fb, fa, fr, fg, fb, fa, fr, fg, fb, fa, false)
+    }
+
+    // 绘制三角形（单色填充，支持旋转和缩放，a 默认完全不透明）→ 每顶点独立颜色见 drawTriangleGradient
+    func drawTriangle(float cx, float cy, float size, float angle, float r, float g, float b, float a = 1.0): bool {
+        float rad = angle * 3.14159265 / 180.0
+        float c = maths.cos(rad); float s = maths.sin(rad)
+        float p0x = c * 0.0  - s * (-size) + cx
+        float p0y = s * 0.0  + c * (-size) + cy
+        float p1x = c * size - s * size   + cx
+        float p1y = s * size + c * size   + cy
+        float p2x = c * (-size) - s * size + cx
+        float p2y = s * (-size) + c * size + cy
+        return triFillAA(p0x, p0y, p1x, p1y, p2x, p2y, r, g, b, a, r, g, b, a, r, g, b, a, false)
+    }
+
+    // ★ 用**打包色**画三角（2026-10-09 加 ✓）—— 专治"箭头看不见"那一类：
+    //   `drawTriangle` 的 r/g/b/a 是 **0~1 浮点**，而调用方手里是 0xAARRGGBB 的打包色
+    //   （`theme.colorR()` 给的是 **0~255 整数**）⇒ 直接喂进去会被钳到 1.0 = **纯白** ✗
+    //   实测 4 处都这么写（ComboBox / TreeView / MenuBar / PopMenu）⇒ 深色主题下"白箭头"
+    //   恰好看着正常，**浅色主题下就变成"浅底白箭头、完全看不见"** ✗（用户实测报告 ✓）
+    //   这里统一归一化 ⇒ 调用方只给一个 Color，再也不会写错尺度 ✓
+    //   （不 import sdl_theme 只为取分量：直接位运算拆打包色，零依赖 ✓）
+    func drawTriangleC(float cx, float cy, float size, float angle, Color c): bool {
+        float cr = _float((c >> 16) & 0xFF) / 255.0
+        float cg = _float((c >> 8) & 0xFF) / 255.0
+        float cb = _float(c & 0xFF) / 255.0
+        float ca = _float((c >> 24) & 0xFF) / 255.0
+        return drawTriangle(cx, cy, size, angle, cr, cg, cb, ca)
+    }
+
+    // 绘制渐变三角形（每个顶点可独立设色）
+    func drawTriangleGradient(float cx, float cy, float size, float angle,
+                               float r0, float g0, float b0, float a0,
+                               float r1, float g1, float b1, float a1,
+                               float r2, float g2, float b2, float a2): bool {
+        float rad = angle * 3.14159265 / 180.0
+        float c = maths.cos(rad); float s = maths.sin(rad)
+        float p0x = c * 0.0  - s * (-size) + cx
+        float p0y = s * 0.0  + c * (-size) + cy
+        float p1x = c * size - s * size   + cx
+        float p1y = s * size + c * size   + cy
+        float p2x = c * (-size) - s * size + cx
+        float p2y = s * (-size) + c * size + cy
+        return triFillAA(p0x, p0y, p1x, p1y, p2x, p2y,
+                          r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, true)
+    }
+
+    // ==================== 线段抗锯齿（预生成 1D 三角剖面纹理） ====================
+    // 为什么线也要 AA：SDL 的 1px 线是**硬边**（像素中心采样 ✗）⇒ 只要是斜线/半像素位置就
+    //   必然是阶梯 ✗（钟表指针、刻度、图表趋势线全是这种 ✓）。做法与圆角同理：
+    //   把「跨线方向的覆盖率剖面」预生成到纹理里 ✓，线段画成 2px 宽的四边形 ✓，
+    //   由 GPU 采样剖面 ⇒ 斜线平滑 ✓，而**轴对齐且整数落点**的线仍然走 SDL_RenderLine
+    //   （发丝线保持零位移、零模糊 ✓ —— 这条对既有界面很关键 ✓ 见 _lineAA）。
+    //
+    // 剖面：1px 线在某像素（中心距线 d）的正确覆盖率 = ∫ 重叠 = clamp(1−|d|, 0, 1) ✓
+    //   （注意这是**三角**而非方波：因为像素本身要积分一次 ✓ —— 用方波会重新变回硬边 ✗）
+    pri func lineTex(): Ptr[u8] {
+        if lnTex != null { return lnTex }
+        int W = 16
+        int H = 2                      // 两行内容相同：沿长度方向取样不会碰到纹理边缘 ✗
+        // ★ 2026-12-16：剖面像素生成下沉 sdl3_native.line_tex
+        Ptr buf = ffi.malloc(W * H * 4)
+        if buf == null { return null }
+        nat.line_tex(buf, W, H)
+        Ptr[u8] tex = createTexture(core.PIXELFORMAT_RGBA8888, 0, W, H)
+        if tex == null { ffi.free(buf); return null }
+        _lib.SDL_SetTextureScaleMode(tex, core.ScaleMode.LINEAR)
+        _lib.SDL_SetTextureBlendMode(tex, core.BlendMode.BLEND)
+        if not updateTexture(tex, null, buf, W * 4) {
+            _lib.SDL_DestroyTexture(tex); ffi.free(buf); return null
+        }
+        ffi.free(buf)
+        lnTex = tex
+        return tex
+    }
+
+    // 追加一条抗锯齿线段 → ★ 2026-12-16 下沉 sdl3_native.push_aa_line
+    //   （原 pushAALine 的 Leno 顶点写入已删除；调用方改用 nat.push_aa_line）
+
+    // 这条线要不要做 AA：**只有真正的斜线才做** ✓
+    //   轴对齐（横/竖）一律保持 SDL_RenderLine 原样 —— 无论落在整数还是半像素：
+    //     · 整数落点：本来就是发丝线 ✓，套 AA 只会让它变糊 ✗
+    //     · 半像素落点：老路径给的是「清晰的 1px，只是位置偏半格」✓；改成 AA 会变成
+    //       2px 虚边 ✗ —— UI 里**清晰**比"亚像素精确"重要 ✓（网格线/分隔线全属这类 ✓）
+    //   斜线才是真正有锯齿的地方 ✗ ⇒ 只有它们走剖面几何 ✓
+    //   ⚠ 容差必须有：钟表 3/6/9/12 点刻度是 cos(π/2) 算出来的 ≈1e-15 偏差 ✗
+    //     ⇒ 严格相等判断会把它们误判成"斜线"，把清晰刻度变成虚边 ✗✗
+    pri func lineAA(float x1, float y1, float x2, float y2): bool {
+        float ex = 0.01
+        if (y2 - y1) < ex and (y1 - y2) < ex { return false }   // 横线 ✓
+        if (x2 - x1) < ex and (x1 - x2) < ex { return false }   // 竖线 ✓
+        return true
+    }
+
+    // 常量模板（白 + alpha=0）与像素填充循环 → ★ 2026-12-16 下沉 sdl3_native.rr_mask
+    //   （原 rrTmpl / rrTmplEnsure / 镜像循环已删除；实测大蒙版 7~12×）
+
+    // ==================== 圆角矩形抗锯齿（预生成覆盖率蒙版纹理） ====================
+    // 与前几次失败方案的本质区别（重要 ✓）：
+    //   「顶点 1px 羽化」「SSAA」「SDL_HINT_RENDER_LINE_METHOD」都是在**要求 SDL 的光栅器**
+    //   吐出软边 ✗ —— 它的 2D 图元管线按像素中心采样，根本不产生 AA ✗（见 initDefault 注释）。
+    //   这里不再要求光栅器做任何抗锯齿 ✓：覆盖率由 **CPU** 按 SDF 算好、写成一张纹理 ✓，
+    //   GPU 只做「采样 + 着色」✓ ⇒ 平滑来自**像素内容**，不受光栅算法限制 ✓。
+    //
+    // 蒙版几何：尺寸 N = 2M+2（M = 半径的物理像素数 ✓）；形状半宽 M+1、圆角半径 M
+    //   ⇒ 直边处恒留 1px 截面 ⇒ **九宫格切片（M / 2 / M）可拉伸**成任意 w×h，
+    //     且中段是均匀截面（拉伸不引入误差 ✓）。
+    // `lw` > 0 时生成「描边环」：外半径 M、内半径 M−lw（同心 ✓），内外两沿各自带 AA ✓
+    //   ⇒ 边框不再是一根硬折线 ✗（这正是"卡片边缘仍不圆滑"的另一半原因 ✓）
+    pri func rrMask(int M, int lw): Ptr[u8] {
+        // ★ 2026-12-16：蒙版像素生成全部下沉 sdl3_native.rr_mask（逐字节一致；实测 7~12×）。
+        //   口径（透明区白+alpha=0、描边环 1px 内边距、覆盖率斜坡/roundi 截断）全部在 C 侧；
+        //   原 Leno 的 rrTmpl / rrTmplEnsure / 四向镜像循环已删除。回归见 module test/bench_native_rr.leno。
+        int N = nat.rr_mask_size(M, lw)
+        Ptr buf = ffi.malloc(N * N * 4)
+        if buf == null { return null }
+        nat.rr_mask(buf, M, lw)
+        Ptr[u8] tex = createTexture(core.PIXELFORMAT_RGBA8888, 0, N, N)   // 0 = STATIC ✓
+        if tex == null { ffi.free(buf); return null }
+        // ★ 三件套缺一不可：
+        //   ① LINEAR：拉伸中段时用双线性（否则出现块状 ✗）
+        //   ② BLEND ：几何绘制时「顶点色 × 蒙版 alpha」才生效 ✓
+        //   ③ 非预乘 RGBA8888：预乘会让顶点色调制算错 ✗
+        _lib.SDL_SetTextureScaleMode(tex, core.ScaleMode.LINEAR)
+        _lib.SDL_SetTextureBlendMode(tex, core.BlendMode.BLEND)
+        if not updateTexture(tex, null, buf, N * 4) {
+            _lib.SDL_DestroyTexture(tex); ffi.free(buf); return null
+        }
+        ffi.free(buf)
+        return tex
+    }
+
+    // 蒙版尺寸阶梯 ✓：把**连续变化**的半径吸附到有限档位（1.1× 等比）⇒ 蒙版能长期复用（缓存必命中 ✓）
+    //   动机（实测 ✓）：动画里半径每帧都在变（ripple: +2.5/帧 × 显示缩放 ⇒ 每帧 +5~6px ✗），
+    //     用**精确 M** 当缓存键会每帧全 miss ✗：每帧重算 6 张 542² 蒙版 ≈ 123ms/帧
+    //     （占该场景总耗时 96% ✓，是唯一瓶颈 —— 像素循环本身没错，错在「每帧都要重算」✗）。
+    //   取档规则：在 prev / c 两档里取「比例更接近 1」的那个 ⇒ 拉伸比恒在 [0.95, 1.05] ✓
+    //     ⇒ 1px 的 AA 斜坡只变成 0.95~1.05px、描边环的线宽同样只差 ≤5% ✓（肉眼无感 ✓）
+    //   ⚠ 吸附的只是**蒙版自身尺寸**：调用方的目标几何（corner = 精确 M/S ✓）一个字没改
+    //     ⇒ 圆的半径 / 位置 / 动画连续性分毫不差 ✓（这正是「不许牺牲观感」的落点 ✓）
+    //   ★ M ≤ 32 用**精确尺寸**（UI 尺度都在这儿：卡片圆角 / 小圆 / 单选点 ✓）：
+    //     一是小蒙版生成极便宜（N ≤ 66 ⇒ 一次 ~0.3ms ✓ 且用完即长期命中 ✓），
+    //     二是小半径处 1.1× 阶梯受取整影响会粗到 ~9%（r=11 实测线墨量 −8% ✗），
+    //     而 1px 描边在小圆上本来就细 ⇒ 这 8% 反而是肉眼能看出来的那种 ✗ ⇒ 一律精确 ✓
+    pri func rrLadder(int M): int {
+        if M <= 32 { return M }
+        var c = 32
+        var prev = 32
+        while c < M and c < 256 {
+            prev = c
+            c = _int(_float(c) * 1.1 + 1.0)     // 等比 1.1× 档位：32,36,40,45,50,56,62,69,76… ✓
+        }
+        if c > 256 { c = 256 }                  // 上限 = 蒙版最大半径（与 _rrUsable 一致 ✓）
+        // 几何中点判据（M² vs prev·c，免开方 ✓）：M² 更靠近 c ⇒ 取 c（比例更接近 1 ✓）
+        if M * M >= prev * c { return c }
+        return prev
+    }
+
+    // 取（或懒生成）蒙版 ✓；渲染缩放变了整体重建（蒙版按**物理像素**生成 ⇒ SSAA 下依然 1:1 不糊 ✓）
+    //   `M` 请传 _rrLadder() 的档位（否则连续变化的半径会每帧 miss ✗）
+    pri func rrGet(int M, int lw): Ptr[u8] {
+        if rrScale != bxSx {
+            rrClear()
+            rrScale = bxSx
+        }
+        for rrTex.len() to i {
+            if rrM[i] == M and rrLW[i] == lw { return rrTex[i] }
+        }
+        Ptr[u8] tex = rrMask(M, lw)
+        if tex == null { return null }
+        if rrTex.len() >= 128 {
+            // 上限 = (32 个精确小尺寸 + 22 个阶梯档位) × (实心/描边 2 种) ≈ 108 条 ✓
+            //   （真超限就先 flush 再清：清掉的只是缓存，下次重生成 ✓ 但绝不能碰正在被命令队列引用的纹理 ✗）
+            flush()
+            rrClear()
+            rrScale = bxSx
+        }
+        rrTex.add(tex); rrM.add(M); rrLW.add(lw)
+        return tex
+    }
+    pri func rrClear() {
+        for rrTex.len() to i {
+            if rrTex[i] != null { _lib.SDL_DestroyTexture(rrTex[i]) }
+        }
+        rrTex = []; rrM = []; rrLW = []
+        if rrTgt != null { _lib.SDL_DestroyTexture(rrTgt) }; rrTgt = null
+        rrTgtW = 0; rrTgtH = 0
+    }
+
+    // 把蒙版按**九宫格**拉伸到目标矩形：一次 RenderGeometry 提交 ✓（顶点色 = 当前绘制颜色 ✓）
+    //   `M`：蒙版半径（像素）；`r`：目标圆角半径（逻辑）；`corner`：角块在目标里的边长（逻辑）
+    //   ⇒ corner/M 即源→目标缩放；描边环用它把「外沿外扩半个线宽」也精确还原 ✓
+    pri func emitMask9(Ptr[u8] tex, int M, float x, float y, float w, float h,
+                    float r, float corner): bool {
+        // ★ 2026-12-16：九宫格 36 顶点生成下沉 sdl3_native.mask9_verts（逐字节一致；9.5×）。
+        //   九块 × 4 顶点、退化块压 0 的固定索引对齐、u/v 切片口径都在 C 侧（sdl3_native.c）。
+        var[float, float, float, float](cr, cg, cb, ca) = getColorFloat()
+        Ptr buf = ffi.malloc(36 * 32)
+        if buf == null { return false }
+        int vn = nat.mask9_verts(buf, M, x, y, w, h, r, corner, cr, cg, cb, ca)
+        // 索引进固定表：第 q 块 = 顶点 4q..4q+3（预生成一次，之后每次零成本）
+        Ptr[u8] idx = _mask9IndexPtr()
+        var ok = _lib.SDL_RenderGeometry(handle, tex, buf, vn, idx, (vn / 4) * 6)
+        ffi.free(buf)
+        return ok
+    }
+
+    // 能否走蒙版路径（半径/尺寸/混合模式都合适 ✓ —— 不合适一律回退老实现，绝不改变语义 ✓）
+    //   上限 256：蒙版 N = 2M+2 ⇒ M=256 时纹理 514² ≈ 1MB（锚点够用 ✓，如钟表 R=160 ✓）；
+    //   再大就回退几何路径（大图元的硬边不显眼 ✓，且很少见 ✓）
+    pri func rrUsable(float r): bool {
+        if r < 1.0 or r > 256.0 { return false }
+        if bxSx <= 0.0 { return false }
+        // ADD/MUL 等另类混合模式的着色语义与「纹理×顶点色」不同 ⇒ 回退（罕见 ✓）
+        if bxBlend != core.BlendMode.BLEND { return false }
+        return true
+    }
+
+    // ==================== 线性渐变矩形（2026-10-25 新增 ✓）====================
+    // 为什么需要它：`clearColor`/`fillRect` 都只能单色 ⇒ 参考图那种「浅粉→白」的大面积
+    //   背景此前只能靠几百条 1px 条去糊（**每换一次色就 flush 一次** ✗，一帧几百次提交）。
+    //   这里改用 SDL_RenderGeometry 的**顶点色插值**：一次提交画完，插值精确、无台阶 ✓
+    //   （取 6 顶点而非 4 顶点 + 索引：沿用 emitMask9 的既有写法，不引索引缓冲 ✓）
+    // 参数：dir = 0 竖向（c1 在上、c2 在下）；dir = 1 横向（c1 在左、c2 在右）
+    //   两个三角形沿对角切分，但**每条边两端同色** ⇒ 对角线上不会出现色差接缝 ✓
+    //   alpha 照 `setColor` 的口径乘 `alphaScale` ⇒ 容器淡出时渐变也跟着淡 ✓
+    func fillGradientRect(float x, float y, float w, float h, Color c1, Color c2, int dir = 0): bool {
+        if w <= 0.0 or h <= 0.0 { return false }
+        flushBatches()
+        // ★ 2026-12-16（第二批）：6 顶点生成下沉 sdl3_native.grad_rect_verts（复用 192B 缓冲）
+        //   （原 _rgbaF / _setVertColor / 顶点赋值循环已删除）
+        if _gradRectBuf == null { _gradRectBuf = ffi.malloc(6 * 32) }
+        if _gradRectBuf == null { return false }
+        nat.grad_rect_verts(_gradRectBuf, x, y, w, h, c1, c2, dir, alphaScale)
+        var ok = _lib.SDL_RenderGeometry(handle, null, _gradRectBuf, 6, null, 0)
+        return ok
+    }
+
+    // 圆角 + 线性渐变（2026-10-25 新增 ✓）—— 大圆角按钮/播放条/胶囊
+    //   实现：**逐行** 1px 高条带（圆角区按圆方程左右内缩 ⇒ 边缘仍是干净圆弧 ✓）
+    // ★ 2026-12-16：逐行顶点生成下沉 sdl3_native.grad_rounded_quads，一次生成全部行四边形、
+    //   单次 SDL_RenderGeometry 提交（原来是逐行 malloc + 逐行提交 h 次；顶点生成 50×）
+    func fillGradientRoundedRect(float x, float y, float w, float h, float r, Color c1, Color c2, int dir = 0): bool {
+        if w <= 0.0 or h <= 0.0 { return false }
+        float rad = r
+        if rad > w * 0.5 { rad = w * 0.5 }
+        if rad > h * 0.5 { rad = h * 0.5 }
+        if rad <= 0.5 { return fillGradientRect(x, y, w, h, c1, c2, dir) }
+        int stepi = if h > 200.0 then 2 else 1
+        int maxq = _int(h / _float(stepi)) + 2
+        Ptr buf = ffi.malloc(maxq * 6 * 32)
+        if buf == null { return false }
+        int qn = nat.grad_rounded_quads(buf, maxq, x, y, w, h, rad, c1, c2, dir, alphaScale)
+        if qn <= 0 { ffi.free(buf); return true }
+        flushBatches()
+        var ok = _lib.SDL_RenderGeometry(handle, null, buf, qn * 6, null, 0)
+        ffi.free(buf)
+        return ok
+    }
+
+    // 颜色分量转换 → ★ 2026-12-16（第二批）随 fillGradientRect 下沉 sdl3_native（C 侧 rgba_f）；原 _rgbaF 已删除
+
+    // 顶点颜色写入 → 随 fillGradientRect 下沉；原 _setVertColor 已删除
+
+    // 两色线性插值 → ★ 2026-12-16 下沉 sdl3_native.grad_rounded_quads（C 侧 mix_color）
+
+    // 填充圆角矩形（**抗锯齿** ✓；条件不满足时回退几何实现 ✓）
+    func fillRoundedRect(float x, float y, float w, float h, float r): bool {
+        if r > 0.0 and w >= 2.0 and h >= 2.0 and rrUsable(r) {
+            float xr = r
+            if xr > w * 0.5 { xr = w * 0.5 }
+            if xr > h * 0.5 { xr = h * 0.5 }
+            int M = maths.roundi(xr * bxSx)
+            if M < 1 { M = 1 }
+            int Mq = rrLadder(M)          // 蒙版档位（缓存键 ✓）；目标几何仍用精确 M ✓
+            Ptr[u8] tex = rrGet(Mq, 0)
+            if tex != null {
+                flushBatches()
+                // ★ 角块取 M/S（而不是 xr）：让角块外沿落在**整像素**上 ✓
+                //   若用 xr（如 160.5 / M=161 ⇒ 缩放 0.9969 ≠ 1）⇒ 采样相位沿图元漂移 ✗，
+                //   且角块外沿落在半像素上 ⇒ 光栅器 top-left 规则下「左/上算包含、右/下算排除」
+                //   ⇒ 左半像素画得出、右半像素被丢掉 ✗✗（钟表 9/3 点不对称就是这么来的 ✓）
+                //   （Mq ≤ M ≤ 1.05·Mq ⇒ 蒙版被拉伸 ≤5%，AA 斜坡 1px→0.95~1.05px ✓ 肉眼无感 ✓）
+                float corner = _float(M) / bxSx
+                return emitMask9(tex, Mq, x, y, w, h, corner, corner)
+            }
+        }
+        return fillRoundedGeom(x, y, w, h, r)
+    }
+
+    // 绘制圆角矩形边框（**抗锯齿** ✓；条件不满足时回退 1px 折线实现 ✓）
+    //   线宽固定 1 逻辑像素（与老行为一致 ✓）；线**居中于路径** ⇒ 外沿 = 边界 − 0.5 ✓
+    func drawRoundedRect(float x, float y, float w, float h, float r): bool {
+        if r > 0.0 and w >= 2.0 and h >= 2.0 and rrUsable(r) {
+            float xr = r
+            if xr > w * 0.5 { xr = w * 0.5 }
+            if xr > h * 0.5 { xr = h * 0.5 }
+            float S = bxSx
+            int lw = maths.roundi(S); if lw < 1 { lw = 1 }      // 线的物理宽 = 1 逻辑像素 ✓
+            int M = maths.roundi(xr * S)                        // 环的半径（物理像素 ✓）
+            if M < 2 { M = 2 }
+            int Ms = M + 1                                     // **目标**角块边长（环蒙版含 1px 内边距 ✓）
+            int Mq = rrLadder(M)                              // 蒙版档位（缓存键 ✓）
+            int Msq = Mq + 1                                   // 该档位的**蒙版**角块边长（切片用 ✓）
+            // ★ 角块 = Ms/S ⇒ 角块外沿落在整像素上 ⇒ 边框正好落在「路径内侧的那一圈像素」上：
+            //   清晰 ✓ 左右对称 ✓（原因同 fillRoundedRect：外沿落半像素 ⇒ 左有右无 ✗✗）
+            float corner = _float(Ms) / S
+            Ptr[u8] tex = rrGet(Mq, lw)
+            if tex != null {
+                flushBatches()
+                // r 传 M/S（环的中心线半径 ✓ ⇒ 决定中段位置）；corner 传 Ms/S（目标角块边长 ✓）
+                // Msq 只决定**从蒙版哪一列切**（拉伸比 Ms/Msq ≤ 1.05 ⇒ 线宽与 AA 斜坡只差 ≤5% ✓）
+                return emitMask9(tex, Msq, x, y, w, h, _float(M) / S, corner)
+            }
+        }
+        return drawRoundedGeom(x, y, w, h, r)
+    }
+
+    // ==================== 「圆角面板里的一行」====================
+    // 用途：下拉 / 菜单 / 列表那种"面板底色先铺好圆角，再一行行盖上去"的行底色（含高亮行 ✓）。
+    // 语义：只填 **(行矩形 ∩ 面板圆角矩形)**，并且行的圆角**锚在面板的上/下边**上。
+    //
+    // ★ 为什么必须锚在**面板边**（三个控件原来都写成"按行自己的矩形补圆角" ✗，2026-10-13 实测改）：
+    //   面板的底边**通常不落在**行边界上 —— 下拉层高 200、行高 26 ⇒ 最后一行只露 18px，
+    //   那一行的"底边"在面板底边**下方 8px** ⇒ 照它自己补的圆角也落在下面 ✗
+    //   ⇒ 面板真正的两个底角仍是**方角**，被这行铺满：视觉上"面板底部两角各冒出一小块底色方块"
+    //     （实测像素：面板的底行整行铺满到边框线上，左下/右下各约 6×4px 的方角色块 ✗；
+    //       同族的"字体下沿出框"是内容裁剪矩形给了 +1px，见调用方的 pushClipRect ✓）
+    //   ⇒ 判据只看"行**碰到**面板的哪条边"，圆角一律拿面板的边来锚 ✓
+    //
+    // 参数：面板 (px, py, pw, ph, radius)；行 (rx, ry, rw, rh) —— rx/rw 允许 ≠ px/pw（缩进项/多列 ✓）
+    // ⚠ 只负责把行画满，颜色由调用方 `setColor` 决定 ✓（与 fillRoundedRect 同约定 ✓）
+    func fillRowInPanel(float px, float py, float pw, float ph, float radius,
+                        float rx, float ry, float rw, float rh) {
+        if pw <= 0.0 or ph <= 0.0 or rw <= 0.0 or rh <= 0.0 { return }
+        float r = radius
+        if r > pw * 0.5 { r = pw * 0.5 }
+        if r > ph * 0.5 { r = ph * 0.5 }
+        // 行 ∩ 面板：行可能整个在面板外、或比面板还高 ⇒ 先夹进面板，绝不画到面板外面 ✓
+        float x0 = rx
+        if x0 < px { x0 = px }
+        float x1 = rx + rw
+        if x1 > px + pw { x1 = px + pw }
+        if x1 <= x0 { return }
+        float yA = ry
+        if yA < py { yA = py }
+        float yB = ry + rh
+        if yB > py + ph { yB = py + ph }
+        if yB <= yA { return }
+        // 行**碰到**面板哪条边（0.5 容差：吸收调用方的 snap/浮点误差 ✓）
+        bool atTop = ry <= py + 0.5
+        bool atBottom = ry + rh >= py + ph - 0.5
+        if atTop and atBottom {                 // 整块面板就这一行 ⇒ 直接按面板圆角画 ✓
+            fillRoundedRect(px, py, pw, ph, r)
+            return
+        }
+        if atTop {                              // 上边贴齐面板顶 ⇒ 圆角锚在**面板顶** ✓
+            fillRoundedRect(x0, py, x1 - x0, yB - py, r)
+            if yB - py > r {                    // 该行**底**两角在面板内部 ⇒ 补回方角（否则被切圆 ✗）
+                fillRect(x0, yB - r, r, r)
+                fillRect(x1 - r, yB - r, r, r)
+            }
+            return
+        }
+        if atBottom {                           // 下边越出面板底 ⇒ 圆角锚在**面板底** ✓
+            float by = py + ph - rh             // ★ 锚定：把行顶挪到"让行底正好落在面板底边"
+            if by < py { by = py }
+            if by > ry { fillRect(x0, ry, x1 - x0, by - ry) }   // 锚点以上仍是直边段（方角 ✓）
+            fillRoundedRect(x0, by, x1 - x0, py + ph - by, r)
+            if py + ph - by > r {               // 该行**顶**两角在面板内部 ⇒ 补回方角 ✓
+                fillRect(x0, by, r, r)
+                fillRect(x1 - r, by, r, r)
+            }
+            return
+        }
+        fillRect(x0, yA, x1 - x0, yB - yA)      // 中间行：整条直边 ✓
+    }
+
+    // ==================== 圆角**纹理**（2026-10-13 新增 ✓）====================
+    // 为什么需要它：`fillRoundedRect` 能把**颜色**画成圆角，但把**图片**画成圆角做不到 ——
+    //   蒙版路径是「一次 RenderGeometry = 一张纹理 × 顶点色」（见 emitMask9），
+    //   而圆角图要的是「图片 × 蒙版 alpha」**两张纹理相乘** ⇒ 只能先合成、再贴回 ✓
+    // 实现：① 图片画进渲染器级共享的离屏 target；② 圆角蒙版以 **MUL** 混合乘上去 ——
+    //   `SDL_BLENDMODE_MUL` 的语义是 `dst.rgb *= src.rgb; dst.a *= src.a`，而蒙版中间是全白、
+    //   角上是 alpha=0 ⇒ **图片颜色不动、只有 alpha 被按覆盖率裁掉** ✓（顶点色给白即可 ✓）
+    // 安全边界（重要 ✓）：
+    //   · 只在**直绘窗口**时启用（`bxTarget == null` 且未开 SSAA）⇒ 开着 SSAA、或已经在别人的
+    //     离屏 target 里时**退化为普通 drawTextureRect**（宁可不圆角，也绝不扰动 SSAA 流水线 ✗）
+    //   · 离屏纹理**渲染器级共享一张**，只在尺寸变化时重建 ✓（不是每张卡一张 ✗ —— 海报墙 22 张
+    //     卡若各一张就是 22 张离屏纹理 ✗）
+    //   · 进出都恢复现场：blend / target / 绘制颜色 ✓
+    func currentTarget(): Ptr[u8] { return bxTarget }
+
+    // 蒙版「**只**乘 alpha」的自定义混合模式（懒创建 ⇒ 全进程只组合一次 ✓）
+    //   为什么不能用现成的：SDL 的 BLEND/ADD/MOD/MUL **没有一个**能 `dst.a *= src.a` ——
+    //     · MOD/MUL 动的都是 **rgb**：MUL = `dst.rgb = src.rgb*dst.rgb + dst.rgb*(1-src.a)`、
+    //       且 **alpha 原样不动** ⇒ 蒙版 a=0 的角上 rgb 反被放大成 **2 倍**、alpha 还是 1
+    //       ⇒ 圆角切口里照原图（且更亮）画出来，看上去就是"切了圆角又补回一块直角原色"✗
+    //       （2026-10-13 实测像素抓到：图内 0f1f3c、切口 1e3e78 ≈ ×2 ✓）
+    //   ⇒ 自组：色域因子 **ZERO/ONE + ADD** ⇒ `dst.rgb` 原样；alpha 因子 **DST_ALPHA/ZERO + ADD**
+    //     ⇒ `dst.a = src.a * dst.a` ✓（贴回屏幕时按普通 BLEND 合成 ⇒ 切口露出底下的卡片底色 ✓）
+    pri func maskAlphaBlend(): int {
+        if maskAlphaMode < 0 {
+            maskAlphaMode = _lib.SDL_ComposeCustomBlendMode(
+                core.BlendFactor.ZERO, core.BlendFactor.ONE, core.BlendOp.ADD,
+                core.BlendFactor.DST_ALPHA, core.BlendFactor.ZERO, core.BlendOp.ADD)
+        }
+        return maskAlphaMode
+    }
+
+    // ★ 2026-10-13：把「图 × 圆角蒙版」的**合成**单独抽出来 —— 产物是一张**离屏纹理**，
+    //   由**调用方持有**（⇒ 可以跨帧缓存 ✓，见 `sdl_card.leno` 的 rrTex ✓）。
+    //
+    //   为什么必须能缓存（这就是本次的修法 ✓）：合成一次要
+    //     「关裁剪 → 切 render target → `SDL_RenderClear` → 贴回」✗
+    //     ⇒ 海报墙那种"一屏 22 张圆角海报"的界面**每帧 22 次** ✗ —— 而**本文件/窗口层自己的注释**
+    //       就写着：D3D 后端上 `SDL_RenderClear` 会出现「短暂黑闪」（所以窗口层特意用 fillRect
+    //       代替 `SDL_RenderClear` ✗）⇒ 鼠标一动就整帧重绘、每帧 22 次黑闪源 = **卡片在闪** ✓
+    //     ⇒ 缓存之后：只在**首帧 / 换尺寸 / 换图 / 换半径 / 换着色**时合成，稳态**每帧 0 次** ✓
+    //
+    //   语义与原内联合成**逐像素一致**：同一把蒙版（`rrGet`/`rrLadder` ✓）、同一个自定义
+    //     混合模式（`maskAlphaBlend` ✓）、同样的 alpha 口径（合成期 `alphaScale` 临时置 1 ✓，
+    //     贴回时由调用方**恰好乘一次** ✓ —— 与原来的"平方淡化修法"口径一字未改 ✓）
+    //
+    //   · `out` 传 null ⇒ 新建一张（w×h ✓）；传一张**尺寸一致**的 ⇒ 原地复用（免重建 ✓）
+    //   · `out` 尺寸不一致 ⇒ **返回 null，绝不销毁它** ✗（谁持有谁释放 ⇒ 由调用方决定 ✓）
+    //   · 返回 null ⇒ 环境不支持（软件渲染器建不了蒙版/离屏纹理 ✓）⇒ 调用方回落方角 ✓
+    func composeRoundedTexture(Ptr[u8] out, Ptr[u8] tex, Ptr[u8] srcrect, int w, int h, float radius): Ptr[u8] {
+        if tex == null or w < 4 or h < 4 or radius < 1.0 { return null }
+        int M = maths.roundi(radius * bxSx)
+        if M < 1 { M = 1 }
+        int Mq = rrLadder(M)
+        Ptr[u8] mask = rrGet(Mq, 0)
+        if mask == null { return null }
+        Ptr[u8] tgt = out
+        if tgt != null {
+            var[float, float](ow, oh) = getTextureSize(tgt)
+            if maths.roundi(ow) != w or maths.roundi(oh) != h { return null }   // 尺寸不符 ⇒ 让调用方决定 ✓
+        }
+        if tgt == null {
+            tgt = _lib.SDL_CreateTexture(handle, core.PIXELFORMAT_RGBA8888, 2, w, h)   // 2 = TARGET ✓
+            if tgt == null { return null }
+            _lib.SDL_SetTextureBlendMode(tgt, core.BlendMode.BLEND)
+            _lib.SDL_SetTextureScaleMode(tgt, core.ScaleMode.LINEAR)
+        }
+
+        var[float, float, float, float](cR, cG, cB, cA) = getColorFloat()
+        int oldBlend = bxBlend
+        // 合成期间**临时关掉全局 alpha 缩放** —— 否则它会把"乘蒙版"那一步的**顶点色 alpha** 也压掉
+        //   （顶点色给的是 1,1,1,1 ✓），而贴回时纹理调制又乘一次 ⇒ 变成"**平方淡化**" ✗
+        //   （实测：opacity=0.4 的圆角海报看着像 0.16 ✗）⇒ 口径：**只在贴回那一步乘一次** ✓
+        float savedAS = alphaScale
+        alphaScale = 1.0
+        // ⓪ ★★ 合成期间必须**临时关掉裁剪** ★★
+        //   离屏 target 的尺寸 = 这一张图（如 299×210），而当前裁剪是**窗口坐标系**的
+        //   （如 ScrollView 视口 200..1168 × 88..718）⇒ 不关的话，离屏里只有"落在该矩形内"的
+        //   那一块会被画上 ⇒ 蒙版只在右下生效 ⇒ 症状正是「上/左是直角、下/右是圆角」✗
+        //   （2026-10-13 实测抓到 ✓；`SDL_SetRenderTarget` **不会**替你清掉裁剪 ✗）
+        //   框架自己的裁剪状态（bxClip/bxClipPtr）不动，只改 SDL 那边，贴回前按原状态还原 ✓
+        Ptr[u8] savedClip = bxClipPtr
+        bool hadClip = bxClip
+        flushBatches()
+        _lib.SDL_SetRenderClipRect(handle, null)
+        // ① 离屏底清成透明黑（`SDL_RenderClear` 不看混合模式 ⇒ 直接写 (0,0,0,0) ✓）
+        setRenderTarget(tgt)
+        setColorFloat(0.0, 0.0, 0.0, 0.0)
+        _lib.SDL_RenderClear(handle)
+        // ② 图片铺满离屏（srcrect 原样透传 ⇒ 裁源/缩放口径与 drawTextureRect 完全一致 ✓）
+        SDL_FRect full = SDL_FRect.malloc()
+        full.x = 0.0; full.y = 0.0; full.w = _float(w); full.h = _float(h)
+        _lib.SDL_RenderTexture(handle, tex, srcrect, full.to_ptr())
+        full.free()
+        // ③ 蒙版乘上去（顶点色 = 白 ⇒ 只改 alpha ✓；corner 用**精确** M/S，同 fillRoundedRect ✓）
+        //   ⚠ 混合模式必须是 `maskAlphaBlend()` 那个**自定义**模式 —— 用 MUL 是错的：
+        //     MUL 只乘 rgb、**alpha 原样** ⇒ 切口里原图反而被放大 2 倍照样画出来 ✗（见 maskAlphaBlend ✓）
+        //   ⚠ `SDL_RenderGeometry` 看的是**纹理自身**的混合模式（不认 `SDL_SetRenderDrawBlendMode`
+        //     ⇒ 只设渲染器级的话，蒙版会被当普通 BLEND 盖上去 ⇒ 整块变白 ✗ 实测抓到 ✓）
+        //     ⇒ **两边都设**；蒙版是**共享缓存**，画完必须还原成 BLEND（否则后面的
+        //       fillRoundedRect 全糊 ✗）
+        setColorFloat(1.0, 1.0, 1.0, 1.0)
+        int mm = maskAlphaBlend()
+        _lib.SDL_SetTextureBlendMode(mask, mm)
+        setBlendMode(mm)
+        float corner = _float(M) / bxSx
+        emitMask9(mask, Mq, 0.0, 0.0, _float(w), _float(h), corner, corner)
+        _lib.SDL_SetTextureBlendMode(mask, core.BlendMode.BLEND)   // 共享蒙版：当场还原 ✓
+        // ④ 恢复现场（blend / target / 裁剪 / 绘制颜色 / alpha 缩放 ✓）
+        setBlendMode(oldBlend)
+        setRenderTarget(null)
+        // 裁剪还原：框架的状态没变（`bxClipPtr`），把它重新交给 SDL ✓
+        flushBatches()
+        if hadClip and savedClip != null { _lib.SDL_SetRenderClipRect(handle, savedClip) }
+        setColorFloat(cR, cG, cB, cA)
+        // 纹理被当作 render target 用过后，SDL 可能把它的 blend 改成 NONE ⇒ 交给调用方前确保 BLEND ✓
+        _lib.SDL_SetTextureBlendMode(tgt, core.BlendMode.BLEND)
+        alphaScale = savedAS
+        return tgt
+    }
+
+    func drawTextureRounded(Ptr[u8] tex, Ptr[u8] srcrect, Ptr[u8] dstrect, float radius): bool {
+        if tex == null or dstrect == null { return false }
+        // 退化路径：没半径 / 已在离屏 target 里 / 开了 SSAA ⇒ 老老实实画方角 ✓
+        if radius < 1.0 or bxTarget != null or ssaa { return drawTextureRect(tex, srcrect, dstrect) }
+        SDL_FRect rd = SDL_FRect.from_ptr(dstrect)
+        int tw = maths.roundi(rd.w)
+        int th = maths.roundi(rd.h)
+        if tw < 4 or th < 4 { return drawTextureRect(tex, srcrect, dstrect) }
+        // ⚠ **顺序要紧**：`rrGet` 在"渲染缩放变了"时会 `rrClear()`，而 `rrClear()` **会销毁共享离屏
+        //   `rrTgt`** ✗ ⇒ 必须先取蒙版、再 `rrTgtReady()`（它负责在 null/尺寸不符时重建 ✓）
+        //   否则会把**已被销毁的指针**递进 compose ✗（原实现就是这个顺序，别调换 ✗）
+        int M0 = maths.roundi(radius * bxSx)
+        if M0 < 1 { M0 = 1 }
+        if rrGet(rrLadder(M0), 0) == null or not rrTgtReady(tw, th) {
+            // ⚠ 只提示**一次**：软件渲染器（如 `SDL_VIDEODRIVER=dummy`）建不了蒙版/离屏纹理，
+            //   每帧每卡都打会刷屏 ✗（海报墙 22 张卡 × 60fps = 一秒上千行 ✗）
+            if not _rrTgtWarned {
+                _rrTgtWarned = true
+                print("[LenoSDL3] 圆角纹理合成不可用（蒙版/离屏纹理创建失败），已回退方角绘制")
+            }
+            return drawTextureRect(tex, srcrect, dstrect)
+        }
+        // 渲染器级**共享**离屏：这条路径不跨帧缓存（属于"一次性调用" ✓ —— 要缓存的调用方
+        //   请改用 `composeRoundedTexture(自己的纹理, …)` 并自己保存返回值 ✓）
+        Ptr[u8] tgt = composeRoundedTexture(rrTgt, tex, srcrect, tw, th, radius)
+        if tgt == null { return drawTextureRect(tex, srcrect, dstrect) }
+        // ★ 贴回那一步（`drawTextureAt`）会**恰好乘一次** alphaScale（合成期已临时置 1 ✓）
+        return drawTextureAt(tgt, rd.x, rd.y, rd.w, rd.h)
+    }
+
+    // 离屏 target：按尺寸缓存一张（尺寸一致就复用 ✓）
+    pri func rrTgtReady(int w, int h): bool {
+        if rrTgt != null and rrTgtW == w and rrTgtH == h { return true }
+        if rrTgt != null { _lib.SDL_DestroyTexture(rrTgt); rrTgt = null }
+        rrTgt = _lib.SDL_CreateTexture(handle, core.PIXELFORMAT_RGBA8888, 2, w, h)   // 2 = TARGET ✓
+        if rrTgt == null { return false }
+        _lib.SDL_SetTextureBlendMode(rrTgt, core.BlendMode.BLEND)
+        _lib.SDL_SetTextureScaleMode(rrTgt, core.ScaleMode.LINEAR)
+        rrTgtW = w; rrTgtH = h
+        return true
+    }
+
+    // 老几何实现（三角扇，**无 AA** ✗）—— 回退路径：半径过大 / 非 BLEND 时用 ✓
+    // ★ 2026-12-16（第三批）：三角扇顶点生成下沉 sdl3_native.rr_fan_verts（复用 576 顶点缓冲）
+    pri func fillRoundedGeom(float x, float y, float w, float h, float r): bool {
+        flushBatches()
+        if r <= 0.0 { return emitFill(x, y, w, h) }
+        if r > w * 0.5 { r = w * 0.5 }
+        if r > h * 0.5 { r = h * 0.5 }
+
+        // 直边区域（3 个矩形批量填充）+1px 扩展消除与 drawRoundedRect 边框线的亚像素缝隙
+        emitFill(x + r, y, w - 2.0 * r, h)
+        emitFill(x, y + r, r, h - 2.0 * r)
+        emitFill(x + w - r, y + r, r, h - 2.0 * r)
+
+        if _rrFanBuf == null { _rrFanBuf = ffi.malloc(576 * 32) }
+        if _rrFanBuf == null { return false }
+        var[float, float, float, float](cr, cg, cb, ca) = getColorFloat()
+        int vn = nat.rr_fan_verts(_rrFanBuf, x, y, w, h, r, cr, cg, cb, ca)
+        var ok = _lib.SDL_RenderGeometry(handle, null, _rrFanBuf, vn, null, 0)
+        return ok
+    }
+
+    // 老几何实现（1px 折线，**无 AA** ✗）—— 回退路径 ✓
+    // ★ 2026-12-16（第三批）：折线点列下沉 sdl3_native.rr_ring_pts（复用点缓冲）
+    pri func drawRoundedGeom(float x, float y, float w, float h, float r): bool {
+        flushBatches()
+        if r <= 0.0 { return emitRect(x, y, w, h) }
+        if r > w * 0.5 { r = w * 0.5 }
+        if r > h * 0.5 { r = h * 0.5 }
+        if _rrRingBuf == null { _rrRingBuf = ffi.malloc(261 * 8) }
+        if _rrRingBuf == null { return false }
+        int total = nat.rr_ring_pts(_rrRingBuf, x, y, w, h, r)
+        var ok = _lib.SDL_RenderLines(handle, _rrRingBuf, total)
+        return ok
+    }
+}
+
+// 创建渲染器实例
+export func createRenderer(Ptr[u8] window): Renderer {
+    Renderer ren = new Renderer(); ren.initDefault(window); return ren
+}

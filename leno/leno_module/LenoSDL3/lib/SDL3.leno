@@ -1,0 +1,906 @@
+// LenoSDL3 — SDL3 绑定入口（用户只需导入此模块）
+import "sdl_core.leno" as core
+import "sdl_window.leno" as wnd
+import "sdl_renderer.leno" as r
+import "sdl_font.leno" as fnt
+import "sdl_event.leno" as evt
+import "sdl_timer.leno" as tm
+import "sdl_image.leno" as img
+import "sdl_anim.leno" as anim; use anim.Anim     // 帧动画播放器（2026-10-21）
+import "sdl_capture.leno" as cap
+import "sdl_button.leno" as btn
+import "sdl_label.leno" as lbl
+import "sdl_edit.leno" as edt
+import "sdl_checkbox.leno" as chk
+import "sdl_radio.leno" as rb
+import "sdl_toggle.leno" as tgl
+import "sdl_slider.leno" as sld
+import "sdl_progress.leno" as prg
+import "sdl_listbox.leno" as lb
+import "sdl_combobox.leno" as cbb
+import "sdl_panel.leno" as pnl
+import "sdl_tab.leno" as tab
+import "sdl_spinbox.leno" as spb
+import "sdl_table.leno" as tbl
+import "sdl_layout.leno" as lay
+import "sdl_menu.leno" as menu
+import "sdl_tooltip.leno" as tip
+use tip.TipSpan
+import "sdl_toast.leno" as tst       // 轻提示（应用内 toast，2026-10-30）✓
+import "sdl_scrollview.leno" as scv
+import "sdl_virtualgrid.leno" as vgd
+import "sdl_treeview.leno" as tv
+import "sdl_widget.leno" as wgt
+import "sdl_chart.leno" as cht
+import "sdl_tray.leno" as tray
+import "sdl_theme.leno" as thm
+import "sdl_imageview.leno" as iv
+import "sdl_texcache.leno" as tcx   // 图片纹理共享缓存（诊断/上限配置用 ✓）
+import "sdl_separator.leno" as sep
+import "sdl_filedialog.leno" as fdlg              // 系统文件/文件夹对话框（2026-11-27 补转发）
+import "sdl_badge.leno" as bdg; use bdg.Badge     // 胶囊徽标（不可点状态标签 ✓）
+import "sdl_calendar.leno" as cal; use cal.Calendar   // 签到日历（月历网格 + 每天状态色 + 可选点选/切月）
+@optkeys(["alert_color:color", "alert_text_color:color", "arrow_color:color", "arrow_left:string", "arrow_right:string",
+          "cell_max:float", "cell_min:float", "cell_radius:float", "cell_radius_ratio:float", "filled_color:color",
+          "filled_text_color:color", "font_size_day:float", "font_size_head:float", "font_size_legend:float",
+          "font_size_week:float", "gap:num", "h:num", "header_h:num", "header_text_color:color", "legend_gap:float", "legend_h:float",
+          "legend_swatch:float", "marks", "month:int", "month_fmt:string", "pad:float", "plain_color:color", "plain_text_color:color",
+          "rows", "show_header:bool", "today:int", "today_color:color", "today_border_color:color", "today_text_color:color",
+          "visible:bool", "w:num", "week_h:float", "week_start:int", "week_text_color:color", "x:num", "y:num", "year:int"])
+export func createCalendar(Dict opts): Calendar   { return cal.createCalendar(opts) }
+export func weekdayName(int y, int m, int d, Array[string] names): string { return cal.weekdayName(y, m, d, names) }   // 星期名（名字表由调用方给 ⇒ 控件不预设语言 ✓）
+import "sdl_alert.leno" as alt; use alt.Alert     // 提示条 info/warn/danger/success ✓
+import "sdl_steps.leno" as stp; use stp.Steps     // 步骤条（竖向流程 / 横向概览 ✓）
+import "sdl_scrim.leno" as scr; use scr.Scrim
+import "sdl_linkbutton.leno" as lnk
+import "sdl_spinner.leno" as spn
+import "sdl_ring.leno" as ring; use ring.RingProgress   // 圆环进度（donut：idle/sweep/value 三态 ✓）
+import "sdl_groupbox.leno" as gbx
+import "sdl_gridlayout.leno" as grd
+import "sdl_card.leno" as crd; use crd.Card     // 卡片（图片 + 标题 + 副标题 + 角标；海报墙/商品列表的单元 ✓）
+import "sdl_splitter.leno" as spl
+use spl.Splitter
+import "sdl_drag.leno" as drag
+use drag.DragHint
+import "sdl_titlebar.leno" as tbar
+use tbar.(TitleBar, TitleBarAction)   // 标题栏 + 它的**动作按钮**类型（2026-10-07 新增 ✓）
+import "sdl_canvas.leno" as cnv
+import "sdl_ui.leno" as sui   // 从 .ui(JSON) 建窗口（2026-12-06）
+use sui.UiWindow
+use cnv.Canvas
+import "sdl_popmenu.leno" as pmenu; use pmenu.PopMenu    // 自绘弹出菜单（图标传图片路径，同 MenuBar ✓）
+// ★ 2026-10-31：键表按实现扫出来的（`font_size` 是唯一从 opts 读的），另补通用几何/外观键 ——
+//   ⚠ 宁可多不能少：猜多只是"合法但不检查"，猜少会让正常代码编不过 ✗
+@optkeys(["font_size:num", "x:num", "y:num", "w:num", "h:num", "visible:bool", "bg_color:color", "border_color:color", "radius:num",
+          "item_h:num", "min_w"])
+export func createPopMenu(Dict opts): PopMenu { return pmenu.createPopMenu(opts) }
+// 菜单（下拉/右键）弹出淡入的进度（0~1）—— 自测断言用（2026-11-27）
+export func menuFade(): float { return menu.menuFade() }
+
+
+// ==================== 重新导出类型 ====================
+// 用户可通过 use SDL3.xxx 导入
+// 注：必须导出至少一个返回该类型的函数，模块符号表才能识别
+
+use core.(SDL_FRect, SDL_Rect, SDL_FPoint, SDL_Point, SDL_Color, SDL_FColor, SDL_GlyphMetrics, SDL_Vertex)
+use core.(SDL_KeyboardEvent, SDL_MouseButtonEvent, SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent, SDL_WindowEvent, SDL_DropEvent)
+use core.sdl3
+
+use evt.Event
+use r.(Renderer, PixelBuffer)
+use wnd.(Window, EventHandler, RenderCallback, Shortcut)
+use fnt.(Font, TextTexture, sdl3_ttf, SDL_SurfaceInfo)
+use tm.(Timer, TimerCallback)
+use btn.Button
+use lbl.Label
+use edt.(Edit, HiSpan, EditDecoration, HiStateLine)
+import "sdl_edit_completion.leno" as edcomp
+use edcomp.CompletionItem
+use chk.CheckBox
+use rb.RadioButton
+use tgl.Toggle
+use sld.Slider
+use prg.ProgressBar
+use lb.ListBox
+use cbb.ComboBox
+use pnl.Panel
+use tab.TabControl
+use spb.SpinBox
+use tbl.Table
+use menu.MenuBar
+use scv.ScrollView
+use vgd.VirtualGrid
+use tv.(TreeView, TreeViewNode)
+use lay.(HBox, VBox, AnchorBox)
+use wgt.(Widget, HitTest, KeyNav, Focusable)
+use cht.(BarChart, LineChart, PieChart)
+use tray.(Tray, TrayMenu)
+use thm.Theme
+use iv.ImageView
+use sep.Separator
+use lnk.LinkButton
+use spn.Spinner
+use gbx.GroupBox
+use grd.GridLayout
+use crd.Card
+use spl.Splitter
+// ★ 2026-10-31：`@optkeys` 加在**门面这一层**（应用调的 `SDL3.createXxx` 就是这里）——
+//   键表逐字取自各实现文件的 `_opts_keys()`（运行时 dochk 对账用的是同一份 ✓）。
+//   ⚠ **只给已有 `_opts_keys()` 的控件加**：没有那份白名单的（如 Label）加了就等于瞎猜，
+//     一旦猜少一个键，正常代码就编不过 ✗ —— 这类控件留空（= 不检查）更安全 ✓
+@optkeys(["border_color:color", "box:int", "checked:bool", "checked_color:color", "cursor", "enabled:bool", "font_path:string",
+          "font_size:num", "font_style:int", "gap:num", "text:string", "text_color:color", "tip:string", "unchecked_color:color",
+          "visible:bool", "x:num", "y:num"])
+export func createCheckBox(Dict opts): CheckBox     { return chk.createCheckBox(opts) }
+@optkeys(["align", "background:bool", "badge:string", "badge_bg:color", "badge_color:color", "bg_color:color", "bg_image:string", "border:bool", "border_color:color", "cursor",
+          "enabled:bool", "font_path:string", "font_size:num", "font_style:int", "h:num", "hover_color:color", "image_alpha:int",
+          "image_gap", "image_mode", "image_path:string", "image_path_disabled:string", "image_path_hover:string",
+          "image_path_pressed:string", "image_pos:string", "image_size", "image_tint", "padding:float",
+          "pressed_color:color", "radius:num", "select_bar_color:color", "select_bar_pad_y:num", "select_bar_w:num", "selected:bool",
+          "shadow:bool", "text:string", "text_color:color", "text_offset_y:float", "tip:string", "type", "visible:bool",
+          "w:num", "x:num", "y:num"])
+export func createButton(Dict opts): Button          { return btn.createButton(opts) }
+// ★ 2026-10-31：Label 原来**没有** `_opts_keys()`（运行时那条对账它一直缺席），
+//   键表是按 `sdl_label.leno` 里所有 `opts.get("…")` 扫出来的 + 通用几何键（w/h）✓
+//   ⚠ 以后给 Label 加新选项，这里要同步补，否则编译期会误报
+@optkeys(["text:string", "x:num", "y:num", "w:num", "h:num", "font_size:num", "font_path:string", "font_style:int", "text_color:color",
+          "hover_color:color", "cursor", "hover_shift:float", "align", "align_box:bool", "tip:string", "max_w:float", "truncate",
+          "scroll_always:bool", "wrap:bool", "wrap_w:float", "visible:bool", "enabled:bool"])
+export func createLabel(Dict opts): Label            { return lbl.createLabel(opts) }
+@optkeys(["bg_color:color", "border:bool", "border_color:color", "draw_bg:bool", "enabled:bool", "focus_color:color", "font_path:string",
+          "font_size:num", "font_style:int", "h:num", "multiline:bool", "pad_x:num", "password:bool", "placeholder:string",
+          "placeholder_color:color", "radius:num", "readonly:bool", "text:string", "text_color:color", "tip:string", "visible:bool",
+          "w:num", "wordWrap:bool", "x:num", "y:num", "line_numbers:bool", "gutter_text_color:color",
+          "color_swatches:bool",
+          "tab_size:num", "soft_tabs:bool", "auto_indent:bool", "auto_pairs:bool",
+          "current_line:bool", "indent_guides:bool", "fold_arrows:bool",
+          "comment_prefix:string", "bracket_color:bool", "placeholder_always:bool", "hover_word_highlight:bool", "context_menu_font_size:num"])
+// ★ 2026-12-11：行号栏书签（Edit 方法数已满 ⇒ 走模块级自由函数，见 sdl_edit 文件尾）
+export func edit_set_marks(Edit e, Array[int] ls) { edt.set_marks(e, ls) }
+export func edit_set_marks_color(Edit e, Color c) { edt.set_marks_color(e, c) }
+export func edit_on_gutter(Edit e, func(int, int):void cb) { edt.edit_on_gutter(e, cb) }
+
+export func createEdit(Dict opts): Edit              { return edt.createEdit(opts) }
+@optkeys(["border_color:color", "box:int", "checked:bool", "checked_color:color", "cursor", "enabled:bool", "font_path:string",
+          "font_size:num", "font_style:int", "gap:num", "group:string", "text:string", "text_color:color", "tip:string",
+          "unchecked_color:color", "visible:bool", "x:num", "y:num"])
+export func createRadioButton(Dict opts): RadioButton { return rb.createRadioButton(opts) }
+@optkeys(["anim:bool", "anim_speed:float", "cursor", "enabled:bool", "font_path:string", "font_size:num", "font_style:int", "h:num",
+          "off_color:color", "on:bool", "on_color:color", "text:string", "text_color:color", "tip:string", "visible:bool", "w:num", "x:num", "y:num"])
+export func createToggle(Dict opts): Toggle          { return tgl.createToggle(opts) }
+@optkeys(["cursor", "enabled:bool", "fill_color:color", "font_path:string", "font_size:num", "font_style:int", "h:num", "max:float",
+          "min:float", "show_value:bool", "step:float", "text_color:color", "thumb_color:color", "tip:string", "track_color:color", "value:float",
+          "vertical:bool", "visible:bool", "w:num", "x:num", "y:num"])
+export func createSlider(Dict opts): Slider          { return sld.createSlider(opts) }
+@optkeys(["anim_speed:float", "clickable:bool", "cursor", "enabled:bool", "fill_color:color", "font_path:string", "font_size:num",
+          "font_style:int", "h:num", "hit_pad_y:float", "max:float", "min:float", "show_text:bool", "text_color:color", "tip:string",
+          "track_color:color", "value:float", "visible:bool", "w:num", "x:num", "y:num"])
+export func createProgressBar(Dict opts): ProgressBar { return prg.createProgressBar(opts) }
+@optkeys(["bg_color:color", "border_color:color", "cursor", "enabled:bool", "font_path:string", "font_size:num", "font_style:int",
+          "h:num", "hover_color:color", "image_gap", "image_pad:float", "image_path:string", "image_size", "item_h:num",
+          "items:Array", "mode", "scroll_color:color", "bar_auto_hide:bool", "bar_hover_color:color", "sel_color:color",
+          "selected", "snap:bool", "text_color:color", "tip:string", "visible:bool", "w:num", "x:num", "y:num"])
+export func createListBox(Dict opts): ListBox     { return lb.createListBox(opts) }
+@optkeys(["bg_color:color", "border:bool", "border_color:color", "cursor", "editable:bool", "enabled:bool", "font_path:string",
+          "font_size:num", "font_style:int", "h:num", "hover_color:color", "icon", "icon_gap:float", "icon_size:float",
+          "image_gap", "image_size", "item_h:num", "item_images", "items:Array", "placeholder:string",
+          "placeholder_color:color", "pad_x:num", "popup_h:num", "show_arrow:bool", "radius:num", "scroll_color:color",
+          "bar_auto_hide:bool", "bar_hover_color:color", "sel_color:color", "selected", "text_color:color", "tip:string",
+          "visible:bool", "w:num", "x:num", "y:num"])
+export func createComboBox(Dict opts): ComboBox  { return cbb.createComboBox(opts) }
+@optkeys(["bg_color:color", "border:bool", "border_alpha:int", "border_color:color", "clip:bool", "enabled:bool", "h:num", "radius:num",
+          "visible:bool", "w:num", "x:num", "y:num"])
+export func createPanel(Dict opts): Panel        { return pnl.createPanel(opts) }
+@optkeys(["accent_color:color", "active", "active_color:color", "active_text_color:color", "bar_color:color", "bg_color:color",
+          "border:bool", "border_color:color", "clip:bool", "cursor", "enabled:bool", "font_path:string", "font_size:num",
+          "font_style:int", "h:num", "show_header:bool", "tab_color:color", "tab_h:num", "tab_icon_size:float", "tab_icons:Array",
+          "tab_radius:float", "tab_fill:bool", "tabs:Array", "text_color:color", "underline:bool", "visible:bool", "w:num", "x:num", "y:num",
+          "closable:bool", "close_color:color", "close_hover_color:color"])
+export func createTabControl(Dict opts): TabControl { return tab.createTabControl(opts) }
+@optkeys(["arrow_color:color", "arrow_w:float", "bg_color:color", "border_color:color", "cursor", "decimals:int", "enabled:bool",
+          "focus_color:color", "font_size:num", "h:num", "int_mode:bool", "max:float", "min:float", "placeholder:string", "step:float", "tip:string",
+          "value:float", "visible:bool", "w:num", "x:num", "y:num"])
+export func createSpinBox(Dict opts): SpinBox { return spb.createSpinBox(opts) }
+@optkeys(["aligns:Array", "bar_auto_hide:bool", "bar_hover_color:color", "bg_color:color", "border:bool", "border_color:color",
+          "cell_select:bool", "cell_types:Array", "check_col:int", "check_color:color", "col_ratios:Array", "col_reorder:bool",
+          "col_widths:Array", "ctx_font_size:float", "ctx_image_size:float", "ctx_item_h:float", "cursor", "editable:bool",
+          "editable_cols:Array", "empty_color:color", "empty_text:string", "enabled:bool", "font_path:string", "font_size:num",
+          "font_style:int", "frozen_cols:int", "h:num", "header_aligns:Array", "header_color:color", "header_h:num",
+          "headers:Array", "hover_color:color", "image_cache_max:int", "image_col:int", "image_gap", "image_mode",
+          "image_pad:float", "image_path:string", "image_size", "item_h:num", "max_col_width:float", "min_col_width:float",
+          "multi_select:bool", "numeric_cols:Array", "radius:num", "resizable:bool", "row_images:Array", "row_num_color:color",
+          "row_num_w:float", "row_numbers:bool", "row_pad_x:float", "row_radius:float", "row_reorder:bool", "rows", "sel_color:color",
+          "sep_color:color", "solid_sel:bool", "sort_disabled_cols:Array", "sortable:bool", "text_color:color", "tip:string",
+          "visible:bool", "w:num", "x:num", "y:num", "zebra:bool"])
+export func createTable(Dict opts): Table      { return tbl.createTable(opts) }
+//    不导出 createMenuBar！MenuBar 有下拉弹层（renderPopup），必须通过 win.addMenuBar() 创建，
+//    才能同时注册到 _widgets（render/process）和 _menus（renderPopup 绘制下拉层）。
+//    若用 createMenuBar + win.add()，只注册到 _widgets，导致：标题栏正常显示、点击事件能响应，
+//    但下拉菜单永远不会弹出（因为 renderPopup 只遍历 _menus 列表）。
+//    此工厂函数保留供内部控件（TreeView/Table/Edit）创建私有右键菜单使用，不暴露给用户。
+// 收起控件内嵌的右击菜单（表格/树/输入框都有）。
+//   为什么需要暴露：这些弹层由 `renderContextMenus` **统一第二遍画**，判据只有 `isOpen()`，
+//   **不看宿主还在不在** ⇒ 宿主被换页/隐藏后菜单会继续留在屏幕上、还点不动 ✗
+//   传 null = 关掉所有窗口的（应用换页时最省事 ✓）
+export func closeContextMenus(Ptr[u8] hwnd) { menu.closeContextMenus(hwnd) }
+@optkeys(["bar_color:color", "bg_color:color", "border:bool", "border_alpha:int", "border_color:color", "content_h:float",
+          "content_w:float", "enabled:bool", "fit_h:bool", "fit_w:bool", "h:num", "radius:num", "smooth:bool", "step:float", "visible:bool",
+          "w:num", "x:num", "y:num", "bar_auto_hide:bool", "bar_hover_color:color", "bar_w:float",
+          // ★ 2026-11-27：物理滚动是**唯一行为**（`physics` 开关已删）；`smooth` 保留但已废弃（no-op）
+          //   friction / drag_friction = 每帧速度保留率，详见 sdl_scrollview.leno 字段区注释
+          "friction:float", "drag_friction:float"])
+export func createScrollView(Dict opts): ScrollView { return scv.createScrollView(opts) }
+// 虚拟网格：只构建可见项（长列表 / 卡片墙用它，成千上万条也不卡 ✓）
+@optkeys(["x:num", "y:num", "w:num", "h:num", "item_w:num", "item_h:num", "gap_x:num", "gap_y:num", "pad_x:num", "pad_y:num", "cols:int",
+          "visible:bool", "scroll_color:color", "bar_w:float", "bar_auto_hide:bool", "bar_hover_color:color", "count:int"])
+export func createVirtualGrid(Dict opts): VirtualGrid { return vgd.createVirtualGrid(opts) }
+@optkeys(["arrow_color:color", "bg_color:color", "border_color:color", "check_color:color", "checkable", "checked:bool",
+          "children", "context_menu:bool", "cursor", "data", "enabled:bool", "expanded", "font_path:string",
+          "font_size:num", "font_style:int", "h:num", "has_children", "hover_color:color", "image",
+          "image_expanded", "image_mode", "image_gap", "image_size", "indent:num", "items:Array",
+          "line_color:color", "mode", "pad_x:num", "placeholder:string", "item_h:num", "scroll_color:color", "sel_color:color",
+          "show_check:bool", "show_lines:bool", "text:string", "text_color:color", "tip:string", "visible:bool", "w:num", "x:num", "y:num"])
+export func createTreeView(Dict opts): TreeView { return tv.createTreeView(opts) }
+// 图表三个共用同一份选项（`sdl_chart.leno` 的 `_opts_keys()` ✓）
+@optkeys(["font_size:num", "h:num", "show_grid:bool", "show_points:bool", "show_values:bool", "title:string", "w:num", "x:num", "y:num"])
+export func createBarChart(Dict opts): BarChart { return cht.createBarChart(opts) }
+@optkeys(["font_size:num", "h:num", "show_grid:bool", "show_points:bool", "show_values:bool", "title:string", "w:num", "x:num", "y:num"])
+export func createLineChart(Dict opts): LineChart { return cht.createLineChart(opts) }
+@optkeys(["font_size:num", "h:num", "show_grid:bool", "show_points:bool", "show_values:bool", "title:string", "w:num", "x:num", "y:num"])
+export func createPieChart(Dict opts): PieChart { return cht.createPieChart(opts) }
+// ★ 2026-10-31：托盘只有两个键（图标路径 + 悬停提示）
+@optkeys(["icon", "tooltip"])
+export func createTray(Dict opts): Tray {
+    // 失败时给一个 _ptr=null 的空壳（`rawPtr()` 为 null），调用方按"无托盘"降级 ——
+    // 不抛错：托盘不可用不该阻断整个应用启动（Aria 等就是这么判的）
+    return tray.createTray(opts) ?? new Tray()
+}
+@optkeys(["alpha", "bg_color:color", "border:bool", "border_alpha:int", "border_color:color", "cursor", "enabled:bool", "h:num",
+          "image_mode", "image_path:string", "image_tint", "overlay_hover_only:bool", "overlay_path:string",
+          "overlay_scale:float", "overlay_size:float", "radius:num", "rotation:float", "spin:float", "tip:string",
+          "upscale:bool", "visible:bool", "w:num", "x:num", "y:num"])
+export func createImageView(Dict opts): ImageView  { return iv.createImageView(opts) }
+// 图片纹理共享缓存（2026-10-27 补）：同一路径的 ImageView 共用一个纹理，
+//   整页重建后不必重新解码 ⇒ 不再"重建即闪" ✓
+export func imageCacheCount(): int          { return tcx.count() }
+export func setImageCacheMax(int n)          { tcx.setCap(n) }
+export func imageCacheRefOf(Ptr[u8] t): int  { return tcx.refOf(t) }
+@optkeys(["alpha", "color:color", "dir", "h:num", "margin:float", "thickness", "visible:bool", "w:num", "x:num", "y:num"])
+export func createSeparator(Dict opts): Separator  { return sep.createSeparator(opts) }
+@optkeys(["align", "bg_color:color", "border:bool", "border_color:color", "font_size:num", "h:num", "pad_x:num", "pad_y:num",
+          "radius:num", "text:string", "text_color:color", "visible:bool", "w:num", "x:num", "y:num"])
+export func createBadge(Dict opts): Badge         { return bdg.createBadge(opts) }
+@optkeys(["kind", "x:num", "y:num", "w:num", "h:num", "pad_x:num", "pad_y:num", "radius:num", "accent:bool", "accent_w:float",
+          "bg_color:color", "border_color:color", "accent_color:color", "text_color:color", "font_size:num", "icon",
+          "wrap_w:float", "wrap:bool", "text:string", "visible:bool"])
+export func createAlert(Dict opts): Alert         { return alt.createAlert(opts) }
+@optkeys(["circle:float", "desc_color:color", "desc_size:float", "dir", "done_color:color", "font_size:num", "gap:num", "item_h:num",
+          "line_color:color", "line_w:float", "pending_color:color", "pending_border_color:color", "pending_text_color:color",
+          "text_side:bool", "title_color:color", "visible:bool", "w:num", "x:num", "y:num"])
+export func createSteps(Dict opts): Steps         { return stp.createSteps(opts) }
+@optkeys(["alpha", "color:color", "visible:bool"])
+export func createScrim(Dict opts): Scrim           { return scr.createScrim(opts) }
+@optkeys(["color:color", "enabled:bool", "font_path:string", "font_size:num", "font_style:int", "hover_color:color", "text:string",
+          "tip:string", "underline:bool", "underline_hover:bool", "url:string", "visible:bool", "visited:bool", "x:num", "y:num"])
+export func createLinkButton(Dict opts): LinkButton { return lnk.createLinkButton(opts) }
+@optkeys(["color:color", "full_track:bool", "running:bool", "size:num", "speed:float", "thickness", "tip:string", "track_alpha:int",
+          "track_color:color", "visible:bool", "x:num", "y:num"])
+export func createSpinner(Dict opts): Spinner       { return spn.createSpinner(opts) }
+@optkeys(["anim_speed:float", "bg_color:color", "cursor", "enabled:bool", "fill_color:color", "font_path:string", "font_size:num",
+          "mode", "on_click", "segment_colors:Array", "segments:Array", "show_text:bool", "size:num", "sub_font_size:num",
+          "sub_text_fn", "sweep_speed:float", "text_color:color", "text_fn", "thickness", "tip:string", "track_color:color",
+          "value:float", "visible:bool", "x:num", "y:num"])
+export func createRingProgress(Dict opts): RingProgress { return ring.createRingProgress(opts) }
+@optkeys(["bg_color:color", "border_alpha:int", "border_color:color", "clip:bool", "enabled:bool", "font_path:string", "font_size:num",
+          "font_style:int", "h:num", "radius:num", "title:string", "title_color:color", "title_pad:float", "visible:bool", "w:num", "x:num", "y:num"])
+export func createGroupBox(Dict opts): GroupBox    { return gbx.createGroupBox(opts) }
+// ★ 2026-10-31：补 `min_col_width` —— `sdl_gridlayout.leno` 的 `set()` **读**了这个键，
+//   但它的 `_opts_keys()` 白名单里**没有**（框架自身的漂移）⇒ 运行时那套检查一直误报它，
+//   编译期注解要是照抄白名单也会误报（影视海报墙实测踩到 ✓）
+//   ⇒ 键表取「实现读到的 ∪ 白名单里的」两边并集，宁可多不能少
+@optkeys(["align", "col_spacing:float", "col_weights", "cols:int", "enabled:bool", "h:num", "min_col_width:float", "pad_x:num",
+          "pad_y:num", "row_spacing:float", "spacing:num", "visible:bool", "w:num", "x:num", "y:num"])
+export func createGridLayout(Dict opts): GridLayout { return grd.createGridLayout(opts) }
+@optkeys(["auto_h:bool", "badge:string", "bare:bool", "badge_bg", "badge_color:color", "badge_icon:string", "badge_pos",
+          "badge_size:float", "badges", "bg_color:color", "border:bool", "border_color:color", "border_selected_color:color",
+          "content_bg", "content_click_through:bool", "content_clip:bool", "content_h:float", "content_pad:float",
+          "cursor", "enabled:bool", "gap:num", "h:num", "hover_color:color", "hover_lift:float", "image_aspect:float", "image_bg",
+          "image_h:float", "image_mode", "image_path:string", "image_radius:float", "image_tint", "pad:float",
+          "pressed_color:color", "radius:num", "selected", "sel_color:color", "subtitle:string", "subtitle_color:color",
+          "subtitle_size:float", "text_align", "text_color:color", "tip:string", "title:string", "title_bold:bool", "title_size:float",
+          "visible:bool", "w:num", "x:num", "y:num"])
+export func createCard(Dict opts): Card             { return crd.createCard(opts) }
+@optkeys(["sep_color:color", "sep_width:num", "first", "h:num", "hit_pad:num", "hover_color:color", "min_first:int",
+          "min_second:int", "orientation", "ratio:float", "second", "w:num", "x:num", "y:num"])
+export func createSplitter(Dict opts): Splitter    { return spl.createSplitter(opts) }
+// ★ 2026-10-31：这三处原来只靠运行时 dochk.check，注解补齐后运行时那套已删（见 8f6d523）
+//   ⚠ 键表是扫实现里的 `opts.get("…")` 反推的 —— 若日后给这些控件加新选项，这里要同步
+@optkeys(["bg_color:color", "border_color:color", "bg_a", "border_a", "text_color:color", "font_size:num", "pad_x:num",
+          "pad_y:num", "radius:num", "offset_x", "offset_y", "x:num", "y:num", "w:num", "h:num", "visible:bool"])
+export func createDragHint(Dict opts): DragHint     { return drag.createDragHint(opts) }
+@optkeys(["h:num", "title:string", "font_size:num", "font_path:string", "btn_width:float", "btn_spacing:float", "title_pad:float",
+          "title_align:string", "btn_align:string", "show_minimize:bool", "show_maximize:bool", "show_close:bool",
+          "show_separator:bool", "resizable:bool", "bg_color:color", "text_color:color", "hover_color:color",
+          "close_hover_color:color", "icon_color:color", "sep_color:color", "icon_minimize:string", "icon_maximize:string",
+          "icon_restore:string", "icon_close:string", "title_icon", "title_image", "title_icon_size:float",
+          "title_icon_gap:float", "icon_size:float", "actions:Array", "action_gap:float", "x:num", "y:num", "w:num"])
+export func createTitleBar(Dict opts): TitleBar       { return tbar.createTitleBar(opts) }
+// 标题栏「动作按钮」的两个纯函数也透出去（调用方/示例/测试都靠同一份判定 ✓，2026-10-07 ✓）
+export func parseTitleBarActions(Array[Dict] src): Array[TitleBarAction] { return tbar.parseTitleBarActions(src) }
+export func is_builtin_icon(string n): bool { return tbar.is_builtin_icon(n) }
+@optkeys(["bg_color:color", "border:bool", "border_color:color", "border_w:float", "clip:bool", "cursor", "enabled:bool",
+          "focus_border:bool", "focus_color:color", "focusable:bool", "h:num", "pad:float", "visible:bool", "w:num", "x:num", "y:num"])
+export func createCanvas(Dict opts): Canvas            { return cnv.createCanvas(opts) }
+
+export func isTrayEntryChecked(Ptr[u8] e): bool   { return tray.isEntryChecked(e) }
+export func isTrayEntryEnabled(Ptr[u8] e): bool   { return tray.isEntryEnabled(e) }
+export func setTrayEntryEnabled(Ptr[u8] e, bool v) { tray.setEntryEnabled(e, v) }
+export func setTrayEntryLabel(Ptr[u8] e, string l)  { tray.setEntryLabel(e, l) }
+export func setTrayEntryChecked(Ptr[u8] e, bool v) { tray.setEntryChecked(e, v) }
+// 模拟点击托盘条目（同步执行其回调）—— 托盘应用的无头自测入口 ✓
+export func clickTrayEntry(Ptr[u8] e)               { tray.clickEntry(e) }
+
+// ==================== 托盘图标点击拦截（自绘菜单用 ✓）====================
+// 先 createTray，再调本函数开拦截；**不要调 tray.getMenu()**（不建菜单 ⇒ SDL 永不开它的
+// 模态菜单 ⇒ 画面不冻结 ✓）。之后在主循环里 pollTrayClick() 取"图标被点 + 光标位置" ✓
+export func interceptTrayClick(): bool        { return tray.interceptTrayClick() }
+export func releaseTrayClick()               { tray.releaseTrayClick() }
+export func pollTrayClick(): Array           { return tray.pollTrayClick() }   // [x, y, 键(1左/2右)] ✓
+export func clickTrayIcon(int kind = 2): bool { return tray.clickTrayIcon(kind) }   // 自测用：模拟点图标 ✓
+export func setTipDelay(int ms)                     { tip.setTipDelay(ms) }
+// 手动指定提示气泡（2026-10-27 补）：给"进度条悬停显示时间"这类**内容随光标变化**的提示用
+//   on_hover 拿到光标处的值 ⇒ 格式化后调 tipReport(text, x, y)；鼠标离开时 tipClear() ✓
+export func tipReport(string text, float ax, float ay) { tip.tipReport(text, ax, ay) }
+export func tipClear()                              { tip.tipClear() }
+// 带**归属者**的版本（推荐）：气泡归 owner，别处清不掉，只受 `tipClearEx(owner)` 管 ✓
+//   on_hover 这类"手动弹气泡"的回调必须用它 —— 用无条件 tipClear 会把别人的提示一起清掉 ✗
+export func tipReportEx(string owner, string text, float ax, float ay) { tip.tipReportEx(owner, text, ax, ay) }
+// 应用**主动**弹气泡（如异步 LSP hover）时，没有真实 mouse motion 帮你设置窗口 ID ⇒ 要自己设，
+//   否则 tipRender 因 `wid != _tipWindowId` 直接跳过绘制。真实 motion 时会由 Window 再设一遍。
+export func tipSetWindow(int wid) { tip.tipSetWindow(wid) }
+export func tipClearEx(string owner)                { tip.tipClearEx(owner) }
+export func tipOwner(): string                       { return tip.tipOwner() }
+// 诊断：提示气泡当前是否已显示 / 当前文本（排障"没弹出来"用 ✓）
+export func tipVisible(): bool                      { return tip.tipVisible() }
+export func tipFade(): float                        { return tip.tipFade() }
+export func tipText(): string                       { return tip.tipCurrent() }
+
+// ==================== 轻提示 Toast（应用内，2026-10-30）====================
+//   定位：一次操作的**回声** —— 不占布局、不吃事件、自动淡出。
+//   要"占位/停留到用户处理"的提示条请用 addAlert（两者分工见 sdl_toast.leno 头部 ✓）
+//   SDL3.toast("已复制")  SDL3.toastKind("保存失败", SDL3.TOAST_ERROR)
+//   SDL3.toastFull("正在解析…", SDL3.TOAST_INFO, 1200, SDL3.TOAST_TOP)
+export const TOAST_INFO    = tst.TOAST_INFO
+export const TOAST_SUCCESS = tst.TOAST_SUCCESS
+export const TOAST_WARN    = tst.TOAST_WARN
+export const TOAST_ERROR   = tst.TOAST_ERROR
+export const TOAST_BOTTOM       = tst.TOAST_BOTTOM
+export const TOAST_TOP          = tst.TOAST_TOP
+export const TOAST_BOTTOM_RIGHT = tst.TOAST_BOTTOM_RIGHT
+export func toast(string text)                       { tst.toast(text) }
+export func toastKind(string text, int kind)          { tst.toastKind(text, kind) }
+export func toastFull(string text, int kind = 0, int ms = 2400, int pos = 0) { tst.toastFull(text, kind, ms, pos) }
+export func toastClear()                              { tst.toastClear() }
+export func setToastDuration(int ms)                  { tst.setToastDuration(ms) }
+export func setToastMargin(float px)                  { tst.setToastMargin(px) }
+export func setToastMaxWidth(float px)                { tst.setToastMaxWidth(px) }
+export func setToastPosition(int pos)                 { tst.setToastPosition(pos) }
+export func setToastFontSize(float px)                { tst.setToastFontSize(px) }
+// 诊断（自检/排障）：分得清"没弹出来"与"弹了但被清/没画" ✓
+export func toastVisible(): bool                      { return tst.toastVisible() }
+export func toastCurrent(): string                    { return tst.toastCurrent() }
+// 全局帧号（每帧 +1）：量实际帧率 / 判断动画是否在跑（≈ 帧数 ÷ 时间）✓
+export func frameId(): int                          { return core.frameId() }
+// ★ 2026-10-31：`@optkeys` 必须加在**门面这层**（应用调的是 `SDL3.createHBox`）——
+//   加到 sdl_layout 那份上只覆盖"模块内部调用"，应用侧拿到的符号表条目在这里 ✗
+//   键表与 sdl_layout 的 `_set_keys()` 一致（运行时那份对账也用它 ✓）
+@optkeys(["x:num", "y:num", "w:num", "h:num", "pad_x:num", "pad_y:num", "padTop:float", "padBottom:float", "padLeft:float", "padRight:float",
+          "spacing:num", "justify", "bg_color:color", "bg_radius:float", "clip:bool", "visible:bool", "enabled:bool"])
+export func createHBox(Dict opts): HBox          { return lay.createHBox(opts) }
+@optkeys(["x:num", "y:num", "w:num", "h:num", "pad_x:num", "pad_y:num", "padTop:float", "padBottom:float", "padLeft:float", "padRight:float",
+          "spacing:num", "justify", "bg_color:color", "bg_radius:float", "clip:bool", "visible:bool", "enabled:bool"])
+export func createVBox(Dict opts): VBox          { return lay.createVBox(opts) }
+@optkeys(["x:num", "y:num", "w:num", "h:num", "pad_x:num", "pad_y:num", "padTop:float", "padBottom:float", "padLeft:float", "padRight:float",
+          "spacing:num", "justify", "bg_color:color", "bg_radius:float", "clip:bool", "visible:bool", "enabled:bool"])
+export func createAnchorBox(Dict opts): AnchorBox { return lay.createAnchorBox(opts) }
+import "sdl_dialog.leno" as dlg
+import "sdl_colorpicker.leno" as cpk      // 颜色选择对话框（★ 2026-11-16 补，见下面的 pickColor）
+import "sdl_fontpicker.leno" as fpk      // 字体选择浮层（★ 2026-12-08）
+import "sdl_fontbox.leno" as fbx
+import "sdl_schema.leno" as sch       // ★ 控件属性单一来源（键/类型/默认值/枚举中文/作用域）
+use fbx.FontBox
+// ★ 2026-11-29：浮层对话框 —— 画在**主窗口客户区**里的模态面板，不建 OS 窗口
+//   两种形态：`{w, h, title}` = 居中卡片 / `{fullscreen: true}` = 铺满客户区（设置页）
+//   用法：createOverlayDialog → d.setBody(VBox) → win.addOverlayDialog(d) → d.show()
+import "sdl_overlay_dialog.leno" as ovd
+use ovd.OverlayDialog
+@optkeys(["x:num", "y:num", "w:num", "h:num", "fullscreen:bool", "pad:num", "title:string",
+          "show_title:bool", "title_h:num", "title_size:num", "show_close:bool", "close_w:num",
+          "radius:num", "shadow:bool", "scrim:int", "scrim_color:color", "bg_color:color",
+          "border_color:color", "text_color:color", "close_hover_color:color",
+          "dismiss_on_scrim:bool", "visible:bool", "anchor_x:num", "anchor_y:num",
+          "modal:bool", "draggable:bool"])
+export func createOverlayDialog(Dict opts): OverlayDialog { return ovd.createOverlayDialog(opts) }
+export func createDialogWindow(Dict style): Window { return dlg.createDialogWindow(style) }
+export func createModelessDialog(Dict style): Window { return dlg.createModelessDialog(style) }
+// ⚠ `runModal` **不保证阻塞到窗口关闭**：主循环已在跑时它只注册窗口就返回（见
+//   `isRunLoopActive` 的说明）⇒ 异步路径下结果必须由按钮/关闭回调交出 ✓
+// 返回 bool：true = 真的阻塞跑完模态循环；false = 主循环已在跑、只注册了窗口（★ 2026-11-08）
+export func runModal(Window win, any onEvent, any onRender): bool { return dlg.runModal(win, onEvent, onRender) }
+
+// 主循环是否已在运行（`runModal` 是否只是个"注册"动作）
+export func isRunLoopActive(): bool { return wnd.isRunLoopActive() }
+
+// ★ 2026-12-08：**随时**读当前修饰键状态（不需要先拿到一个 Event）。
+//   用途：拖动 / 缩放这类"只有鼠标 move 回调"的交互要判断"按住 Shift 临时关掉吸附"，
+//   但那里没有 Event 可问 —— 以前只能应用自己开 FFI 调 SDL_GetModState。
+//   位口径与 Event.keyMod() 一致：LSHIFT=1 / RSHIFT=2 / LCTRL=64 / RCTRL=128 / LALT=256 / RALT=512。
+export func modState(): int { return evt.mod_state() }
+
+// ==================== 对话框布局辅助工具（转发 sdl_dialog） ====================
+export func dialogLabel(string text, float fontSize, Color color = 0, int align = 0): Label { return dlg.dialogLabel(text, fontSize, color, align) }
+export func dialogPropRow(string label, string value, float maxW): HBox { return dlg.dialogPropRow(label, value, maxW) }
+export func dialogButtonRow(Array[Button] buttons, float spacing = 8.0): HBox { return dlg.dialogButtonRow(buttons, spacing) }
+export func dialogSpacer(): Label { return dlg.dialogSpacer() }
+
+// 自测用：向某窗口注入鼠标事件（**客户区**坐标 ✓；详见 sdl_window 的同名函数）
+export func testClickAt(int wid, float x, float y): bool      { return wnd.testClickAt(wid, x, y) }
+export func testRightClickAt(int wid, float x, float y): bool { return wnd.testRightClickAt(wid, x, y) }
+export func testMouseAt(int wid, float x, float y, bool pressed): bool { return wnd.testMouseAt(wid, x, y, pressed) }
+// ★ 2026-11-28：注入一次**双击**（四条事件：down/up clicks=1 + down/up clicks=2）
+//   此前 `clicks` 写死 1 ⇒ Table/Canvas/TreeView/标题栏/Edit 的双击路径全都无法自动回归 ✗
+export func testDblClickAt(int wid, float x, float y, int button = 1): bool { return wnd.testDblClickAt(wid, x, y, button) }
+export func testMoveAt(int wid, float x, float y, int buttons = 0): bool       { return wnd.testMoveAt(wid, x, y, buttons) }
+// ★ 2026-11-21：注入**手指**触点（自测用，与 Android 真实手指同一条代码路径 ✓）
+//   ⚠ 一帧一个事件：down → move ×N → up（同帧多条 motion 会被主循环合并成一条 ✗）
+export func testTouchDown(int wid, float x, float y): bool { return wnd.testTouchDown(wid, x, y) }
+export func testTouchUp(int wid, float x, float y): bool   { return wnd.testTouchUp(wid, x, y) }
+export func testTouchMove(int wid, float x, float y): bool { return wnd.testTouchMove(wid, x, y) }
+// ★ 2026-11-01：注入一次鼠标滚轮（`dy` 负 = 向下滚）—— 验"滚到底自动加载" ✓
+export func testWheelAt(int wid, float x, float y, float dy, int mod = 0): bool { return wnd.testWheelAt(wid, x, y, dy, mod) }
+export func testFocusLost(int wid): bool                      { return wnd.testFocusLost(wid) }
+// ★ 2026-10-13：注入一次按键（焦点链 Tab / Shift+Tab / Enter / Space 的自动回归要用 ✓）
+export func testKeyDown(int wid, int scancode, int mod = 0): bool { return wnd.testKeyDown(wid, scancode, mod) }
+// ★ 2026-11-21：注入一条**全局事件**（生命周期 / 渲染设备重置）——
+//   这些在桌面上永远不会自然发生，却决定手机上会不会白烧电、离屏纹理会不悬空 ⇒ 要能自动化 ✓
+//   例：`testGlobalEvent(EventType.DID_ENTER_BACKGROUND)`
+export func testGlobalEvent(int evType): bool                 { return wnd.testGlobalEvent(evType) }
+// 当前是否处于"后台"（切出去后框架停止出帧 ✓）
+export func isBackgrounded(): bool                            { return wnd.isBackgrounded() }
+export func testFocusGained(int wid): bool                    { return wnd.testFocusGained(wid) }
+// ★ 2026-10-13：读**上一次真正应用**的光标 kind（-1 = 从未应用过 ✓）——
+//   "悬停是手型、按下去不能变成箭头"这条回归要用 ✓（用法见 `leno_gui/自测/test_cursor_press.leno`）
+export func testLastAppliedCursor(): int                      { return core.testLastAppliedCursor() }
+// 诊断用：上一次应用光标时的**两个来源**（无人请求 / 被强制 ⇒ -1 ✓）
+export func testLastAppliedReq(): int                         { return core.testLastAppliedReq() }
+export func testLastAppliedForce(): int                       { return core.testLastAppliedForce() }
+
+// ==================== 对话框通用件（自绘标题栏 / 外框底色）====================
+//   详见 sdl_dialog.leno；应用自己手搓的弹窗照这三行接即可 ✓
+//     int tbH = SDL3.DIALOG_TB_H
+//     var dlg = SDL3.createDialogWindow({title: T, w: dw, h: tbH + dh})
+//     TitleBar tb = SDL3.dialogTitleBar(dlg, T)     // 记得 tb.on_close(func() { done = true; dlg.requestClose() })
+//     dlg.setRootAt(root, 0, tb.get_h())            // 内容根让出标题栏高度
+export const DIALOG_TB_H = dlg.DIALOG_TB_H
+export func dialogTitleBar(Window dlg2, string title): TitleBar { return dlg.dialogTitleBar(dlg2, title) }
+// 可覆盖配色的版本（2026-11-27 反哺 Aria 登录窗白底标题栏；style = Dict 或 null）
+export func dialogTitleBarEx(Window dlg2, string title, any style): TitleBar {
+    return dlg.dialogTitleBarEx(dlg2, title, style)
+}
+export func dialogFramePaint(Renderer r, int w, int h) { dlg.dialogFramePaint(r, w, h) }
+
+// 公共确认弹窗（模态）：详见 sdl_dialog.leno 的 msgBox
+//   ★ 回调式：onOk 在用户点主按钮之后触发（**不要**写成 `if msgBox(...) {}` —— 主循环已跑时
+//     runModal 立即返回 ⇒ 那样恒判 false、点确认毫无反应 ✗，这是实测踩过的坑 ✓）
+export func msgBox(string title, Array[string] lines, string okText, string cancelText, bool danger, func():void onOk) { dlg.msgBox(title, lines, okText, cancelText, danger, onOk) }
+// ★ 2026-12-02：浮层版确认框 —— 画在 `parent` 窗口里（不开第二个 OS 窗口；参数/回调同 msgBox）
+export func msgBoxIn(Window parent, string title, Array[string] lines, string okText, string cancelText, bool danger, func():void onOk) { dlg.msgBoxIn(parent, title, lines, okText, cancelText, danger, onOk) }
+
+// ==================== 颜色选择对话框（★ 2026-11-16）====================
+// 为什么要补：整库此前**没有**任何颜色选择控件，而系统色板（Win32 ChooseColor /
+//   GTK 色板 / macOS NSColorPanel）都不跨平台 ⇒ 用框架自带控件**自己画**了一个。
+// 用法（模态，结果走**第二个形参**的回调 —— 主循环已跑时 runModal 只注册不阻塞，别读返回值 ✗）：
+//   pickColor({color: 现有色, title: "选个颜色"}, func(Color c) { ... })
+//   ⚠ 别把回调塞进 Dict：`opts.get(...) as func(Color):void` 实测恒为 null（见 sdl_colorpicker 的注释）
+//   面板：8 个常用色板 + R/G/B/A 滑杆 + 实时预览 + 十六进制值；取消 / ESC / ✕ 不回调 ✓
+export func pickColor(Dict opts, func(Color):void onPick) { cpk.pickColor(opts, onPick) }
+// ★ 2026-12-06：**窗口内浮层**版取色（不新开 OS 窗口）—— 同一套面板挂在 OverlayDialog 上。
+//   桌面应用里"点色块改颜色"应该用这个；pickColor 留给需要独立窗口的场合（或移动端）。
+export func pickColorOverlay(Window win, Dict opts, func(Color):void onPick) {
+    cpk.pickColorOverlay(win, opts, onPick)
+}
+
+// ==================== 字体选择（★ 2026-12-08）====================
+// 和颜色选择同一套结构：窗口内浮层（单例 OverlayDialog），点字体框弹出。
+//   字体列表 = 系统字体目录里的文件名（递归扫一次、缓存）；右侧用该字体实时预览。
+//   "" = 框架默认字体（列表第一项「（默认字体）」）。
+// 用法：
+//   pickFontOverlay(app.win, {font_path: 当前, font_size: 当前字号},
+//                   func(string path, float size) { ... })
+export func pickFontOverlay(Window win, Dict opts, func(string, float):void onPick) {
+    fpk.pickFontOverlay(win, opts, onPick)
+}
+export func font_files(): Array[string] { return fpk.font_files() }
+// 字体框：显示用选中字体渲染的样例文字，点一下由应用弹 pickFontOverlay（与颜色色块同用法）
+export func createFontBox(Dict opts): FontBox { return fbx.createFontBox(opts) }
+
+
+// ==================== 控件属性 schema（★ 2026-12-08 单一来源）====================
+// sdl_ui 的 .ui 加载、LenoIDE 设计器的属性行/默认值/中文名、文档 都从这里派生。
+// 别在别处再抄一份键表/默认值 —— 那正是这次整治的"漂移"根源。
+export func schema_keys(string typ): Array[string] { return sch.keys_of(typ) }
+export func schema_has(string typ, string key): bool { return sch.has_key(typ, key) }
+export func schema_scope(string typ, string key): string { return sch.key_scope(typ, key) }
+export func schema_def(string typ, string key): string { return sch.key_def(typ, key) }
+export func schema_typed_kind(string typ, string key): string { return sch.typed_kind(typ, key) }
+export func schema_kind(string key): string { return sch.key_kind(key) }
+export func schema_label(string key): string { return sch.key_label(key) }
+export func schema_choices(string key): Array[string] { return sch.key_choices(key) }
+export func schema_choice_labels(string key): Array[string] { return sch.key_choice_labels(key) }
+
+// ==================== 重新导出类型别名 ====================
+
+use core.(Color, FColor, Size, FSize, StringSize, GlyphInfo)
+
+// ==================== 重新导出枚举 ====================
+use core.(InitFlag, WindowFlag, EventType, Scancode, MouseButton, BlendMode, Flip, SystemCursor, TextureAccess, FlashOp, TrayEntryFlag, ScaleMode)   // ScaleMode（2026-10-12 补：像素画要 NEAREST ✓）
+
+// Splitter 方向常量
+export const SPLIT_HORIZONTAL = spl.Splitter.HORIZONTAL
+export const SPLIT_VERTICAL   = spl.Splitter.VERTICAL
+
+export const PIXELFORMAT_RGBA8888 = core.PIXELFORMAT_RGBA8888
+export const PIXELFORMAT_ARGB8888 = core.PIXELFORMAT_ARGB8888
+export const PIXELFORMAT_BGRA8888 = core.PIXELFORMAT_BGRA8888
+export const SDL_FRect_SIZE  = core.SDL_FRect_SIZE
+export const SDL_Rect_SIZE   = core.SDL_Rect_SIZE
+export const SDL_FPoint_SIZE = core.SDL_FPoint_SIZE
+export const SDL_Point_SIZE  = core.SDL_Point_SIZE
+export const SDL_Color_SIZE  = core.SDL_Color_SIZE
+
+// ==================== 重新导出核心函数 ====================
+
+export func init(int flags = 32): bool   { return core.init(flags) }
+export func initVideo(): bool        { return core.initVideo() }
+// ⚠⚠ 名字有误导性：`quit()` 只关 **SDL 子系统 + 字体**，**主循环还在跑**！
+//   实测踩坑：自更新流程里调 `SDL3.quit()` 想退出程序，结果进程一直不退出，
+//   外部 bat 替换 exe 时文件被占用、连续 15 次 move 全失败（30 秒后写 aria_update.err）。
+//   要退出程序请用 **`requestExit()`**（下面那个：置 _exitRequested，让 win.run 返回）。
+export func quit()                   { core.quit(); fnt.ttfQuit() }
+
+// ★ 2026-11-08：语义明确的退出入口 —— 名字直说"退出应用"，避免再有人误用 quit()。
+//   等价于 requestExit()（deployd 那种"启动-停止"也走这个）✓
+export func exitApp() { wnd.requestExit() }
+
+// ★ 2026-11-08 诊断：累计渲染帧数 + 当前定时器明细（排查空闲 CPU 占用用）
+export func frameTotal(): int        { return wnd.frameTotal() }
+export func timerDump(): string      { return tm.debugDump() }
+export func getError(): string       { return core.getError() }
+
+// ★ 2026-11-21：主屏像素密度（物理 / 逻辑）。
+//   Android 上 = densityDpi/160（720x1280@420dpi ⇒ 2.625）；桌面 100% ⇒ 1.0。
+//   应用一般**不需要**自己调 —— 框架的 `Window.getSize()` / `Renderer` 已按它换算 ✓
+//   （`contentScale` 在 Android 上不可信：`SDL_GetWindowDisplayScale` 实测恒返回 1.0）
+export func getDisplayPixelDensity(): float { return core.getDisplayPixelDensity() }
+export func delay(int ms)            { core.delay(ms) }
+export func getTicks(): int          { return core.getTicks() }
+// 本机可用的渲染驱动名（排查/自测用：看 SDL_RENDER_DRIVER 这类名字对应哪个真实驱动 ✓）
+export func renderDrivers(): Array[string] { return core.renderDrivers() }
+
+export func startTextInput(Ptr[u8] w): bool  { return core.startTextInput(w) }
+export func stopTextInput(Ptr[u8] w): bool   { return core.stopTextInput(w) }
+export func setTextInputArea(Ptr[u8] w, Ptr[u8] rect, int cursor): bool {
+    return core.setTextInputArea(w, rect, cursor)
+}
+
+export func getMouseState(): int         { return core.getMouseState() }
+// ★ 2026-12-06：拖放要"当前指针位置 + 左键是否还按着"（设计器把工具箱拖到预览上）
+export func currentMousePos(): [float, float] { return core.currentMousePos() }
+// ★ 2026-12-06：一个窗口一个 .ui —— 从 JSON 建窗口，行为在 .leno 里按 id 绑定
+export func load_ui(string path): UiWindow { return sui.load(path) }
+// ★ 2026-12-08：浮层 .ui（kind: "overlay"）→ OverlayDialog，挂到 host 窗口；用法同 load_ui
+export func load_ui_overlay(Window host, string path): UiWindow { return sui.load_overlay(host, path) }
+// ★ 2026-12-08：同一份 .ui → **真对话框窗口**（独立 OS 弹窗，模态）；show() 弹出 / close() 关闭
+export func load_ui_dialog(Window host, string path): UiWindow { return sui.load_dialog(host, path) }
+// ★ 2026-12-06：`.ui` 节点 → createXxx 的 opts（LenoIDE 设计器的真控件预览直接复用，
+//   保证"设计器能改的键"和"运行时认的键"是**同一份表**，不会再各写一份然后漂移）
+export func ui_opts(Dict d): Dict { return sui.opts_of(d) }
+// 控件支持的事件名（设计器双击弹窗列事件用；与运行时 bind 派发表同源）
+export func ui_events(string typ): Array[string] { return sui.ui_events(typ) }
+// 带颜色的气泡（LSP hover 用）：spans[i] 与 text 的第 i 行一一对应
+export func tipReportSpans(string owner, string text, Array[Array[TipSpan]] spans, float ax, float ay) {
+    tip.tipReportSpans(owner, text, spans, ax, ay)
+}
+// ★ 2026-12-08：立即显示的气泡（LenoIDE 输入参数提示用，详见 sdl_tooltip.tipReportSpansNow）
+export func tipReportSpansNow(string owner, string text, Array[Array[TipSpan]] spans, float ax, float ay) {
+    tip.tipReportSpansNow(owner, text, spans, ax, ay)
+}
+export func mouseLeftDown(): bool        { return core.mouseLeftDown() }
+export func getGlobalMouseState(): int   { return core.getGlobalMouseState() }
+
+// ==================== 显示器 / 屏幕可用区（★ 2026-11-16）====================
+// 场景：桌面歌词 / 悬浮挂件 / 贴边面板要"居中贴任务栏上方"，而且**多屏**时要落在对的那块屏上。
+//   · `getDisplayUsableAt(x, y)`：先查这个点在哪块显示器（副屏坐标可能是负的 ✓），再拿它的可用区
+//   · 可用区 = **扣掉任务栏**之后的矩形（任务栏在上/下/左/右都算对 ✓）
+//   · 取不到（dummy 驱动 / 显示器刚拔）⇒ w、h 返回 0 ⇒ 调用方**自己兜底**，别硬算 ✓
+//   ⚠ 全走 SDL（SDL_GetDisplayForPoint / SDL_GetDisplayUsableBounds），没有 Win32 依赖 ⇒ 跨平台 ✓
+//   ⚠ 这里同样"先解构再 return"：直接转发在老版 leno.exe 上会报假的"类型不匹配"
+//     （2026-11-16 已在语言侧修好，详见 sdl_core.leno 里那段说明）⇒ 保留显式解构以兼容旧 VM ✓
+export func getDisplayUsableAt(int x, int y): [int, int, int, int] {
+    var[int, int, int, int](ux, uy, uw, uh) = core.displayUsableAt(x, y)
+    return ux, uy, uw, uh
+}
+export func getDisplayUsable(int displayId): [int, int, int, int] {
+    var[int, int, int, int](ux, uy, uw, uh) = core.displayUsable(displayId)
+    return ux, uy, uw, uh
+}
+export func showCursor(): bool           { return core.showCursor() }
+export func hideCursor(): bool           { return core.hideCursor() }
+export func cursorVisible(): bool        { return core.cursorVisible() }
+export func warpMouse(Ptr[u8] w, float x, float y): bool { return core.warpMouse(w, x, y) }
+
+export func setSystemCursor(int kind): Ptr[u8] { return core.setSystemCursor(kind) }
+export func showMessageBox(string title, string msg, int flags = 0) { core.showMessageBox(title, msg, flags) }
+
+// 弹层捕获区（框架自带机制 ✓ —— 库内 Menu / ComboBox 就是靠它"不穿透"的 ✓）
+//   · 语义：登记一个矩形 ⇒ **所有标准控件**在 `process` 开头都会
+//     `if core.inPopupCapture(mx,my) { return }`（table/button/slider/label/listbox … 见各 sdl_*.leno ✓）
+//     ⇒ 展开浮层时，下面那些控件不会再跟着响应（不会"穿透"✓）
+//   · ⚠ 必须**在渲染期登记**：框架每帧渲染前会 `clearPopupCapture()`（sdl_window.leno:1611 ✓）
+//     ⇒ 展开浮层的控件要在自己的 render / canvas.on_draw 里**每帧**登记一次 ✓
+//       （事件处理在 render 之前 ⇒ 用的是**上一帧**登记的区，跨帧持久 ✓ 见 sdl_core.leno:636 的设计说明 ✓）
+//   · ★ 2026-12-08：**同窗口可叠加多块**（下拉 + 菜单 + 右键菜单可能同时开），
+//     且库内弹层（ComboBox / MenuBar）改由统一弹层栈 `sdl_layer.draw_layers` 自动登记
+//     （它们实现 `layer_rect()`）⇒ 控件自己不用再手写 setPopupCapture ✓
+//   · ✅ 捕获区**按窗口隔离**（2026-10-07 修 ✓）：判定只看"当前上下文窗口"那几块
+//     ⇒ A 窗口开着浮层，不会把 B 窗口里同一个屏幕矩形也挡住 ✓
+//     （上下文由窗口主循环在派发/渲染前后设好 ✓；下面的两个 setter 是给自检/框架用的 ✓）
+//   · 应用在事件回调里**直投**给浮层控件（如 `lb.process(ev)`）时没有上下文 ⇒ 落到"无窗口"槽
+//     ⇒ `inPopupCapture` 返回 false ⇒ 直投能正常生效 ✓（这正是自定义浮层要的 ✓）
+export func setPopupCapture(float x, float y, float w, float h) { core.setPopupCapture(x, y, w, h) }
+export func clearPopupCapture() { core.clearPopupCapture() }
+export func inPopupCapture(float mx, float my): bool { return core.inPopupCapture(mx, my) }
+// 派发/渲染上下文（框架内部用；自检也用它来模拟"某个窗口"的判定 ✓）
+export func setDispatchWindow(int wid) { core.setDispatchWindow(wid) }
+export func clearDispatchWindow() { core.clearDispatchWindow() }
+// 当前"派发/渲染上下文窗口"（-1 = 不在窗口上下文里）。
+//   ★ 2026-11-17：`markFrameRedraw()` 的归属就是看它 —— 有上下文 ⇒ 只脏那个窗口。
+//     自测/诊断可用（断言"定时器回调里应当 -1 ⇒ 退回全局重绘" ✓）
+export func dispatchWid(): int { return core.dispatchWid() }
+
+export func markFrameRedraw() { core.markFrameRedraw() }
+export func requestRedraw()   { core.requestRedraw() }
+// ★ 2026-11-17（F4）：**只脏一个窗口**。浮窗/桌宠这类独立小窗用它，主窗口不再被拖着重绘
+//   （实测：Aria 桌面歌词 20fps 时主窗口跟着全量重绘，CPU 3% → 10%）。
+//   wid 取自 `win.getID()`；`Window.redraw()` 是同一件事的便捷写法 ✓
+export func requestRedrawWindow(int wid) { core.requestRedrawWindow(wid) }
+// 取出并清除"待重绘"标志（自检/诊断用：可断言"这一帧跑完后是否还欠一帧" ✓）
+// 场景：动画控件必须在"动画未结束时"每帧再请求一帧，否则事件循环会挂起 ✗（见 sdl_scrollview.leno ✓）
+export func consumeRedrawRequest(): bool { return core.consumeRedrawRequest() }
+
+// 请求主循环退出（销毁所有窗口并返回；托盘回调/定时器等非 onEvent 上下文用 ✓）
+export func requestExit() { wnd.requestExit() }
+
+
+export func getClipboardText(): string   { return core.getClipboardText() }
+export func setClipboardText(string t): bool { return core.setClipboardText(t) }
+
+export func getPerfCounter(): int    { return core.getPerfCounter() }
+export func getPerfFrequency(): int  { return core.getPerfFrequency() }
+export func getTicksNS(): int        { return core.getTicksNS() }
+export func hasClipboardText(): bool { return core.hasClipboardText() }
+
+
+
+// ==================== 重新导出工厂函数 ====================
+
+// createWindow：opts 见 sdl_window.init；★ 另收 `icon`（PNG 路径）——
+//   Windows 的窗口图标由 exe 的 PE 资源自动带出，Linux/macOS **没有**这个机制 ⇒
+//   要让窗口/任务栏显示图标，必须显式调一次 SDL_SetWindowIcon。这里就地做了 ✓
+//   用法：createWindow({title:"…", w:…, h:…, icon: dirs.join(dirs.res_dir(), "images/app.png")})
+//   （路径要用 res_dir()：单文件打包后资源解包到缓存目录，script_dir() 取不到 ✓）
+// ★ 2026-10-31：键表即原 `wnd.Window.init()` 里那句内联白名单（实现读完这 7 个键就不再看了）
+@optkeys(["title:string", "w:num", "h:num", "flags:int", "resizable:bool", "aa:float", "icon"])
+// ★ 2026-11-21：虚拟子窗口（不建 OS 窗口，画进离屏纹理，由主窗口合成）。
+//   用途：Android 这类"一个 Activity 只有一个顶层窗口"的平台；桌面上也可显式用来做内嵌弹层。
+//   要求：主窗口**已经** registerOnly/run（要借它的 Renderer 与合成位置）。
+@optkeys(["title:string", "w:num", "h:num"])
+export func createVirtualWindow(Dict opts): Window { return wnd.createVirtualWindow(opts) }
+
+// 该窗口 ID 是否是虚拟子窗口（虚拟窗口没有 OS 窗口句柄，`getID()` 是框架发的合成 ID ✓）
+export func isVirtual(int wid): bool { return wnd.isVirtual(wid) }
+
+// ★ 2026-11-21：**强制密度**（0 = 按平台自动判断）。
+//   正常应用**不要调用**：Android 上框架会自动从显示器取值（`SDL_GetWindowDisplayScale`，
+//   典型 2.75），桌面恒 1.0（桌面 SDL 已给逻辑尺寸，再除会缩小界面 ✗）。
+//   只有测试/调试需要"在桌面上跑 Android 的坐标换算路径"时才设它 ✓
+export func setDensityOverride(float v) { wnd.setDensityOverride(v) }
+export func getDensityOverride(): float { return wnd.getDensityOverride() }
+
+export func createWindow(Dict opts): Window    {
+    var win = wnd.createWindow(opts)
+    string iconPath = opts.get("icon", "")
+    if win.ok and iconPath != "" {
+        var iconSurface = img.load(iconPath)
+        if iconSurface != null { win.setIcon(iconSurface) }
+    }
+    return win
+}
+export func setRoot(Window win, Widget root)   { win.setRoot(root) }
+export func setRootAt(Window win, Widget root, float ox, float oy) { win.setRootAt(root, ox, oy) }
+export func pushModal(int w)                   { wnd.pushModal(w) }
+export func popModalIfTop(int w)               { wnd.popModalIfTop(w) }
+// 布局调试：打印任意控件子树的布局（尺寸 + flex 参数 + 剩余空间诊断 ✓）；窗口用 win.dumpLayout() ✓
+export func dumpLayout(Widget c)               { wnd.dumpLayout(c) }
+export func setModalWid(int w)                 { wnd.setModalWid(w) }
+export func getModalWid(): int                 { return wnd.getModalWid() }
+export func createRenderer(Ptr[u8] w): Renderer     { return r.createRenderer(w) }
+
+// 批处理统计（转发自 sdl_renderer 模块级全局函数）
+export func getBatchFillSubmits(): int { return r.getBatchFillSubmits() }
+export func getBatchFillBatched(): int { return r.getBatchFillBatched() }
+export func getBatchOutSubmits(): int { return r.getBatchOutSubmits() }
+export func getBatchOutBatched(): int { return r.getBatchOutBatched() }
+export func getBatchLineSubmits(): int { return r.getBatchLineSubmits() }
+export func getBatchLineBatched(): int { return r.getBatchLineBatched() }
+// ★ 2026-12-11：文字/图片批（tex）的提交次数也要能读 —— 滚动卡顿定位时
+//   "每帧多少个 draw call"是关键指标（Aria 发现页实测 ~140 次/帧 ✗）
+export func getBatchTexSubmits(): int { return r.getBatchTexSubmits() }
+export func getBatchTexBatched(): int { return r.getBatchTexBatched() }
+
+// 调试：暴露行批处理缓冲（供坐标级回归测试读回 float 比对，验证后可删除）
+export func _dbgLinePtr(Renderer r): Ptr[f32] { return r._dbgLinePtr(r) }
+export func _dbgLineCount(Renderer r): int { return r._dbgLineCount(r) }
+// 调试：文字批处理的索引缓冲（回归"每矩形 4k,4k+1,4k+2,4k,4k+2,4k+3"这个模式）
+export func _dbgTexIdxPtr(): Ptr[u8] { return r._dbgTexIdxPtr() }
+export func _dbgTexIdxCount(): int { return r._dbgTexIdxCount() }
+export func createEvent(): Event                { return evt.createEvent() }
+export func createFont(string p, float s): Font { return fnt.createFont(p, s) }
+export func createFontAuto(float s): Font    { return fnt.createFontAuto(s) }
+// 引用计数版字体获取/释放：acquire 时 +1，release 时 -1，归零才真正关闭并从池摘除，
+// 避免共享字体被任一持有方直接 close 误关。控件内部统一使用此组 API。
+export func acquireFont(string p, float s): Font    { return fnt.acquireFont(p, s) }
+export func acquireFontAuto(float s): Font         { return fnt.acquireFontAuto(s) }
+export func releaseFont(Font f)                     { fnt.releaseFont(f) }
+// ★ 2026-12-02：全局 UI 字号缩放（0.8–1.2；控件按各自 font_size 请求，这里统一乘系数）
+export func setUIFontScale(float s)                 { fnt.set_ui_font_scale(s) }
+// ★ 2026-12-07：当前系统字体缩放（Windows 显示 DPI × 辅助功能文本大小，1.0 = 100%）
+//   应用可以用它在界面上说明/计算，例如设置页显示"已跟随系统 150%"
+export func getSystemFontScale(): float             { return fnt.get_system_font_scale() }
+export func refreshSystemFontScale()                { fnt.refresh_system_font_scale() }
+// 按 face index 加载 ttc 里的第 n 个字面（0 = 第一个）
+// 全局 UI 字体覆盖：应用可换成雅黑 Light / 等线 / 自带 ttf ✓
+export func setUiFont(string p) { fnt.setUiFont(p) }
+export func uiFontPath(): string { return fnt.uiFontPath() }
+export func defaultCjkFont(): string { return fnt.defaultCjkFont() }
+export func defaultCjkFontLight(): string { return fnt.defaultCjkFontLight() }
+
+export func createTextTexture(Ptr[u8] ren, Font f, string t, int r, int g, int b): TextTexture {
+    return fnt.createTextTexture(ren, f, t, r, g, b)
+}
+
+export func createTextTextureWrapped(Ptr[u8] ren, Font f, string t, int r, int g, int b, int wrapW): TextTexture {
+    return fnt.createTextTextureWrapped(ren, f, t, r, g, b, wrapW)
+}
+
+export func createGlyphTexture(Ptr[u8] ren, Font f, int glyph, int r, int g, int b): TextTexture {
+    return fnt.createGlyphTexture(ren, f, glyph, r, g, b)
+}
+
+export func createTextTextureSolid(Ptr[u8] ren, Font f, string t, int r, int g, int b): TextTexture {
+    return fnt.createTextTextureSolid(ren, f, t, r, g, b)
+}
+
+export func createTextTextureShaded(Ptr[u8] ren, Font f, string t, int fr, int fg, int fb, int br, int bg, int bb): TextTexture {
+    return fnt.createTextTextureShaded(ren, f, t, fr, fg, fb, br, bg, bb)
+}
+
+// ==================== TTF ====================
+
+export func ttfInit(): bool  { return fnt.ttfInit() }
+export func ttfQuit()        { fnt.ttfQuit() }
+export func ttfLib(): sdl3_ttf { return fnt.ttfLib() }
+
+export const STYLE_NORMAL        = fnt.STYLE_NORMAL
+export const STYLE_BOLD          = fnt.STYLE_BOLD
+export const STYLE_ITALIC        = fnt.STYLE_ITALIC
+export const STYLE_UNDERLINE     = fnt.STYLE_UNDERLINE
+export const STYLE_STRIKETHROUGH = fnt.STYLE_STRIKETHROUGH
+
+export const HINTING_NORMAL = fnt.HINTING_NORMAL
+export const HINTING_LIGHT  = fnt.HINTING_LIGHT
+export const HINTING_MONO   = fnt.HINTING_MONO
+export const HINTING_NONE   = fnt.HINTING_NONE
+
+export const WRAP_ALIGN_LEFT   = fnt.WRAP_ALIGN_LEFT
+export const WRAP_ALIGN_CENTER = fnt.WRAP_ALIGN_CENTER
+export const WRAP_ALIGN_RIGHT  = fnt.WRAP_ALIGN_RIGHT
+
+// ==================== 帧动画（GIF / APNG / WebP，2026-10-21）====================
+//   返回 Anim：`a.tick(dt)` / `a.drawTo(ren, x, y, w, h)` / `a.destroySelf()`
+//   静态图也能加载（1 帧）；无显示器/解码失败 ⇒ `a.ok == false`（不抛）
+export func loadAnim(Ptr[u8] renderer, string path, bool loop = true): Anim {
+    return anim.load(renderer, path, loop)
+}
+
+// 空动画（手工组装帧用：`var a = SDL3.newAnim()` 后自己填 frames/delays）
+export func newAnim(): Anim { return new Anim() }
+
+// PNG 序列动画（webm/gif 放不了时的通用替代：抽帧后用这个播）
+export func loadFramesAnim(Ptr[u8] renderer, Array[string] paths, int delayMs): Anim {
+    return anim.loadFrames(renderer, paths, delayMs)
+}
+
+// ==================== Image ====================
+
+export func loadImage(string path): Ptr[u8]                  { return img.load(path)}
+export func loadImageTexture(Ptr[u8] ren, string path): Ptr[u8]  { return img.loadTexture(ren, path) }
+// 像素直传（LenoImage 的 BGRA px → 纹理）；loadImageTexture 现在也走这条
+export func textureFromPixels(Ptr[u8] ren, int w, int h, Array[int] px): Ptr[u8] {
+    return img.textureFromPixels(ren, w, h, px)
+}
+// 改**已加载纹理**的缩放模式（2026-10-12 补 ✓）：loadImageTexture 一律设 LINEAR（圆/文字更顺 ✓），
+// 但**像素画**必须 NEAREST —— 否则精灵图四周"A=0 但带颜色"的像素会被双线性插值掺进来，
+// 放大后就是一圈白/脏边"描边"（《超级玛丽》的白边 ✓）。用法与理由见 sdl_image.leno ✓
+// 形参是 `int`（同框架既有 FFI 风格 ✓）；传 `ScaleMode.NEAREST` 照旧 ✓（枚举↔C 整型的静态检查问题已修 ✓）
+export func setTextureScaleMode(Ptr[u8] tex, int mode)   { img.setTextureScaleMode(tex, mode) }
+export func saveImagePNG(Ptr[u8] surface, string path): bool           { return img.savePNG(surface, path) }
+export func saveImageJPG(Ptr[u8] surface, string path, int q = 90): bool    { return img.saveJPG(surface, path, q) }
+export func saveImageBMP(Ptr[u8] surface, string path): bool           { return img.saveBMP(surface, path) }
+export func saveImageWEBP(Ptr[u8] surface, string path, float q = 80.0): bool { return img.saveWEBP(surface, path, _int(q)) }
+export func imageVersion(): int { return img.version() }
+
+// 从原始像素创建 surface（配合截屏使用）
+sdl3 _sdlLib = core.lib()
+
+export func createSurfaceFromRaw(int w, int h, int fmt, Ptr[u8] pixels, int pitch): Ptr[u8] {
+    return _sdlLib.SDL_CreateSurfaceFrom(w, h, fmt, pixels, pitch)
+}
+export func destroySurface(Ptr[u8] surface) { _sdlLib.SDL_DestroySurface(surface) }
+// 由 surface 创建纹理（配合逐像素直写渲染：自己写 pixels 缓冲 -> CreateSurfaceFrom -> 这里上传）
+export func createTextureFromSurface(Ptr[u8] renderer, Ptr[u8] surface): Ptr[u8] {
+    return _sdlLib.SDL_CreateTextureFromSurface(renderer, surface)
+}
+// 销毁纹理（配合逐像素直写渲染：createTextureFromSurface 用完即销毁）
+export func destroyTexture(Ptr[u8] texture) { _sdlLib.SDL_DestroyTexture(texture) }
+
+// ==================== 桌面截屏（★ 2026-10-01 新增，跨平台）====================
+// ★ Windows 请用 `LenoWin32` 的 `Win32.captureScreen()`（GDI，已实测 ✓）；
+//   本函数负责**非 Windows**：借 grim / gnome-screenshot / spectacle / scrot / import
+//   产出 PNG，再用 SDL_image 解码成像素 ✓
+//   应用侧按本仓既有惯例分支即可：
+//     var shot = if Sys.isWindows() then Win32.captureScreen() else SDL3.captureScreen()
+// 返回 `{w,h,fmt,pitch,pixels}`（与 Win32.captureScreen **同形** ✓，pixels 需调用方 ffi.free ✓）
+export func captureScreen(): Dict { return cap.captureScreen() }
+// PNG 文件 → 像素（导出以便单测；也方便"先存盘再解码"的用法 ✓）
+export func pngFileToPixels(string path): Dict { return cap.pngFileToPixels(path) }
+
+// ==================== 系统文件对话框（2026-11-27 转发）====================
+// 为什么补这一层：`sdl_filedialog.leno` 一直是完整的（SDL3 的原生对话框 + 回调），
+// 但 **SDL3 入口没转发** ⇒ 应用层写不出来（模块内的相对路径 `import "sdl_filedialog"`
+// 在外部解析不到）。实测：LenoSDL3 自己的示例能跑、外部应用 `import "SDL3"` 后无入口。
+// 回调签名与 sdl_filedialog 一致：func(Array[string] paths, int filter)，取消时 paths 为空。
+export func showOpenFileDialog(Window win, any onResult, Dict opts)   { fdlg.showOpenFileDialog(win, onResult, opts) }
+export func showSaveFileDialog(Window win, any onResult, Dict opts)   { fdlg.showSaveFileDialog(win, onResult, opts) }
+export func showOpenFolderDialog(Window win, any onResult, Dict opts) { fdlg.showOpenFolderDialog(win, onResult, opts) }
+export func isDialogActive(): bool { return fdlg.isActive() }
+
+// ==================== 主题 ====================
+
+export func getTheme(): Theme           { return thm.getTheme() }
+export func setTheme(Theme t)           { thm.setTheme(t) }
+export func darkTheme(): Theme           { return thm.darkTheme() }
+export func lightTheme(): Theme          { return thm.lightTheme() }
+export func midnightTheme(): Theme       { return thm.midnightTheme() }
+
+// ==================== 颜色工具函数 ====================
+export func brighten(Color c, int delta): Color  { return thm.brighten(c, delta) }
+export func darken(Color c, int delta): Color    { return thm.darken(c, delta) }
+export func withAlpha(Color c, int a): Color     { return thm.withAlpha(c, a) }
+// 高亮渐变（底色 → 高亮色，t=0..1）：底色透明时走 alpha 淡入，不会先混成黑色（2026-11-27）
+export func mixhl(Color base, Color hl, float t): Color { return thm.mixhl(base, hl, t) }
+export func packColor(int r, int g, int b, int a = 255): Color { return thm.packColor(r, g, b, a) }
+export func colorR(Color c): int               { return thm.colorR(c) }
+export func colorG(Color c): int               { return thm.colorG(c) }
+export func colorB(Color c): int               { return thm.colorB(c) }
+export func colorA(Color c): int               { return thm.colorA(c) }

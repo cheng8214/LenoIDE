@@ -1,0 +1,191 @@
+// HTTP.leno -- LenoHTTP entry point（纯 Leno，零原生依赖）
+//
+// 用法（阻塞式服务）：
+//   import "HTTP" as http
+//
+//   var app = http.newApp()
+//   http.get(app, "/", func(Dict req): Dict { return http.text("hello") })
+//   http.get(app, "/echo", func(Dict req): Dict {
+//       return http.json({"q": req["query"]["q"]})
+//   })
+//   http.static(app, "/assets", "D:/www")
+//   http.serve(app, "0.0.0.0", 8080)
+//
+// 请求 Dict：{method, target, path, query, headers, body, form, version, keepAlive, remote}
+// 响应 Dict：{status, body, contentType, headers}（handler 也可以直接返回 string）
+//
+// 边界：
+//   · Socket 不能跨线程 ⇒ 要么单线程 `serve`，要么 `serveWorkers` 线程池（每线程一个 app）
+//   · 不做 WebSocket / HTTP/2 / TLS（TLS 交给反代）
+//   · 请求体上限 8MB（含 chunked 解码后）、请求头上限 64KB、单连接最多 100 个请求
+//   · 支持 chunked 请求体、multipart 上传、Range/断点续传、gzip 响应、HEAD（只发头）、
+//     OPTIONS（204 + Allow）、`Expect: 100-continue`、Date 头（★ 2026-11-06）
+//   · 静态文件 256KB 以下整读，以上分块发（不整进内存）
+import "http_app.leno" as a
+import "http_server.leno" as srv
+import "http_parse.leno" as parse
+// 结构化层（2026-11-10）：`func(Req): Res` handler + Route 表，见 http_typed.leno 顶部
+import "http_typed.leno" as typed
+use typed.(Req, Res, Route)
+
+// ==================== 应用与路由 ====================
+export func newApp(): Dict { return a.new_app() }
+// 第 4 参 opts = 声明式元数据（目前支持 `{auth: true}`），见下方「鉴权 / 中间件」
+export func get(Dict app, string path, any handler, any opts = null): void { a.get(app, path, handler, opts) }
+export func post(Dict app, string path, any handler, any opts = null): void { a.post(app, path, handler, opts) }
+export func put(Dict app, string path, any handler, any opts = null): void { a.put(app, path, handler, opts) }
+export func del(Dict app, string path, any handler, any opts = null): void { a.del(app, path, handler, opts) }
+export func route(Dict app, string method, string path, any handler, any opts = null): void {
+    a.route(app, method, path, handler, opts)
+}
+
+// 集中式路由表（2026-10-20）：一次注册一批，除 method/path/handler 外的键都是元数据
+//   http.routes(app, [
+//       {method: "GET",  path: "/api/search", handler: search, auth: true},
+//       {method: "POST", path: "/api/login",  handler: login},
+//   ])   → 返回成功注册的条数
+export func routes(Dict app, Array table): int { return a.routes(app, table) }
+export func static(Dict app, string prefix, string dir): void { a.static(app, prefix, dir) }
+export func stop(Dict app): void { a.stop(app) }
+
+// ==================== 结构化路由（2026-11-10，P2）====================
+// 与上面的 Dict 写法**并存**：两条路最后都进同一张路由表，可以按接口一个个迁。
+//   http.mount(app, [
+//       new Route(method: "GET", path: "/ping", handler: func(Req r): Res {
+//           return http.resText("pong")
+//       }),
+//   ])
+export func mount(Dict app, Array[Route] routes): int { return typed.mount(app, routes) }
+export func mountOne(Dict app, Route rt): bool { return typed.mountOne(app, rt) }
+
+// 边界转换（也供自测直接调用：不启服务器就能验 Req/Res 的映射）
+export func reqFromDict(Dict d): Req { return typed.reqFromDict(d) }
+export func resToDict(Res r): Dict { return typed.resToDict(r) }
+
+// 响应助手（内容类型沿用 http.text/html/json 的那套定义，不重复维护）
+export func resText(string s): Res { return typed.resText(s) }
+export func resHtml(string s): Res { return typed.resHtml(s) }
+export func resJson(any v): Res { return typed.resJson(v) }
+export func resStatus(int code, string s): Res { return typed.resStatus(code, s) }
+export func resJsonStatus(int code, any v): Res { return typed.resJsonStatus(code, v) }
+export func resEmpty(int code): Res { return typed.resEmpty(code) }
+export func resRedirect(string url): Res { return typed.resRedirect(url) }
+
+// ==================== 鉴权 / 中间件（2026-10-20）====================
+// 声明式：路由注册第 4 参 `{auth: true}` 表示需要鉴权（等价 C# 的 [Authorize]）
+//   http.auth(app, func(Dict req): string { ... })   注册唯一的检查器（返回用户名 / ""）
+//   http.get(app, "/api/x", h, {auth: true})         该路由需要登录
+//   handler 里 `req["user"] as string` 拿用户名
+export func auth(Dict app, any fn): void { a.auth(app, fn) }
+
+// 管道式：全局中间件，fn(req) 返回 null = 放行，返回响应 Dict = 短路
+//   适合访问日志 / 耗时 / 维护模式；鉴权请用 {auth: true}
+//   ⚠ 不叫 `use`（保留字），对外名字是 `before`
+export func before(Dict app, any fn): void { a.before(app, fn) }
+
+// 后置钩子（★ 2026-11-06）：fn(req, res) → res，可以统一改响应头
+//   `before` 只能短路，加不了"最终响应"的头 ⇒ CORS / 安全头 / 请求 id 用这个
+export func after(Dict app, any fn): void { a.after(app, fn) }
+
+// 一键 CORS（★ 2026-11-06）：`http.cors(app, "*")` 或具体源
+//   预检 OPTIONS ⇒ 204 + Access-Control-Allow-*；普通响应 ⇒ after 补 Allow-Origin
+export func cors(Dict app, string origins): void { a.cors(app, origins) }
+
+// 带状态码的 JSON（http.json 固定 200）
+export func jsonStatus(int code, any obj): Dict { return a.json_status(code, obj) }
+
+// 流式响应（★ 2026-11-06）：chunked，边算边发，不预先知道长度
+//   producer = func(): string：每调一次返回一段正文，返回 `""` 表示结束
+//   `http.stream("text/plain", producer)` / `http.sse(producer)`（Content-Type 固定）
+//   ⚠ 会一直占着 worker 线程，producer 里必须有自己的结束条件
+export func stream(string ctype, any producer): Dict { return a.stream(ctype, producer) }
+export func sse(any producer): Dict { return a.sse(producer) }
+
+// ==================== 响应助手 ====================
+export func text(string s): Dict { return a.text(s) }
+export func html(string s): Dict { return a.html(s) }
+export func json(any obj): Dict { return a.json(obj) }
+export func bytes(string s, string ctype): Dict { return a.bytes(s, ctype) }
+export func status(int code, string body): Dict { return a.status(code, body) }
+export func redirect(string url, int code = 302): Dict { return a.redirect(url, code) }
+export func notFound(): Dict { return a.not_found() }
+
+// ==================== HTML 转义 / 模板（2026-10-18）====================
+// `{{name}}` 转义输出（默认安全）、`{{{name}}}` 原样输出；缺键给空串
+export func esc(string s): string { return a.esc(s) }
+export func render(string tpl, Dict vars): string { return a.render(tpl, vars) }
+export func htmlTemplate(string tpl, Dict vars): Dict { return a.html_template(tpl, vars) }
+
+// ==================== 请求取值助手（2026-10-20）====================
+// 以前取一个参数要四行（`req["query"] as Dict` + has + get + as string），现在一行：
+//   var name = http.query(req, "name", "默认")
+// 缺键 / 空串 ⇒ 默认值
+export func query(Dict req, string name, string def = ""): string { return a.query(req, name, def) }
+export func formValue(Dict req, string name, string def = ""): string { return a.form(req, name, def) }
+export func header(Dict req, string name, string def = ""): string { return a.header(req, name, def) }
+
+// 路径参数（`/api/playlist/:id`）与"转整数"口径（★ 2026-11-06）
+//   `http.param(req, "id", "0")`      —— 取 `:id`，缺键给默认值
+//   `http.intParam(req, "id", 0)`     —— 再转整数；**非数字给默认值，绝不抛异常**
+//   `http.queryInt(req, "limit", 20)` —— 查询串同理
+//   以前 handler 手写 `_int(...)`，扫到一个 `/api/x/abc` 就把栈刷爆（500）
+export func param(Dict req, string name, string def = ""): string { return a.param(req, name, def) }
+export func intParam(Dict req, string name, int def = 0): int { return a.int_param(req, name, def) }
+export func queryInt(Dict req, string name, int def = 0): int { return a.query_int(req, name, def) }
+
+// 上传的文件（multipart/form-data）：file(req,"avatar") => {name, filename, contentType, body}；
+//   没有这个字段 ⇒ 空 Dict（`f.len() == 0`）。所有文件用 files(req) 取。
+//   ⚠ body 是**原始字节**，落盘直接 `files.write(path, f["body"] as string)` ✓
+export func file(Dict req, string name): Dict { return a.file(req, name) }
+export func files(Dict req): Array[Dict] { return a.files(req) }
+
+// ==================== 视图文件（2026-10-20）====================
+//   http.views(app, "views")            —— 指定目录
+//   http.view(app, "hello", {x: 1})     —— 渲染 views/hello.html，自动套 views/layout.html
+//   layout.html 里用 `{{{body}}}` 插入页面内容
+export func views(Dict app, string dir): void { a.views(app, dir) }
+export func view(Dict app, string name, Dict vars): Dict { return a.view(app, name, vars) }
+
+// ==================== Cookie（2026-10-20）====================
+// `cookie(req, "sid", "")` 读；`setCookie(res, "sid", tok, "/", 0)` 写（0 = 会话 cookie）
+export func cookie(Dict req, string name, string def = ""): string { return a.cookie(req, name, def) }
+// RFC 3986 percent-encoding；文件名 filename*=、查询参数和跳转地址都可复用。
+export func urlEncode(string s, bool plusAsSpace = false): string { return parse.url_encode(s, plusAsSpace) }
+export func setCookie(Dict res, string name, string value, string path = "/", int maxAge = 0): Dict {
+    return a.set_cookie(res, name, value, path, maxAge)
+}
+// 新代码尤其 HTTPS 会话 cookie 用这个：默认 Secure + HttpOnly + SameSite=Lax。
+// 旧 setCookie 的输出保持不变（不自动加 Secure），避免破坏既有 HTTP 本地部署。
+export func setCookieOpts(Dict res, string name, string value, string path = "/", int maxAge = 0,
+                          bool secure = true, bool httpOnly = true,
+                          string sameSite = "Lax"): Dict {
+    return a.set_cookie_opts(res, name, value, path, maxAge, secure, httpOnly, sameSite)
+}
+export func clearCookie(Dict res, string name): Dict { return a.clear_cookie(res, name) }
+
+// ==================== 服务 ====================
+// {ok, sock, host, port, err} —— 端口传 0 由系统分配（测试/临时服务常用）
+export func listen(string host, int port): Dict { return srv.listen(host, port) }
+
+// 等一个连接并处理（含 keep-alive）；timeout_ms 默认 5s
+export func acceptOne(Dict server, Dict app, int timeout_ms = 5000): Dict {
+    return srv.accept_one(server, app, timeout_ms)
+}
+
+// 在已有监听器上跑主循环（listen 之后用；避免 serve 再 bind 一次）
+export func run(Dict server, Dict app): Dict { return srv.run(server, app) }
+
+// 阻塞式主循环，直到 http.stop(app)
+export func serve(Dict app, string host, int port): Dict { return srv.serve(app, host, port) }
+
+// 便捷：只给端口（监听 127.0.0.1 之外的所有网卡用 "0.0.0.0"）
+export func serveOn(Dict app, int port): Dict { return srv.serve(app, "0.0.0.0", port) }
+
+// ==================== 线程池（多线程并发）====================
+// entry 必须形如 `func worker(int idx, Channel conns)`，且是**具名模块函数**；
+// 里面要自己 buildApp()（handler 闭包不能跨线程传），再调 http.workerLoop(app, conns)。
+export func serveWorkers(Dict app, string host, int port, int workers, any entry,
+                         int queue = 0, int maxConns = 0): Dict {
+    return srv.serve_workers(app, host, port, workers, entry, queue, maxConns)
+}
+export func workerLoop(Dict app, Channel conns): int { return srv.worker_loop(app, conns) }

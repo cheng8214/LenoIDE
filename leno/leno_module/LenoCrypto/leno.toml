@@ -1,0 +1,18 @@
+[package]
+name = "LenoCrypto"
+version = "1.5.0"
+description = "Leno 通用加密库（CSPRNG / SHA-1 / SHA-256 / SHA-512 / MD5 / HMAC-SHA1/256/512 / PBKDF2 / HKDF / ChaCha20 / Poly1305 / ChaCha20-Poly1305 / TEA / XTEA / XXTEA / RC4 / RC5 / Speck / Vigenère / RSA / AES-128 与 AES-256 含 CBC+PKCS7+GCM/AEAD），纯 Leno 实现"
+authors = ""
+license = "Apache-2.0"
+
+[modules]
+root = "lib"
+
+# 原生加速库（**必需**：算法全部在 native 侧，模块只剩门面；缺失时调用会明确报错）
+#   · 源码：独立仓库 LenoMoudleSrc 的 LenoCrypto/src/crypto_native.c（不依赖 OpenSSL/BCrypt）
+#   · Windows：src/build_dll.bat 产出 lib/win/crypto_native.dll
+#   · Linux  ：gcc -shared -O2 -Wall -Wextra -fPIC -o lib/linux/crypto_native.so crypto_native.c
+#   · 两个平台都随包分发 ⇒ 两个键都要列（列了而文件不存在 ⇒ 打包报错）
+[native-libs.crypto_native]
+win   = "lib/win/crypto_native.dll"
+linux = "lib/linux/crypto_native.so"

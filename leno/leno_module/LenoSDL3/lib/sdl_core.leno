@@ -1,0 +1,1221 @@
+// sdl_core.leno — SDL3 核心绑定（cstruct/clib/常量/DLL）
+import ffi
+import dirs
+import files
+
+// ==================== cstruct ====================
+
+export cstruct SDL_FRect {
+    f32 x; f32 y; f32 w; f32 h
+}
+
+export cstruct SDL_Rect {
+    i32 x; i32 y; i32 w; i32 h
+}
+
+export cstruct SDL_FPoint {
+    f32 x; f32 y
+}
+
+export cstruct SDL_Point {
+    i32 x; i32 y
+}
+
+// ★ 2026-11-21：单个 f32 的 cstruct 出参容器（SDL 的 scale/density 类 API 要一个 float*）
+export cstruct SDL_F32Box {
+    f32 v
+}
+
+// ★ 2026-11-21：显示器当前模式。**只有 `pixel_density` 这一项是我们要的** ——
+//   它是 SDL3 里唯一在 Android 上真能拿到屏幕密度的字段（2.625、2.75…）。
+//   为什么不用 `SDL_GetWindowDisplayScale`：实测 AVD（720x1280 / 420dpi）上它返回 **1.0** ✗
+//   （Android 后端没实现），照它算密度等于没做适配 —— 这个坑是模拟器上实测抓到的。
+export cstruct SDL_DisplayMode {
+    u32 displayID
+    u32 format
+    i32 w
+    i32 h
+    f32 pixel_density   // ★ 偏移 16：物理像素 / 逻辑像素（Android 上 = densityDpi/160）
+    f32 refresh_rate
+    i32 refresh_rate_numerator
+    i32 refresh_rate_denominator
+    Ptr[u8] internal
+}
+
+// ==================== 各事件类型 cstruct（替换手动偏移读取） ====================
+
+export cstruct SDL_KeyboardEvent {
+    u32 type         // 0
+    u32 reserved     // 4
+    u64 timestamp    // 8
+    u32 windowID     // 16
+    u32 which        // 20
+    u32 scancode     // 24
+    i32 key          // 28
+    u16 mod          // 32
+    u16 raw_code     // 34
+    u8  down         // 36
+    u8  repeat       // 37
+}
+
+export cstruct SDL_MouseButtonEvent {
+    u32 type         // 0
+    u32 reserved     // 4
+    u64 timestamp    // 8
+    u32 windowID     // 16
+    u32 which        // 20
+    u8  button       // 24
+    u8  down         // 25
+    u8  clicks       // 26
+    u8  _pad         // 27
+    f32 x            // 28
+    f32 y            // 32
+}
+
+export cstruct SDL_MouseMotionEvent {
+    u32 type         // 0
+    u32 reserved     // 4
+    u64 timestamp    // 8
+    u32 windowID     // 16
+    u32 which        // 20
+    u32 state        // 24
+    f32 x            // 28
+    f32 y            // 32
+    f32 xrel         // 36
+    f32 yrel         // 40
+}
+
+export cstruct SDL_MouseWheelEvent {
+    u32 type         // 0
+    u32 reserved     // 4
+    u64 timestamp    // 8
+    u32 windowID     // 16
+    u32 which        // 20
+    f32 x            // 24
+    f32 y            // 28
+    u32 direction    // 32
+    f32 mouse_x      // 36
+    f32 mouse_y      // 40
+    // ★ 2026-12-09 更正：本机 SDL3 3.2.x 的滚轮事件**没有 mod 字段**，
+    //   偏移 44/48 是 integer_x/integer_y（3.2.12 加的整格计数）。
+    //   之前误当成 mod ⇒ 真实滚轮读到的始终是 0，Alt+滚轮完全不触发 ✗
+    i32 integer_x    // 44
+    i32 integer_y    // 48
+}
+
+export cstruct SDL_TextInputEvent {
+    u32 type         // 0
+    u32 reserved     // 4
+    u64 timestamp    // 8
+    u32 windowID     // 16
+    u32 _pad         // 20  (8字节对齐填充)
+    Ptr[u8] text     // 24  (const char*)
+}
+
+export cstruct SDL_WindowEvent {
+    u32 type         // 0
+    u32 reserved     // 4
+    u64 timestamp    // 8
+    u32 windowID     // 16
+    i32 data1        // 20
+    i32 data2        // 24
+}
+
+export cstruct SDL_DropEvent {
+    u32 type         // 0
+    u32 reserved     // 4
+    u64 timestamp    // 8
+    u32 windowID     // 16
+    f32 x            // 20
+    f32 y            // 24
+    u32 _pad         // 28  (8字节对齐填充)
+    Ptr[u8] source   // 32  (const char*)
+    Ptr[u8] data     // 40  (const char*)
+}
+
+// ==================== SDL_Event：C 里是 **union**（2026-11-12 改用 union）====================
+//   C 原型：`typedef union SDL_Event { Uint32 type; SDL_CommonEvent common; … 
+//            SDL_KeyboardEvent key; SDL_MouseButtonEvent button; … Uint8 padding[128]; }`
+//   以前用 `cstruct { u32 type; …; u8 _data[108] }` 把 union "压平"成填充数组 ⇒ 读事件
+//   必须**每种类型各 from_ptr 一次**（sdl_event 15 处 + sdl_window 7 处）。
+//   现在所有成员偏移都是 0、共享同一块内存，一个 `SDL_Event.from_ptr(raw)` 就能按
+//   `ev.key.scancode` / `ev.motion.x` / `ev.text.text` 取值；
+//   `padding[128]` 保证总大小与 C 的 128 字节完全一致（实测 size() == 128）。
+export union SDL_Event {
+    u32 type
+    SDL_KeyboardEvent    key
+    SDL_MouseButtonEvent button
+    SDL_MouseMotionEvent motion
+    SDL_MouseWheelEvent  wheel
+    SDL_TextInputEvent   text
+    SDL_WindowEvent      window
+    SDL_DropEvent        drop
+    u8 padding[128]
+}
+
+export cstruct SDL_Color {
+    u8 r; u8 g; u8 b; u8 a
+}
+
+export cstruct SDL_FColor {
+    f32 r; f32 g; f32 b; f32 a
+}
+
+export cstruct SDL_GlyphMetrics {
+    i32 minX; i32 maxX; i32 minY; i32 maxY; i32 advance
+}
+
+export cstruct SDL_Vertex {
+    f32 x; f32 y    // position (SDL_FPoint)
+    f32 r; f32 g; f32 b; f32 a  // color (SDL_FColor)
+    f32 u; f32 v    // texcoord (SDL_FPoint)
+}
+
+// ==================== 返回类型别名 ====================
+
+export alias Color      = int               // 颜色：0xAARRGGBB 打包整数
+export alias FColor     = Dict[string, float]
+export alias Size       = Dict[string, int]
+export alias FSize      = Dict[string, float]
+export alias StringSize = Dict[string, float]
+export alias GlyphInfo  = Dict[string, int]
+
+// ==================== clib sdl3 ====================
+
+clib sdl3 {
+    bool SDL_SetHint(str8 name, str8 value)
+    // ★ 2026-11-21：读回 hint —— Android 宿主用它把真实屏幕密度（densityDpi/160）交给框架。
+    //   为什么走 hint 而不是新增 JNI 绑定：它是纯字符串键值对，两边各一行就能通，
+    //   不必为此改 VM 的 builtin 表、也不必给 leno_jni.c 加一套函数指针缓存 ✓
+    str8 SDL_GetHint(str8 name)
+
+    bool SDL_Init(u32 flags)
+    void SDL_Quit()
+    str8 SDL_GetError()
+
+    Ptr[u8]  SDL_CreateWindow(str8 title, i32 w, i32 h, u64 flags)
+    void SDL_DestroyWindow(Ptr[u8] window)
+    u32  SDL_GetWindowID(Ptr[u8] window)
+    u32  SDL_GetWindowFlags(Ptr[u8] window)
+    u32  SDL_GetPrimaryDisplay()
+    bool SDL_GetDisplayUsableBounds(u32 displayID, Ptr[u8] rect)   // 扣掉任务栏的可用区（弹菜单夹紧用 ✓）
+    // ★ 2026-11-16：某个**点**落在哪块显示器上（多屏布局必需：副屏坐标可能是负的 ✓）
+    u32  SDL_GetDisplayForPoint(Ptr[u8] point)   // const SDL_Point*
+    bool SDL_SetWindowResizable(Ptr[u8] window, bool resizable)
+    bool SDL_SetWindowBordered(Ptr[u8] window, bool bordered)
+    bool SDL_GetWindowSize(Ptr[u8] window, Ptr[i32] w, Ptr[i32] h)
+    bool SDL_GetWindowDisplayScale(Ptr[u8] window, Ptr[f32] scale)
+    // ★ 2026-11-21：桌面模式（含 pixel_density）—— Android 上拿屏幕密度的唯一可靠来源 ✓
+    bool SDL_GetDesktopDisplayMode(u32 displayID, Ptr[u8] mode)
+    bool SDL_GetCurrentDisplayMode(u32 displayID, Ptr[u8] mode)
+    bool SDL_GetWindowPosition(Ptr[u8] window, Ptr[i32] x, Ptr[i32] y)
+    bool SDL_SyncWindow(Ptr[u8] window)
+
+    // ★ 2026-10-21：窗口属性（拿平台句柄的唯一跨平台入口）
+    //   `SDL_GetWindowProperties` 返回属性集 ID（不是指针），再用 `SDL_GetPointerProperty`
+    //   按名字取：Windows 是 "SDL.window.win32.hwnd"，X11 是 "SDL.window.x11.window"，
+    //   Wayland 是 "SDL.window.wayland.surface"，macOS 是 "SDL.window.cocoa.window" ✓
+    //   为什么要它：整窗鼠标穿透（WS_EX_TRANSPARENT）没有纯 SDL 接口，
+    //   只能先拿到 HWND 再改扩展样式 —— 见 `sdl_clickthrough.leno` ✓
+    u32      SDL_GetWindowProperties(Ptr[u8] window)
+    Ptr[u8]  SDL_GetPointerProperty(u32 props, str8 name, Ptr[u8] def)
+
+
+    Ptr[u8]  SDL_CreateRenderer(Ptr[u8] window, str8 name)
+    str8     SDL_GetRendererName(Ptr[u8] renderer)   // 自测/排查：看 hint 到底生效没 ✓
+    i32      SDL_GetNumRenderDrivers()                // 本机可用的渲染驱动个数 ✓（clib 参数/返回必须是 i32/i64 ✗ 不能用 int）
+    str8     SDL_GetRenderDriver(i32 index)           // 第 index 个驱动的名字（如 direct3d11/opengl ✓）
+    void SDL_DestroyRenderer(Ptr[u8] renderer)
+    bool SDL_RenderClear(Ptr[u8] renderer)
+    bool SDL_RenderPresent(Ptr[u8] renderer)
+    bool SDL_SetRenderDrawColor(Ptr[u8] renderer, u8 r, u8 g, u8 b, u8 a)
+    bool SDL_SetRenderDrawColorFloat(Ptr[u8] renderer, f32 r, f32 g, f32 b, f32 a)
+    bool SDL_RenderFillRect(Ptr[u8] renderer, Ptr[u8] rect)
+    bool SDL_RenderRect(Ptr[u8] renderer, Ptr[u8] rect)
+    bool SDL_RenderLine(Ptr[u8] renderer, f32 x1, f32 y1, f32 x2, f32 y2)
+    bool SDL_RenderPoint(Ptr[u8] renderer, f32 x, f32 y)
+    bool SDL_SetRenderVSync(Ptr[u8] renderer, i32 vsync)
+
+    bool SDL_RenderLines(Ptr[u8] renderer, Ptr[u8] points, i32 count)
+    bool SDL_RenderPoints(Ptr[u8] renderer, Ptr[u8] points, i32 count)
+    bool SDL_RenderRects(Ptr[u8] renderer, Ptr[u8] rects, i32 count)
+    bool SDL_RenderFillRects(Ptr[u8] renderer, Ptr[u8] rects, i32 count)
+
+    bool SDL_SetRenderScale(Ptr[u8] renderer, f32 sx, f32 sy)
+    bool SDL_SetRenderDrawBlendMode(Ptr[u8] renderer, i32 mode)
+    bool SDL_SetRenderClipRect(Ptr[u8] renderer, Ptr[u8] rect)
+    bool SDL_SetRenderLogicalSize(Ptr[u8] renderer, i32 w, i32 h)
+    bool SDL_SetRenderViewport(Ptr[u8] renderer, Ptr[u8] rect)
+
+    bool SDL_GetRenderDrawColor(Ptr[u8] renderer, Ptr[u8] r, Ptr[u8] g, Ptr[u8] b, Ptr[u8] a)
+    bool SDL_GetRenderDrawColorFloat(Ptr[u8] renderer, Ptr[f32] r, Ptr[f32] g, Ptr[f32] b, Ptr[f32] a)
+    bool SDL_GetRenderOutputSize(Ptr[u8] renderer, Ptr[i32] w, Ptr[i32] h)
+
+    Ptr[u8]  SDL_GetKeyboardState(Ptr[i32] numkeys)
+    // ★ 2026-11-29：当前拥有键盘焦点的窗口（null = 焦点在别的程序）。
+    //   模态框找"父窗口"时优先用它 —— 用户刚点的那个窗口才是真正的宿主 ✓
+    Ptr[u8]  SDL_GetKeyboardFocus()
+    u16  SDL_GetModState()
+    void SDL_SetModState(u16 modstate)   // 自测回放 Alt/Ctrl+滚轮用；真实状态由 SDL 按键事件维护
+    bool SDL_PollEvent(Ptr[u8] event)
+    bool SDL_WaitEventTimeout(Ptr[u8] event, i32 timeoutMS)
+    bool SDL_PushEvent(Ptr[u8] event)   // 投递事件（如程序化"请求关闭窗口"）
+    bool SDL_StartTextInput(Ptr[u8] window)
+    bool SDL_StopTextInput(Ptr[u8] window)
+    bool SDL_TextInputActive(Ptr[u8] window)
+
+    void SDL_Delay(u32 ms)
+    u64  SDL_GetTicks()
+
+    Ptr[u8]  SDL_CreateTextureFromSurface(Ptr[u8] renderer, Ptr[u8] surface)
+    // ★ 2026-10-01 加：surface 格式转换（SDL3 的签名收 **SDL_PixelFormat 枚举值**，
+    //   不再是 SDL2 的 `SDL_PixelFormat*` + flags ✓）
+    //   用途：sdl_capture.leno 把解码出来的图统一转成 ARGB8888 ⇒ 与 Windows 截屏同格式 ✓
+    Ptr[u8]  SDL_ConvertSurface(Ptr[u8] surface, u32 format)
+    void SDL_DestroyTexture(Ptr[u8] texture)
+    bool SDL_GetTextureSize(Ptr[u8] texture, Ptr[f32] w, Ptr[f32] h)
+    bool SDL_RenderTexture(Ptr[u8] renderer, Ptr[u8] texture, Ptr[u8] src, Ptr[u8] dst)
+    bool SDL_RenderGeometry(Ptr[u8] renderer, Ptr[u8] texture, Ptr[u8] vertices, i32 num_vertices, Ptr[u8] indices, i32 num_indices)
+    bool SDL_RenderTextureRotated(Ptr[u8] renderer, Ptr[u8] texture, Ptr[u8] src, Ptr[u8] dst, f64 angle, Ptr[u8] center, i32 flip)
+    void SDL_DestroySurface(Ptr[u8] surface)
+
+    // 离屏表面（用于程序化生成图片，配合 SDL_image 保存）
+    Ptr[u8]  SDL_CreateSurface(i32 w, i32 h, i32 format)
+    Ptr[u8]  SDL_CreateSurfaceFrom(i32 w, i32 h, i32 format, Ptr[u8] pixels, i32 pitch)
+    i32  SDL_MapSurfaceRGBA(Ptr[u8] surface, u8 r, u8 g, u8 b, u8 a)
+    bool SDL_FillSurfaceRect(Ptr[u8] surface, Ptr[u8] rect, i32 color)
+
+
+    bool SDL_SetRenderTarget(Ptr[u8] renderer, Ptr[u8] texture)
+    // ★ 2026-12-06 补声明：子帧渲染（离屏纹理）要**保存/还原现场**。
+    //   SDL_SetRenderTarget 会把 viewport/clip 重置成整张纹理 ⇒ 切回来不还原就整片错位
+    //   （框架里 2026-11 的文字图集 v1 就栽在这上面，注释里还留着教训）。
+    Ptr[u8] SDL_GetRenderTarget(Ptr[u8] renderer)
+    bool SDL_GetRenderViewport(Ptr[u8] renderer, Ptr[u8] rect)
+    bool SDL_GetRenderClipRect(Ptr[u8] renderer, Ptr[u8] rect)
+    bool SDL_GetRenderScale(Ptr[u8] renderer, Ptr[f32] sx, Ptr[f32] sy)
+    bool SDL_SetTextureAlphaMod(Ptr[u8] texture, u8 alpha)
+    // ★ 2026-10-13 补声明：控件级 `opacity` 需要"直绘纹理"路径**先取旧调制再还原** ✓
+    //   （纹理可能被别人设过永久调制 ⇒ 不能一律还原 255 ✗）
+    bool SDL_GetTextureAlphaMod(Ptr[u8] texture, Ptr[u8] alpha)
+    bool SDL_SetTextureBlendMode(Ptr[u8] texture, i32 blendMode)
+    // 组合自定义混合模式（见 sdl_renderer.leno 的 maskAlphaBlend ✓）：
+    //   SDL 自带的 BLEND/ADD/MOD/MUL 都改 **rgb**、对 alpha 无能为力 ⇒「把图片裁成圆角」只能自组
+    u32  SDL_ComposeCustomBlendMode(i32 srcColorFactor, i32 dstColorFactor, i32 colorOp,
+                                    i32 srcAlphaFactor, i32 dstAlphaFactor, i32 alphaOp)
+    bool SDL_SetTextureColorMod(Ptr[u8] texture, u8 r, u8 g, u8 b)
+    bool SDL_SetTextureScaleMode(Ptr[u8] texture, i32 scaleMode)
+    bool SDL_GetTextureScaleMode(Ptr[u8] texture, Ptr[i32] scaleMode)
+    bool SDL_FlushRenderer(Ptr[u8] renderer)
+    bool SDL_RenderTexture9Grid(Ptr[u8] renderer, Ptr[u8] texture, Ptr[u8] srcrect, f32 lw, f32 rw, f32 th, f32 bh, f32 scale, Ptr[u8] dstrect)
+    bool SDL_RenderTextureTiled(Ptr[u8] renderer, Ptr[u8] texture, Ptr[u8] srcrect, f32 scale, Ptr[u8] dstrect)
+    Ptr[u8]  SDL_RenderReadPixels(Ptr[u8] renderer, Ptr[u8] rect)
+    bool SDL_SetRenderColorScale(Ptr[u8] renderer, f32 scale)
+
+    Ptr[u8]  SDL_CreateTexture(Ptr[u8] renderer, i32 format, i32 access, i32 w, i32 h)
+    bool SDL_UpdateTexture(Ptr[u8] texture, Ptr[u8] rect, Ptr[u8] pixels, i32 pitch)
+    bool SDL_LockTexture(Ptr[u8] texture, Ptr[u8] rect, Ptr[u8] pixels, Ptr[i32] pitch)
+    void SDL_UnlockTexture(Ptr[u8] texture)
+
+    u32  SDL_GetMouseState(Ptr[f32] x, Ptr[f32] y)
+    u32  SDL_GetGlobalMouseState(Ptr[f32] x, Ptr[f32] y)
+    bool SDL_ShowCursor()
+    bool SDL_HideCursor()
+    bool SDL_CursorVisible()
+    bool SDL_SetTextInputArea(Ptr[u8] window, Ptr[u8] rect, i32 cursor)
+    bool SDL_WarpMouseInWindow(Ptr[u8] window, f32 x, f32 y)
+
+    Ptr[u8]  SDL_CreateSystemCursor(i32 kind)
+    bool SDL_SetCursor(Ptr[u8] cursor)
+    void SDL_DestroyCursor(Ptr[u8] cursor)
+
+    bool SDL_ShowSimpleMessageBox(u32 flags, str8 title, str8 message, Ptr[u8] window)
+    bool SDL_SetWindowMouseGrab(Ptr[u8] window, bool grabbed)
+    bool SDL_GetWindowMouseGrab(Ptr[u8] window)
+    bool SDL_SetWindowRelativeMouseMode(Ptr[u8] window, bool enabled)
+    bool SDL_GetWindowRelativeMouseMode(Ptr[u8] window)
+
+    bool SDL_SetWindowTitle(Ptr[u8] window, str8 title)
+    bool SDL_SetWindowSize(Ptr[u8] window, i32 w, i32 h)
+    bool SDL_SetWindowPosition(Ptr[u8] window, i32 x, i32 y)
+    bool SDL_SetWindowAlwaysOnTop(Ptr[u8] window, bool on_top)
+    // ★ 2026-11-29：**拥有者关系**（SDL 3.2.0 起；随包 DLL/SO 都有该符号）。
+    //   模态框是独立顶层窗口，用户一点主窗口，OS 就把主窗口提到它上面 ⇒
+    //   主窗口被模态锁死、弹框又被盖住，两边都点不动。
+    //   建立拥有者关系后由 **OS 自己**保证"被拥有窗口在拥有者之上"，不靠事件时序 ✓
+    //   ⚠ 只能在拥有者**可见**时设：拥有者被隐藏（收进托盘）时，被拥有的窗口会一起消失
+    //     —— 用户实测过"设置框根本弹不出来"，所以调用方有可见性守卫（见 sdl_dialog.runModal ✓）
+    bool SDL_SetWindowParent(Ptr[u8] window, Ptr[u8] parent)
+    // 读回拥有者（null = 没有）。自测/断言用 ✓
+    Ptr[u8] SDL_GetWindowParent(Ptr[u8] window)
+    bool SDL_SetWindowFullscreen(Ptr[u8] window, bool fullscreen)
+    bool SDL_RaiseWindow(Ptr[u8] window)
+    bool SDL_ShowWindow(Ptr[u8] window)
+    bool SDL_HideWindow(Ptr[u8] window)
+    bool SDL_MaximizeWindow(Ptr[u8] window)
+    bool SDL_MinimizeWindow(Ptr[u8] window)
+    bool SDL_RestoreWindow(Ptr[u8] window)
+    bool SDL_SetWindowOpacity(Ptr[u8] window, f32 opacity)
+    bool SDL_SetWindowIcon(Ptr[u8] window, Ptr[u8] icon)
+    bool SDL_SetWindowMinimumSize(Ptr[u8] window, i32 min_w, i32 min_h)
+    bool SDL_GetWindowSizeInPixels(Ptr[u8] window, Ptr[i32] w, Ptr[i32] h)
+
+    str8 SDL_GetClipboardText()
+    bool SDL_SetClipboardText(str8 text)
+    bool SDL_HasClipboardText()
+
+    u64  SDL_GetPerformanceCounter()
+    u64  SDL_GetPerformanceFrequency()
+    u64  SDL_GetTicksNS()
+    bool SDL_FlashWindow(Ptr[u8] window, i32 operation)
+
+    // Tray API（系统托盘，SDL 3.2.0+）
+    Ptr[u8] SDL_CreateTray(Ptr[u8] icon, str8 tooltip)
+    void    SDL_DestroyTray(Ptr[u8] tray)
+    Ptr[u8] SDL_CreateTrayMenu(Ptr[u8] tray)
+    Ptr[u8] SDL_CreateTraySubmenu(Ptr[u8] entry)
+    Ptr[u8] SDL_InsertTrayEntryAt(Ptr[u8] menu, i32 pos, str8 label, u32 flags)
+    void    SDL_RemoveTrayEntry(Ptr[u8] entry)
+    void    SDL_SetTrayEntryCallback(Ptr[u8] entry, Ptr[u8] callback, Ptr[u8] userdata)
+    void    SDL_SetTrayEntryLabel(Ptr[u8] entry, str8 label)
+    void    SDL_SetTrayEntryChecked(Ptr[u8] entry, bool checked)
+    void    SDL_SetTrayEntryEnabled(Ptr[u8] entry, bool enabled)
+    void    SDL_SetTrayIcon(Ptr[u8] tray, Ptr[u8] icon)
+    void    SDL_SetTrayTooltip(Ptr[u8] tray, str8 tooltip)
+    bool    SDL_GetTrayEntryChecked(Ptr[u8] entry)
+    bool    SDL_GetTrayEntryEnabled(Ptr[u8] entry)
+    str8    SDL_GetTrayEntryLabel(Ptr[u8] entry)
+    Ptr[u8] SDL_GetTrayMenu(Ptr[u8] tray)
+    Ptr[u8] SDL_GetTraySubmenu(Ptr[u8] entry)
+    void    SDL_ClickTrayEntry(Ptr[u8] entry)   // 模拟点击条目（同步回调；托盘无头自测用）
+}
+
+// ==================== 枚举常量 ====================
+
+export enum InitFlag {
+    VIDEO  = 0x00000020
+    AUDIO  = 0x00000010
+    EVENTS = 0x00004000
+}
+
+export enum WindowFlag {
+    FULLSCREEN        = 0x0000000000000001
+    OPENGL            = 0x0000000000000002
+    HIDDEN            = 0x0000000000000008
+    BORDERLESS        = 0x0000000000000010
+    RESIZABLE         = 0x0000000000000020
+    MINIMIZED         = 0x0000000000000040
+    MAXIMIZED         = 0x0000000000000080
+    MOUSE_GRABBED     = 0x0000000000000100
+    ALWAYS_ON_TOP     = 0x0000000000010000
+    HIGH_PIXEL_DENSITY = 0x0000000000002000
+    MODAL             = 0x0000000000001000
+    TRANSPARENT       = 0x0000000040000000    // 透明窗口（alpha=0 区域透明）
+    UTILITY           = 0x0000000000020000
+}
+
+export enum EventType {
+    QUIT                   = 0x100
+    // ★ 2026-11-21：**应用生命周期 / 渲染设备状态**（只在 Android/iOS 上出现，桌面永不触发 ⇒ 零影响）
+    //   取值按 SDL 3.4.20 的枚举顺序（QUIT 后面连续 7 个）：0x100 之后依次 +1
+    //   ⚠ 别照 SDL2 的头文件抄：SDL3 在 QUIT 与 TERMINATING 之间没有空位，整体前移 2
+    TERMINATING            = 0x101
+    LOW_MEMORY             = 0x102
+    WILL_ENTER_BACKGROUND  = 0x103
+    DID_ENTER_BACKGROUND   = 0x104
+    WILL_ENTER_FOREGROUND  = 0x105
+    DID_ENTER_FOREGROUND   = 0x106
+    LOCALE_CHANGED         = 0x107
+    DISPLAY_ORIENTATION    = 0x151
+    RENDER_TARGETS_RESET   = 0x2000
+    RENDER_DEVICE_RESET    = 0x2001
+    RENDER_DEVICE_LOST     = 0x2002
+    KEY_DOWN               = 0x300
+    KEY_UP                 = 0x301
+    MOUSE_MOTION           = 0x400
+    MOUSE_BUTTON_DOWN      = 0x401
+    MOUSE_BUTTON_UP        = 0x402
+    MOUSE_WHEEL           = 0x403
+    WINDOW_SHOWN              = 0x202
+    WINDOW_HIDDEN             = 0x203
+    WINDOW_EXPOSED            = 0x204
+    WINDOW_MOVED              = 0x205
+    WINDOW_RESIZED            = 0x206
+    WINDOW_PIXEL_SIZE_CHANGED = 0x207
+    WINDOW_METAL_VIEW_RESIZED = 0x208
+    WINDOW_MINIMIZED          = 0x209
+    WINDOW_MAXIMIZED          = 0x20A
+    WINDOW_RESTORED           = 0x20B
+    WINDOW_MOUSE_ENTER        = 0x20C
+    WINDOW_MOUSE_LEAVE        = 0x20D
+    WINDOW_FOCUS_GAINED       = 0x20E
+    WINDOW_FOCUS_LOST         = 0x20F
+    WINDOW_CLOSE_REQUESTED    = 0x210
+    TEXT_INPUT            = 0x303
+    DROP_FILE             = 0x1000
+    DROP_TEXT             = 0x1001
+}
+
+export enum Scancode {
+    ESCAPE    = 41; RETURN    = 40; SPACE     = 44
+    BACKSPACE = 42; TAB       = 43; CAPSLOCK  = 57
+
+    // 字母
+    A = 4;  B = 5;  C = 6;  D = 7;  E = 8;  F = 9
+    G = 10; H = 11; I = 12; J = 13; K = 14; L = 15
+    M = 16; N = 17; O = 18; P = 19; Q = 20; R = 21
+    S = 22; T = 23; U = 24; V = 25; W = 26; X = 27
+    Y = 28; Z = 29
+
+    // 数字
+    _0 = 39; _1 = 30; _2 = 31; _3 = 32; _4 = 33; _5 = 34
+    _6 = 35; _7 = 36; _8 = 37; _9 = 38
+
+    // 标点符号键
+    GRAVE = 53; MINUS = 45; EQUALS = 46
+    LEFTBRACKET = 47; RIGHTBRACKET = 48; BACKSLASH = 49
+    SEMICOLON = 51; APOSTROPHE = 52; COMMA = 54
+    PERIOD = 55; SLASH = 56
+
+    // 方向键
+    UP = 82; DOWN = 81; LEFT = 80; RIGHT = 79
+
+    // 编辑键
+    INSERT = 73; HOME = 74; PAGEUP = 75; DELETE = 76; END = 77; PAGEDOWN = 78
+
+    // 修饰键
+    LSHIFT = 225; RSHIFT = 229; LCTRL = 224; RCTRL = 228
+    LALT = 226; RALT = 230; LGUI = 227; RGUI = 231
+
+    // 功能键
+    F1 = 58; F2 = 59; F3 = 60; F4 = 61; F5 = 62; F6 = 63
+    F7 = 64; F8 = 65; F9 = 66; F10 = 67; F11 = 68; F12 = 69
+
+    // 系统键
+    PRINTSCREEN = 70; SCROLLLOCK = 71; PAUSE = 72
+
+    // ★ 2026-11-21：Android **返回键**（= SDL_SCANCODE_AC_BACK，官方头文件是 282 不是 270）
+    //   桌面键盘产生不了这个扫描码 ⇒ 只在移动端出现
+    AC_BACK = 282
+
+    // 小键盘
+    NUMLOCKCLEAR = 83; KP_DIVIDE = 84; KP_MULTIPLY = 85
+    KP_MINUS = 86; KP_PLUS = 87; KP_ENTER = 88
+    KP_1 = 89; KP_2 = 90; KP_3 = 91; KP_4 = 92; KP_5 = 93; KP_6 = 94
+    KP_7 = 95; KP_8 = 96; KP_9 = 97; KP_0 = 98
+    KP_PERIOD = 99; APPLICATION = 101; KP_EQUALS = 103; KP_COMMA = 133
+}
+
+export enum MouseButton { LEFT = 1; MIDDLE = 2; RIGHT = 3 }
+
+export enum BlendMode { NONE = 0; BLEND = 1; ADD = 2; MOD = 4; MUL = 8 }
+
+// SDL_BlendFactor / SDL_BlendOperation —— 只服务于 SDL_ComposeCustomBlendMode（见本文件上方 clib ✓）
+//   ⚠ 数值是 SDL 头文件里的**原值**（1..10 / 1..5，不是连号枚举 ✓ 别顺手改成 0/1/2）
+export enum BlendFactor {
+    ZERO = 1; ONE = 2
+    SRC_COLOR = 3; ONE_MINUS_SRC_COLOR = 4
+    SRC_ALPHA = 5; ONE_MINUS_SRC_ALPHA = 6
+    DST_COLOR = 7; ONE_MINUS_DST_COLOR = 8
+    DST_ALPHA = 9; ONE_MINUS_DST_ALPHA = 10
+}
+export enum BlendOp { ADD = 1; SUBTRACT = 2; REV_SUBTRACT = 3; MINIMUM = 4; MAXIMUM = 5 }
+
+export enum Flip { NONE = 0; HORIZONTAL = 1; VERTICAL = 2 }
+
+export enum SystemCursor {
+    DEFAULT = 0; TEXT = 1; WAIT = 2; CROSSHAIR = 3; PROGRESS = 4
+    NWSE_RESIZE = 5; NESW_RESIZE = 6; EW_RESIZE = 7; NS_RESIZE = 8
+    MOVE = 9; NOT_ALLOWED = 10; POINTER = 11
+}
+
+export enum TextureAccess { STATIC = 0; STREAMING = 1; TARGET = 2 }
+
+export enum ScaleMode { NEAREST = 0; LINEAR = 1; BEST = 2 }
+
+export const PIXELFORMAT_RGBA8888 = 373694468  // SDL_PIXELFORMAT_RGBA8888 = 0x16462004
+export const PIXELFORMAT_ARGB8888 = 372645892  // SDL_PIXELFORMAT_ARGB8888 = 0x16362004
+export const PIXELFORMAT_BGRA8888 = 377888772  // SDL_PIXELFORMAT_BGRA8888 = 0x16862004
+
+export const SDL_FRect_SIZE  = 16
+export const SDL_Rect_SIZE   = 16
+export const SDL_FPoint_SIZE = 8
+export const SDL_Point_SIZE  = 8
+export const SDL_Color_SIZE  = 4
+
+// 注（历史，别重踩 ✓）：曾在此加过 winmm `timeBeginPeriod(1)` 想"修帧率" ✗ ——
+//   实测本机 sleep 本来就是准的（同运行内对照：60×`SDL_Delay(16)` = 995ms ⇒ 16.6ms/次 ✓），
+//   而当时"上限 60 只跑到 31.8fps"是**测量把约 0.9s 进程启动耗时算进了帧时间**导致的误判 ✗
+//   ⇒ 该方案（含 `SDL_DelayPrecise` 包装）已整段移除；结论与方法论见 LenoDocsSrc/site/Leno语言改进建议.html ✓
+
+// ==================== DLL 加载 ====================
+// ★ 2026-11-19 起库文件**按平台分目录**存放（原来是 lib/ 下平铺，与 LenoSqlite 等对齐）：
+//     lib/win/SDL3.dll / SDL3_image.dll / SDL3_ttf.dll / libwebp-7.dll …
+//     lib/linux/SDL3.so / SDL3_image.so / SDL3_ttf.so / libwebp.so.7 …
+//     lib/android/<abi>/…   ← 双 ABI 产物已入库（2026-11-19）；开窗需要 SdlActivity 宿主，
+//                              见 android/app/java/com/leno/app/SdlActivity.java 与 LenoDocsSrc/site/Android正经App路线.html 5.4
+//
+// 为什么传**平台相对路径**而不是裸文件名：库现在在 lib/ 的子目录里，裸名只会命中
+//   「模块目录/<名>」这一层，拼不到子目录 ✗
+//   ffi.load 的 2a-2 / 2c 两步会把相对路径接到**模块目录**后面 ⇒ 子目录能命中 ✓
+//   （见 src/module/ffi/ffi.c 的 ffi_load_func）
+// ⚠ 别再用 dirs.script_dir() 拼路径：那是**入口脚本**目录，不是模块目录。
+//   从 examples/<示例>/ 或 test/ 跑时与模块目录不同 ⇒ 拼出来的路径必然不存在（旧实现就是这么错的）。
+//
+// 只导出"算路径"的小函数、不导出"加载库"的函数：clib 类型的返回值不能作函数返回类型
+//   （会被当成 struct），所以每个库仍由各自的 lib() 自己 ffi.load。
+
+// 库所在的平台子目录：win / linux / android/<abi>
+export func libDir(): string {
+    if _os() == "windows" { return "win" }
+    if _os() == "android" { return "android/" + abiDir() }
+    return "linux"
+}
+
+// 平台相对路径。传**不含前缀与扩展名**的基名（"SDL3" / "SDL3_image" / "SDL3_ttf"）。
+// libwebp 系列命名不规则（libwebp-7.dll vs libwebp.so.7），用 libDir() 自己拼。
+export func libPath(string base): string {
+    if _os() == "windows" { return "win/" + base + ".dll" }
+    if _os() == "android" { return "android/" + abiDir() + "/lib" + base + ".so" }
+    return "linux/" + base + ".so"
+}
+
+// 裸文件名：打包后库被复制到 **exe 同目录**（package_install.c 的 collector_add 只取
+//   basename，子目录前缀会被剥掉）⇒ 那种场景下没有平台子目录可拼，只能按纯名字找。
+export func libBare(string base): string {
+    if _os() == "windows" { return base + ".dll" }
+    if _os() == "android" { return "lib" + base + ".so" }
+    return base + ".so"
+}
+
+// `_arch()` 给的是 arm64 / x64，而 Android 的 ABI 目录叫 arm64-v8a / x86_64 ⇒ 必须显式转换。
+func abiDir(): string {
+    var a = _arch()
+    if a == "arm64" { return "arm64-v8a" }
+    if a == "x64"   { return "x86_64" }
+    if a == "arm"   { return "armeabi-v7a" }
+    return "x86"
+}
+
+sdl3 g_lib = null
+
+export func lib(): sdl3 {
+    if g_lib == null {
+        // 1) 平台子目录（lib/win、lib/linux、lib/android/<abi>）
+        // 2) 兜底裸名（打包后库被复制到 exe 同目录）
+        try { g_lib = ffi.load(libPath("SDL3")) }
+        catch e { g_lib = ffi.load(libBare("SDL3")) }
+    }
+    return g_lib
+}
+
+
+
+// ==================== 核心函数 ====================
+
+export func init(int flags = 32): bool {
+    sdl3 l = lib()
+    if l == null { return false }
+    // ★★ 必须在 SDL_Init **之前**设（SDL 只在初始化时读这个 hint ✓）
+    //   `SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH`：SDL 默认**关** ⇒ 点"未聚焦"的窗口时，
+    //   第一次点击只用来**激活窗口**、不派发给控件 ⇒ 表现就是「第一次点了没反应、第二次才有效」✗
+    //   （实测症状：切到别的程序再回来点标题栏的 最小化/最大化/关闭，第一次无效 ✓；
+    //     只在同一窗口的按钮之间点则一直正常 ⇒ 因为窗口一直有焦点 ✓。
+    //     ⚠ 合成事件（SDL_PushEvent）绕过 SDL 的聚焦处理 ⇒ 自测探针**永远复现不出来** ✗）
+    //   打开后：聚焦那一次点击也会照常派发 ⇒ 第一次点击即有效 ✓
+    //   ⚠ 字面量是 `SDL_MOUSE_FOCUS_CLICKTHROUGH`（**不是** `SDL_HINT_…` ✗）——
+    //     MACRO 名才带 HINT_ 前缀，字符串值不带。已用 `SDL3.dll` 里的字面量核对过：
+    //     "SDL_MOUSE_FOCUS_CLICKTHROUGH" ✓ 在、"SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH" ✗ 不在。
+    //     （同一个坑：sdl_renderer.leno 里那两条 `SDL_HINT_RENDER_DRIVER` 就是错名字 ⇒ 一直是空操作 ✗）
+    l.SDL_SetHint("SDL_MOUSE_FOCUS_CLICKTHROUGH", "1")
+    // ★★ 2026-11-21：**拦住 Android 的返回键**（默认 false ⇒ 按 back 直接 finish 掉 Activity，
+    //   VM 连一条事件都收不到 ⇒ "弹窗开着按返回，整个程序没了、状态全丢" ✗）。
+    //   置 1 之后 SDL 不再替我们退出，而是发 SDL_EVENT_KEY_DOWN（scancode = AC_BACK）⇒
+    //   由框架做分层返回（关弹层 → 关窗口 → 退出）。桌面无此键 ⇒ 一行分支都不用加 ✓
+    l.SDL_SetHint("SDL_ANDROID_TRAP_BACK_BUTTON", "1")
+    return l.SDL_Init(flags)
+    }
+
+export func initVideo(): bool { return init(InitFlag.VIDEO) }
+
+export func quit() {
+    // 不释放 DLL——其他模块的 _lib 还引用同一对象
+    // ffi.free(g_lib) 会导致跨模块引用失效
+}
+
+export func getError(): string {
+    sdl3 l = lib()
+    if l == null { return "SDL3 not loaded" }
+    return l.SDL_GetError()
+}
+
+export func delay(int ms) { lib().SDL_Delay(ms) }
+export func getTicks(): int { return lib().SDL_GetTicks() }
+
+// 本机可用的渲染驱动名列表（按 SDL 的优先序 ✓）—— 排查/自测用：
+//   一看就知道 `SDL_RENDER_DRIVER=direct3d` 这类名字到底对应哪个真实驱动 ✓
+export func renderDrivers(): Array[string] {
+    sdl3 l = lib()
+    Array[string] out = []
+    if l == null { return out }
+    int n = l.SDL_GetNumRenderDrivers()
+    for 0 : n - 1 to i {
+        out.add(l.SDL_GetRenderDriver(i))
+    }
+    return out
+}
+
+export func startTextInput(Ptr[u8] window): bool  { return lib().SDL_StartTextInput(window) }
+export func stopTextInput(Ptr[u8] window): bool   { return lib().SDL_StopTextInput(window) }
+export func textInputActive(Ptr[u8] window): bool { return lib().SDL_TextInputActive(window) }
+export func setTextInputArea(Ptr[u8] window, Ptr[u8] rect, int cursor): bool {
+    return lib().SDL_SetTextInputArea(window, rect, cursor)
+}
+
+// ★ 2026-11-29：设置**拥有者关系**（纯 SDL，跨平台）。两个参数都必须是 `SDL_Window*`
+//   （**不是** HWND）—— 传错类型时 SDL 只返回 false、不报错（本轮踩过 ✓）。
+//   返回 false = 后端未实现/参数无效 ⇒ 调用方保持原有行为，别当异常。
+export func setWindowParent(Ptr[u8] child, Ptr[u8] parent): bool {
+    if child == null or parent == null { return false }
+    return lib().SDL_SetWindowParent(child, parent)
+}
+
+// 窗口是否处于隐藏状态（收进托盘那种）。给"拥有者关系只在拥有者可见时建立"用 ✓
+export func isWindowHidden(Ptr[u8] window): bool {
+    if window == null { return true }
+    return (lib().SDL_GetWindowFlags(window) & 0x00000008) != 0     // SDL_WINDOW_HIDDEN
+}
+
+export func getMouseState(): int { return lib().SDL_GetMouseState(null, null) }
+
+// 左键当前是否按下 —— 给"拖拽状态兜底"用：鼠标在窗口外松开时不一定收到 up 事件
+//   （焦点没丢也可能收不到），这时靠实时按键状态清理鼠标按下标志，见 sdl_edit / sdl_splitter。
+export func mouseLeftDown(): bool { return (getMouseState() & 1) != 0 }
+export func getGlobalMouseState(): int { return lib().SDL_GetGlobalMouseState(null, null) }
+
+// ★ 2026-11-14（Aria 实测反哺）：**当前**鼠标位置（焦点窗口客户区，帧内缓存一次）
+//   用途：`Event.mousePos()` 遇到**没有鼠标坐标字段**的事件（键盘 / 文本 / 窗口 / 拖放…）
+//   时回退到它 —— 那些事件里 `motion.x/motion.y` 那个偏移是别的字段（KEY 事件是 scancode 区），
+//   拿它判"鼠标在不在这个控件里"必然得到垃圾值。
+//   实测症状（同类 bug 的另一处）：ScrollView 的 PageUp/PageDown/Home/End 靠
+//   `ev.mousePos()` 判"悬停视口内才翻页"⇒ 键盘翻页时好时坏 ✗。
+//   为什么缓存：一次事件会派发给整棵控件树，每个控件都问一次 ⇒ 一帧内只查一次足够 ✓
+var _curMouseX = 0.0
+var _curMouseY = 0.0
+var _curMouseFrame = -1
+
+// ============================================================================
+// 滚轮「已经被更内层用掉」的序号（★ 2026-12-02，Aria 实测反哺）
+// ----------------------------------------------------------------------------
+// 症状：页面是一个 ScrollView，里面嵌了列表（热门下载），在列表上滚轮 ⇒ **内层和外层一起滚**
+// （用户："我鼠标在热门下载里滚动，但是滚动时外面整体会滚动"）。
+// 根因：事件是**祖先先处理**（Window → root ScrollView → content → 内层 ScrollView），
+//   外层在收到滚轮时就先滚了自己，轮不到内层"独占"。
+// ★ 2026-12-08：序号机制已收口成**一个布尔标记**（Event.consumeWheel / wheelConsumed）：
+//   内层控件真把滚轮用掉了就置位，外层 ScrollView 见到就停手。
+//   `noteWheelScroll()/wheelSeq()` 保留为**兼容别名**（老控件/第三方还在调）：
+//   note = 置位；wheelSeq 恒 0（新代码不要再按序号判断）。
+var _wheelUsed = false
+export func wheelSeq(): int { return 0 }
+export func noteWheelScroll() { _wheelUsed = true }
+export func clearWheelUsed() { _wheelUsed = false }
+export func wheelUsed(): bool { return _wheelUsed }
+
+export func currentMousePos(): [float, float] {
+    if _curMouseFrame == _frameId { return _curMouseX, _curMouseY }
+    var pt = SDL_FPoint.malloc()
+    lib().SDL_GetMouseState(&pt.x, &pt.y)     // 相对焦点窗口（无焦点窗口时为 0,0 ✓）
+    _curMouseX = pt.x; _curMouseY = pt.y
+    pt.free()
+    _curMouseFrame = _frameId
+    return _curMouseX, _curMouseY
+}
+// 注意：SDL_GetGlobalMouseState 写入 float*，必须用 SDL_FPoint (f32 字段)，
+// 不能用 SDL_Point (i32 字段) — 详见 BUG_FFI_Ptr类型擦除导致隐式错传.md
+// 一次 FFI 调用获取全局鼠标 x, y（省一半 malloc/free 开销）
+// 注意：SDL_GetGlobalMouseState 写入 float*，必须用 SDL_FPoint (f32 字段)，
+// 不能用 SDL_Point (i32 字段)
+export func getGlobalMouse(): [int, int] {
+    var pt = SDL_FPoint.malloc()
+    lib().SDL_GetGlobalMouseState(&pt.x, &pt.y)
+    var x = _int(pt.x); var y = _int(pt.y); pt.free()
+    return x, y
+}
+// 一次 FFI 调用获取窗口位置 x, y
+export func getWindowPos(Ptr[u8] window): [int, int] {
+    var pt = SDL_Point.malloc()
+    lib().SDL_GetWindowPosition(window, &pt.x, &pt.y)
+    int x = pt.x; int y = pt.y; pt.free()
+    return x, y
+}
+// 一次 FFI 调用获取窗口尺寸 w, h
+export func getWindowSize(Ptr[u8] window): [int, int] {
+    var pt = SDL_Point.malloc()
+    lib().SDL_GetWindowSize(window, &pt.x, &pt.y)
+    int w = pt.x; int h = pt.y; pt.free()
+    return w, h
+}
+// ★ 2026-11-21：窗口所在显示器的**内容缩放**（Windows 150% / Android 3x 之类）。
+//   为什么需要：框架里所有尺寸/字号都是"逻辑像素"，而 Android 的 `SDL_GetWindowSize`
+//   返回的是**物理像素** ⇒ 不除这个数，1080×2400 的手机上 13px 的字只有 ~4dp（看不清）。
+//   Android 上恒 > 0（3.0 左右）；桌面上开了系统缩放也会 > 0，取不到时返回 1.0 ✓
+export func getWindowDisplayScale(Ptr[u8] window): float {
+    if window == null { return 1.0 }
+    SDL_F32Box box = SDL_F32Box.malloc()
+    box.v = 0.0
+    bool ok = lib().SDL_GetWindowDisplayScale(window, &box.v)
+    float v = box.v
+    box.free()
+    if not ok or v <= 0.0 { return 1.0 }
+    return v
+}
+// ★ 2026-11-21：**平台真实密度** —— Android 适配唯一该用的那个值。
+//   来源优先级（实测定下来的，别改顺序）：
+//     ① SDL hint `LENO_ANDROID_DENSITY` —— 由 Android 宿主 Java 侧
+//        `getResources().getDisplayMetrics().density` 塞进来（AVD 上 = 2.625）
+//        **这是唯一在 Android 上真正拿到值的来源** ✓
+//     ② `SDL_DisplayMode.pixel_density` —— 桌面 100%/150% 都对；但 **Android 后端不填**
+//        （实测 AVD 上给 1.0，和 ① 差了 2.625 倍 ✗）
+//     ③ 兜底 1.0（dummy 驱动 / 无显示器）
+//   ⚠ **不要**用 `SDL_GetWindowDisplayScale`：Android 后端没实现，实测恒返回 1.0 ✗
+export func getPlatformDensity(): float {
+    sdl3 l = lib()
+    if l == null { return 1.0 }
+    // ① Java 宿主给的（Android）
+    string hs = l.SDL_GetHint("LENO_ANDROID_DENSITY")
+    if hs != "" {
+        float hv = _float(hs)
+        if hv >= 1.0 and hv <= 8.0 { return hv }
+    }
+    // ② 显示器模式里的（桌面）
+    int did = _int(l.SDL_GetPrimaryDisplay())
+    if did != 0 {
+        SDL_DisplayMode md = SDL_DisplayMode.malloc()
+        bool ok = l.SDL_GetDesktopDisplayMode(did, md.to_ptr())
+        if not ok { ok = l.SDL_GetCurrentDisplayMode(did, md.to_ptr()) }
+        float v = md.pixel_density
+        md.free()
+        if ok and v >= 1.0 and v <= 8.0 { return v }
+    }
+    return 1.0
+}
+
+// 兼容旧名：`getDisplayPixelDensity()` 就是"平台真实密度"
+//   （原本只查 SDL_DisplayMode，实测 Android 上拿不到 ⇒ 统一收敛到 getPlatformDensity ✓）
+export func getDisplayPixelDensity(): float { return getPlatformDensity() }
+
+// ★ 2026-11-16：**某块显示器的可用区**（已扣任务栏；任务栏在上下左右都算对 ✓）
+//   返回 x, y, w, h（**虚拟桌面**坐标：副屏在主屏左边/上边时是负值 ⇒ 别假设 ≥ 0 ✓）
+//   取不到（dummy 视频驱动 / 显示器刚拔掉）⇒ w/h 返回 0，调用方自己兜底 ✓
+export func displayUsable(int id): [int, int, int, int] {
+    var rc = SDL_Rect.malloc()
+    bool ok = lib().SDL_GetDisplayUsableBounds(id, &rc.x)
+    int x = rc.x; int y = rc.y; int w = rc.w; int h = rc.h
+    rc.free()
+    if not ok { return 0, 0, 0, 0 }
+    return x, y, w, h
+}
+// ★ 2026-11-16：**某个点所在那块显示器**的可用区 —— 多屏下摆悬浮窗（桌面歌词等）就用它：
+//   "主窗口在副屏" ⇒ 传主窗口中心，拿到的是副屏的可用区（不是主屏的 ✗）
+//   ⚠ 这里**刻意写成"先解构再逐个 return"**，不是啰嗦：
+//     2026-11-16 之前编译器**不支持直接转发**（`return 另一个多返回函数()`），会报
+//     「返回类型不匹配：期望 [int,int,int,int]，实际 [int,int,int,int]」（两端打印一模一样，
+//     根本看不出真因 —— 根因是 type_is_compatible 的"退化成第一个值"规则排在前面）。
+//     该 bug 已在语言侧修掉（Leno: src/type.c + codegen_stmt.c），但**旧版 leno.exe**
+//     （LenoVersion 里那几份）仍然会报 ⇒ 框架这里保持显式解构，谁拿旧 VM 都能编过 ✓
+export func displayUsableAt(int x, int y): [int, int, int, int] {
+    var pt = SDL_Point.malloc()
+    pt.x = x; pt.y = y
+    int id = _int(lib().SDL_GetDisplayForPoint(&pt.x))
+    pt.free()
+    if id == 0 { id = _int(lib().SDL_GetPrimaryDisplay()) }   // 点不在任何屏（理论上不会）⇒ 主屏兜底 ✓
+    var[int, int, int, int](ux, uy, uw, uh) = displayUsable(id)
+    return ux, uy, uw, uh
+}
+// 查询窗口状态标志（SDL_GetWindowFlags）
+// SDL_WINDOW_MAXIMIZED = 0x80, SDL_WINDOW_MINIMIZED = 0x40, SDL_WINDOW_FULLSCREEN = 0x01
+export func getWindowFlags(Ptr[u8] window): int { return lib().SDL_GetWindowFlags(window) }
+export func isWindowMaximized(Ptr[u8] window): bool {
+int flags = lib().SDL_GetWindowFlags(window)
+return (flags & 0x80) != 0
+}
+export func showCursor(): bool    { return lib().SDL_ShowCursor() }
+export func hideCursor(): bool    { return lib().SDL_HideCursor() }
+export func cursorVisible(): bool { return lib().SDL_CursorVisible() }
+export func warpMouse(Ptr[u8] window, float x, float y): bool { return lib().SDL_WarpMouseInWindow(window, x, y) }
+
+// 系统光标缓存：每种 kind 只创建一次并复用，避免每次 mouse motion 都
+// SDL_CreateSystemCursor 新建+SDL_SetCursor，导致 Windows 下指针闪烁与内存泄漏
+Array[int] _curKinds = []
+Array[Ptr[u8]]  _curPtrs  = []
+
+// 设置系统光标（传入 SYSTEM_CURSOR_* 常量），返回当前光标指针
+// 注意：返回的光标由缓存持有，调用方不要 destroy（会被复用）
+export func setSystemCursor(int kind): Ptr[u8] {
+    sdl3 l = lib()
+    int idx = kind
+    if idx < 0 { idx = 0 }
+    if _curKinds.len() <= idx {
+        while _curKinds.len() <= idx { _curKinds.add(0); _curPtrs.add(null) }
+    }
+    Ptr[u8] cur = _curPtrs[idx]
+    if cur != null { l.SDL_SetCursor(cur); return cur }
+    cur = l.SDL_CreateSystemCursor(kind)
+    l.SDL_SetCursor(cur)
+    _curKinds[idx] = kind
+    _curPtrs[idx]  = cur
+    return cur
+}
+
+// ==================== 集中式光标决策 ====================
+// 问题：每个控件在 mouse motion 里各自 setSystemCursor，最终光标由“最后处理的控件”决定，
+// 导致后添加的控件（如下方的 ComboBox）会把上方控件（如弹出的下拉层）手型指针覆盖成箭头。
+// 解决：控件只“请求”光标，由 Window 在每帧事件处理完后统一“应用”一次。
+// DEFAULT(0) 优先级最低，其余（POINTER/HAND/TEXT...）取较大 kind，保证非默认光标优先。
+int  _frameCursorReq   = -1
+int  _frameCursorForce = -1   // 强制光标（拖拽等场景，优先级高于所有 requestCursor）
+// ★ 2026-10-13（光标帧语义）：`_frameCursorSeen` 的语义收窄成 **"本帧要重新决定光标"**，来源**只有两个**：
+//   ① **真有鼠标移动** —— 由**窗口**在派发 motion 事件时置位（`sdl_window` 的 `_isMotion` 分支 ✓）；
+//   ② **有控件明确请求了光标** —— `requestCursor()` 自己置位 ✓。
+//   ✗ **以前 `markFrameRedraw()` 也置位** —— 那是"**要重绘**"，与"鼠标位置变了"是**两件事** ✗
+//   ⇒ 按下 / 松开 / 键盘激活 / 任何 setter 都会请求重绘 ⇒ 本帧被当成"要重算光标"，
+//     而那一刻**没有任何控件请求**（当时控件**只在 motion 里**请求 ✗）⇒ 落到下面的 DEFAULT 兜底
+//     ⇒ **光标被打回箭头** ✗
+//   —— 这就是"**鼠标移到按钮上是手型、一按下去却变成普通形状**"的真因 ✓
+//      （松开、以及"键盘 Enter 激活按钮"同样会触发；凡是"非 motion 的鼠标/键盘帧"都中 ✓）
+bool _frameCursorSeen = false
+int  _lastAppliedCursor = -1   // 自测用：**上一次真正应用**的光标 kind（-1 = 从未应用过 ✓）
+int  _lastAppliedReq    = -1   // 自测用：那次应用时 `_frameCursorReq` 的值（-1 = 无人请求 ✓）
+int  _lastAppliedForce  = -1   // 自测用：那次应用时 `_frameCursorForce` 的值（-1 = 无强制 ✓）
+
+// 每帧事件处理开始前调用，清空本帧请求
+export func resetFrameCursor() { _frameCursorReq = -1; _frameCursorForce = -1; _frameCursorSeen = false }
+
+// 本帧确实发生了鼠标移动 —— **窗口**在派发 motion 事件时调用 ✓
+//   （控件**不必**再自己调；保留此函数供"滚轮也改变了命中项"这类控件显式声明 ✓）
+export func markFrameMotion() { _frameCursorSeen = true }
+
+// 控件在视觉状态变化时调用：**只**请求下一帧重绘 ✓
+//   ★ 2026-10-13：**不再**顺带标记"鼠标动过"（那正是 光标帧语义 的病根 ✗ —— 见上面 `_frameCursorSeen` ✓）
+//   ★★ 2026-11-17：**按窗口归属** —— 有上下文时只脏"当前窗口"，不再一律全脏。
+//     背景：控件内部 100+ 处调用它（按钮 hover、TitleBar、菜单、表格…），原来一律 `requestRedraw()`
+//     ⇒ 鼠标在主窗口上挪一下、标题栏亮一下，**所有**窗口（含桌面歌词浮窗）都要整窗重绘 ✗
+//     上下文从哪来：run 循环在"派发事件给某窗口"/"渲染某窗口"前后调 `setDispatchWindow`
+//     （同一个 `_capWid`，弹层捕获区也在用），用完 `clearDispatchWindow` ✓
+//     · 有上下文（`_capWid > 0`）⇒ `requestRedrawWindow(_capWid)`：只画那个窗口 ✓
+//     · 无上下文（定时器回调 / worker 回信 / 应用在 tick 里直接调）⇒ 全局，**行为不变**（保守）
+//     · `LENO_GLOBAL_MARK=1` ⇒ 强制退回全局（线上出问题时的逃生阀；缓存一次，不每次查环境）
+int _globalMarkCached = -1
+export func globalMarkForced(): bool {
+    if _globalMarkCached < 0 {
+        _globalMarkCached = if _env("LENO_GLOBAL_MARK") != null then 1 else 0
+    }
+    return _globalMarkCached == 1
+}
+
+export func markFrameRedraw() {
+    if _capWid > 0 and not globalMarkForced() {
+        requestRedrawWindow(_capWid)
+    } else {
+        requestRedraw()
+    }
+}
+
+// ==================== 脏矩形：**已删除**（2026-11-17 晚）====================
+// 曾有一版 `markRectDirty(x,y,w,h)` + `dirtyBounds()` + `clearDirty()`，配合
+// `LENO_PARTIAL_REDRAW=1` 走"只重画脏区"的局部重绘。结论是**不做**（代码删掉，不留半成品）：
+//   · 直接画到窗口后台缓冲时，`present()` 之后旧内容不保证保留（双缓冲轮换）⇒ 只刷一小块，
+//     其它区域就闪上一帧/垃圾（用户实测"鼠标一动整窗闪烁"）；
+//   · 就算补一张 1x 离屏纹理，tooltip / toast / 焦点环 / 滚动条 / 弹层都画在脏区**之外**，
+//     局部帧会留下旧像素 ⇒ 观感依旧闪；
+//   · 脏区当时还是**全局**一份（多窗口下先渲染的窗口会把别人的脏区清掉）。
+// ⇒ 要真做，得同时满足"跨帧保留的离屏缓冲 + overlay 纳入脏区 + 脏区按窗口存 + 控件树剔除"，
+//   这是一整轮独立工作，不是加个开关。**现状：全窗重绘**，收益由分窗重绘（F4）承担 ✓
+//   （相关历史：视口裁剪那版 `renderCulled` 也已撤回，见 63c35229）
+
+// 控件命中自身敏感区域时调用：请求使用某种光标（取较大 kind）
+//   ★ 2026-10-13：请求**自己**置 seen ⇒ "只在拖拽里请求"的控件（如 Table 列宽分割线）
+//     不依赖 motion 也能被应用 ✓
+export func requestCursor(int kind) {
+    if kind > _frameCursorReq { _frameCursorReq = kind }
+    _frameCursorSeen = true
+}
+
+// 拖拽等场景强制光标：优先级高于所有 requestCursor 调用
+// 解决：拖拽中 MOVE(9) 被 TreeView 的 POINTER(11) 覆盖的问题
+export func forceFrameCursor(int kind) {
+    _frameCursorForce = kind
+    _frameCursorSeen = true
+}
+
+// 帧末统一应用：仅在**本帧要重新决定光标**时才设置（静止帧保持上帧结果，避免闪烁/覆盖）
+//   ⚠ `not _frameCursorSeen` 的早退**很重要**：按下 / 松开这种"没有请求的非 motion 帧"
+//     必须**原样沿用**上一帧的光标（以前因为 markFrameRedraw 置位而错误地重算成箭头 ✗ → 光标帧语义 ✓）
+export func applyFrameCursor() {
+    if not _frameCursorSeen { return }
+    int k = _frameCursorForce                     // 强制光标优先
+    if k < 0 {
+        k = _frameCursorReq
+        if k < 0 { k = SystemCursor.DEFAULT }   // 无任何控件请求 → 默认箭头
+    }
+    _lastAppliedReq   = _frameCursorReq           // 自测用：记下这次应用的两个来源 ✓
+    _lastAppliedForce = _frameCursorForce
+    _frameCursorForce = -1                        // 用后重置
+    _lastAppliedCursor = k                        // 自测用：记下"实际设成了哪个" ✓
+    setSystemCursor(k)
+}
+
+// ★ 自测钩子（2026-10-13）：读**上一次真正应用**的光标 kind ✓
+//   断言用法见 `leno_gui/自测/test_cursor_press.leno`：
+//     移上去 ⇒ POINTER(11)；**按下去（无 motion）⇒ 仍是 11**（修好前会变成 DEFAULT(0) ✗）；
+//     移开 ⇒ DEFAULT(0) ✓
+export func testLastAppliedCursor(): int { return _lastAppliedCursor }
+// 诊断用：上一次应用时的**两个来源**（谁把光标设成那样的 ✓）
+export func testLastAppliedReq(): int   { return _lastAppliedReq }
+export func testLastAppliedForce(): int { return _lastAppliedForce }
+
+// ==================== 重绘请求 ====================
+// 动画控件调用 requestRedraw() 请求下一帧重绘，Window 侧每帧检查并清除
+bool _redrawRequested = false
+
+// 帧计数器（每帧递增，供控件做帧内去重判断）
+int _frameId = 0
+
+// [诊断 2026-11-18] 每秒有多少次"全脏"请求 / 多少次按窗口请求 —— 由 LENO_FRAME_TRACE 读差值。
+//   为什么要它：Aria 播放时实测 63 帧/秒**全是全脏帧**（所有窗口一起画），可代码里
+//   只有两处 30fps 定时器（本该一个按窗口、一个早退）⇒ 必须量出真实请求速率再改 ✓
+export var _dbgGlobalReqs = 0
+export var _dbgWinReqs = 0
+
+export func requestRedraw() { _redrawRequested = true; _dbgGlobalReqs = _dbgGlobalReqs + 1 }
+
+// 只看不消费：本帧有没有"全脏"请求（run 循环用 —— **必须等真出帧了才 consume**，
+//   否则这次请求会被帧率节流吞掉：`consume` 把标志清了、帧却没画 ⇒ 那次重绘永久丢失 ✗）
+export func hasGlobalRedraw(): bool { return _redrawRequested }
+
+// ★ 2026-11-17（F4）：**按窗口**请求重绘。
+//   原来只有一个进程级的 `_redrawRequested` ⇒ run 循环里 consume 一次就把**所有**窗口
+//   整窗重绘一遍。实测后果（Aria 桌面歌词 20fps）：小浮窗每帧都在拖着卡片墙那个重窗口
+//   一起重绘 —— CPU 3% → 10%，而且主窗口一帧要 ~28ms，浮窗还会被拖慢（"有些歌平顺
+//   有些不平顺"的一半原因）。
+//   现在的口径：
+//     · `requestRedrawWindow(wid)`：只脏这一个窗口（应用/定时器知道自己在哪个窗口时用它）；
+//     · `requestRedraw()`：保持原义 = **所有**窗口脏（控件内部没有窗口上下文，只能这样）；
+//     · 两者同时存在时以"全脏"为准（保守：宁可多画，不可漏画）。
+Array[int] _redrawWids = []
+
+export func requestRedrawWindow(int wid) {
+    if wid <= 0 { _redrawRequested = true; _dbgGlobalReqs = _dbgGlobalReqs + 1; return }   // 拿不到窗口 id ⇒ 退化成全脏
+    _dbgWinReqs++
+    if not _redrawWids.has(wid) { _redrawWids.add(wid) }
+}
+
+// run 循环入口用：有没有"某个窗口欠一帧"
+export func hasWindowRedraw(): bool { return _redrawWids.len() > 0 }
+
+// ★ 2026-11-18：run 循环要"先看有没有请求、再决定画不画"（不能先 take，否则被窗口级
+//   动画节流挡下时那个请求就丢了）⇒ 补两个小接口：只看、画完再消费 ✓
+export func hasWindowRedrawFor(int wid): bool {
+    if _redrawRequested { return true }
+    return _redrawWids.has(wid)
+}
+export func dropWindowRedraw(int wid) {
+    int idx = _redrawWids.index_of(wid)
+    if idx >= 0 { _redrawWids.remove(idx) }
+}
+
+// ==================== 窗口级「最小出帧间隔」（2026-11-18）====================
+// 用途：小动画（封面自转 / 波形 / 呼吸灯）不该把**整页**按 60fps 重绘。
+//   控件在 render 里调 `setFrameGap(40)` ⇒ run 循环把这个窗口压到 ~25fps；
+//   不调（或调 0）⇒ 恢复不限（仍受窗口 maxFPS 的全局节流约束 ✓）。
+// 为什么按窗口：同一次循环里主窗可能在播动画、桌面歌词只要 30fps、对话框根本不动，
+//   用一个全局帧率就只能取最严的那个 ⇒ 白烧 CPU ✗（正是老机器 30~40% 的成因）
+// 记录方式：dispatch 期间只有一个"当前窗口" ⇒ 单变量足够，run 渲染完读一次存进自己的数组。
+var _capGapMs = 0
+export var _dbgGapCalls = 0     // [诊断] 非 0 的 setFrameGap 调用次数（看动画控件到底有没有每帧声明）
+export func setFrameGap(int ms) {
+    _capGapMs = if ms < 0 then 0 else ms
+    if _capGapMs > 0 { _dbgGapCalls = _dbgGapCalls + 1 }
+}
+export func frameGap(): int { return _capGapMs }
+
+// run 循环逐窗口用：这个窗口这一帧要不要画（画完就把它的标记消掉）
+export func takeWindowRedraw(int wid): bool {
+    if _redrawRequested { return true }               // 全脏：不清标记，帧末统一清
+    int idx = _redrawWids.index_of(wid)
+    if idx < 0 { return false }
+    _redrawWids.remove(idx)
+    return true
+}
+
+// 帧末：本帧已经按"全脏"画过 ⇒ 窗口级标记也一并作废（它们已经被覆盖）
+export func clearWindowRedraws() { _redrawWids = [] }
+export func consumeRedrawRequest(): bool {
+    if _redrawRequested { _redrawRequested = false; return true }
+    return false
+}
+export func frameId(): int { return _frameId }
+export func advanceFrame() { _frameId = _frameId + 1 }
+
+// ==================== 弹层事件捕获区 ====================
+// 问题：ComboBox 弹层是覆盖在其它控件之上的 overlay。当弹层展开并压在某 ListBox/Edit 之上时，
+// 弹层范围内的滚轮/鼠标事件仍会被下层控件处理（窗口把同一事件派发给所有控件），
+// 导致“在弹层上滚轮，下层列表却跟着滚”。
+// 解决：展开弹层的 ComboBox 把弹出矩形登记为捕获区；下层控件只要事件落在“他人的捕获区”内就忽略。
+// 注意：捕获区在 render 阶段登记、在 render 阶段开始前清空，跨帧持久（事件处理在 render 之前，
+// 用的是上一帧 render 登记的捕获区），从而不受控件处理顺序影响。
+// ★ 2026-10-07 修：捕获区**按窗口隔离** ✗✗
+//   早先是**全局一块**矩形 ✗ ⇒ 多窗口时会互相误伤：A 窗口开着歌单浮层，B 窗口里**同一个屏幕矩形**
+//   也会忽略鼠标 ✗（而且渲染循环是**每窗口**清一次 ⇒ 只有最后渲染那个窗口的登记能活到下一拍 ✗）。
+//   ⇒ 现在每块登记都带**归属窗口**；判定时只看"当前上下文窗口"那一块 ✓
+//     （上下文由窗口主循环用 `setDispatchWindow` 在派发/渲染前后设 ✓ 见 sdl_window ✓）。
+//   ⇒ 没有上下文（应用/自检代码直接调 `inPopupCapture`，或在回调里直投 `lb.process(ev)` ✓）
+//     落到"无窗口"那一槽（-1）⇒ 正常查不到 ⇒ 返回 false ✓ —— 这也正是应用侧"直投"能生效的原因 ✓
+Array[Array[float]] _popupCaps = []   // 每项 [窗口id, x, y, w, h]（窗口id = -1 表示"无窗口上下文" ✓）
+int _capWid = -1                      // 当前派发/渲染上下文窗口（-1 = 不在窗口循环里 ✓）
+
+// 由窗口主循环在"派发/渲染某个窗口"前后设置（框架内部用 ✓；自检也可用 ⇒ 故一并转出 ✓）
+export func setDispatchWindow(int wid) { _capWid = wid }
+export func clearDispatchWindow() { _capWid = -1 }
+// 自测/诊断用：当前"派发/渲染上下文窗口"（-1 = 不在任何窗口上下文里）
+export func dispatchWid(): int { return _capWid }
+
+// 登记本窗口的弹层矩形（★ 2026-12-08：改为**可叠加**——同窗口同时可能有下拉 + 菜单 +
+//   右键菜单，旧实现"后登记覆盖先登记"会让先开的弹层失去输入压制 ✗）
+export func setPopupCapture(float x, float y, float w, float h) {
+    // ★★ 2026-10-18 修（用户实测："歌单有时右击不出菜单"）：
+    //   **没有派发上下文时一律不登记** ✗ —— 应用在事件回调里"直投"浮层（`lb.process(ev)`）
+    //   时 `_capWid = -1`；若这时登记，就会写进"无窗口"那一槽，而那个槽**永远不会被清**
+    //   （窗口渲染前只清自己 wid 的那块 ✓）⇒ 之后所有直投事件都被它挡住 ✗✗
+    //   现象：右键菜单**只能弹一次**，关掉后再右击就再也不出来（左键/滚轮同样被挡 ✓）。
+    //   对齐文件头的设计：那一槽本来就该"查不到"（见上面的说明 ✓），**只读不写** ✓
+    if _capWid < 0 { return }
+    float key = _float(_capWid)
+    // 同一帧内重复登记同一块（同一个弹层被画两次）⇒ 跳过，避免表无限增长
+    for _popupCaps to c {
+        if c[0] == key and c[1] == x and c[2] == y and c[3] == w and c[4] == h { return }
+    }
+    _popupCaps.add([key, x, y, w, h])
+}
+
+// 撤掉本窗口的登记（窗口主循环每帧渲染前调 ✓）；没有上下文时保守全清 ✓
+export func clearPopupCapture() {
+    if _capWid < 0 { _popupCaps = []; return }
+    float key = _float(_capWid)
+    Array[Array[float]] keep = []
+    for _popupCaps to c { if c[0] != key { keep.add(c) } }
+    _popupCaps = keep
+}
+
+// 窗口销毁时把它那一块清掉（否则残留在表里 ✗ —— 虽然不会再被命中，但会一直占着 ✓）
+export func dropPopupCaptures(int wid) {
+    float key = _float(wid)
+    Array[Array[float]] keep = []
+    for _popupCaps to c { if c[0] != key { keep.add(c) } }
+    _popupCaps = keep
+}
+
+// 事件点是否落在**当前上下文窗口**的捕获区里
+export func inPopupCapture(float mx, float my): bool {
+    float key = _float(_capWid)
+    for _popupCaps to c {
+        if c[0] == key and mx >= c[1] and mx <= c[1] + c[3] and my >= c[2] and my <= c[2] + c[4] { return true }
+    }
+    return false
+}
+
+// ★ 2026-12-06：当前派发窗口是否有**已展开的弹层**（= 上一帧 render 登记过捕获区）。
+//   子控件路由（sdl_route）用它决定：弹层开着 ⇒ 保持广播，让弹层主人能收到"点外面"关掉菜单/下拉。
+export func hasPopupCapture(): bool {
+    float key = _float(_capWid)
+    for _popupCaps to c {
+        if c[0] == key { return true }
+    }
+    return false
+}
+
+// ★ 2026-12-06：**行内编辑态**（Table / TreeView 的内嵌 Edit 正在编辑）。
+//   为什么需要：这两个控件靠"收到控件外面的 mouse-down"提交编辑（点外面提交 ✓）。
+//   命中路由会把那条 down 只投给命中的别的控件 ⇒ 行内编辑永远收不到 ⇒ 一直停在编辑态 ✗。
+//   编辑中让路由退回广播（与弹层捕获同口径）⇒ 编辑控件能收到"点外面"，其余控件也与旧行为一致。
+//   用计数而不是 bool：多个控件（甚至多个窗口）同时编辑也不会互相清掉；都是短生命周期状态。
+int _inlineEdits = 0
+export func beginInlineEdit() { _inlineEdits = _inlineEdits + 1 }
+export func endInlineEdit() { if _inlineEdits > 0 { _inlineEdits = _inlineEdits - 1 } }
+export func hasInlineEdit(): bool { return _inlineEdits > 0 }
+
+// 弹出消息框
+export func showMessageBox(string title, string msg, int flags = 0) {
+    sdl3 l = lib()
+    l.SDL_ShowSimpleMessageBox(flags, title, msg, null)
+}
+
+export func getClipboardText(): string { return lib().SDL_GetClipboardText()}
+export func setClipboardText(string text): bool { return lib().SDL_SetClipboardText(text) }
+
+export func getPerfCounter(): int { return lib().SDL_GetPerformanceCounter()}
+export func getPerfFrequency(): int { return lib().SDL_GetPerformanceFrequency() }
+export func getTicksNS(): int { return lib().SDL_GetTicksNS() }
+export func hasClipboardText(): bool { return lib().SDL_HasClipboardText() }
+
+export enum FlashOp { CANCEL = 0; BRIEFLY = 1; UNTIL_FOCUSED = 2 }
+
+// TrayEntryFlags — SDL3 系统托盘条目类型
+// 注意：DISABLED(0x80000000) 和 CHECKED(0x40000000) >= 2^31，
+// 编译器 enum 成员值已使用 int64_t 存储，支持 >= 2^31 的位标志（原 int 截断 bug 已修复，见 BUG_TRAY_COMPILER.md）
+export enum TrayEntryFlag {
+    BUTTON   = 0x00000001
+    CHECKBOX = 0x00000002
+    SUBMENU  = 0x00000004
+    DISABLED = 0x80000000
+    CHECKED  = 0x40000000
+}
+
+// ==================== 无边框窗口的 DWM 阴影（Windows）====================
+// 为什么要有：TitleBar 会把窗口改成无边框（SDL_SetWindowBordered(false)，样式保留
+//   WS_POPUP | WS_THICKFRAME）。Windows 上这种无边框窗口**没有** DWM 阴影 ⇒ 和系统里
+//   其它窗口并排时明显"贴"在桌面上（用户实测反馈："为什么别的窗口有黑阴影，我的没有"）。
+// 官方做法（Steam / VS2012 同款）：
+//     样式保持 WS_POPUP | WS_THICKFRAME，再 DwmExtendFrameIntoClientArea({1,1,1,1})
+//   ⇒ DWM 把这个窗口当"有框"来画，阴影（以及顺带的最小化动画）就回来了。
+//   ⚠ Win10 上可能多出 1px 白边（Win11 无此问题）；窗口内容全区自绘，不影响布局。
+//   其它平台 no-op（dwmapi.dll 加载失败直接跳过，不影响功能）。
+clib dwmapi_shadow {
+    i32 DwmExtendFrameIntoClientArea(Ptr[u8] hwnd, Ptr[u8] margins)   // HRESULT
+}
+
+dwmapi_shadow? g_dwm = null
+bool g_dwmTried = false
+
+func dwm(): dwmapi_shadow? {
+    if _os() != "windows" { return null }
+    if not g_dwmTried {
+        g_dwmTried = true
+        try { g_dwm = ffi.load("dwmapi.dll") } catch e { g_dwm = null }
+    }
+    return g_dwm
+}
+
+// 给无边框窗口开 DWM 阴影（可重复调用；取不到 dwmapi / 非 Windows 时静默跳过）
+//   ⚠ 入参是 **SDL_Window***（与 `SDL_SetWindowBordered` 同一口径），不是 HWND ——
+//     DwmExtendFrameIntoClientArea 要的是 HWND，必须经 SDL_GetWindowProperties 取
+//     "SDL.window.win32.hwnd"（直接传 SDL_Window* 会 E_INVALIDARG = 0x80070057，实测）。
+export func enableWindowShadow(Ptr[u8] sdlWindow) {
+    if sdlWindow == null { return }
+    var l = dwm()
+    if l == null { return }
+    sdl3 sdl = lib()
+    int props = sdl.SDL_GetWindowProperties(sdlWindow)
+    if props == 0 { return }
+    Ptr[u8] hwnd = sdl.SDL_GetPointerProperty(props, "SDL.window.win32.hwnd", null)
+    if hwnd == null { return }
+    // MARGINS { left:1, right:1, top:1, bottom:1 } —— 4 × i32 = 16 字节
+    Ptr[u8] m = ffi.malloc(16)
+    if m == null { return }
+    ffi.write_int(m, 0, 1)
+    ffi.write_int(m, 4, 1)
+    ffi.write_int(m, 8, 1)
+    ffi.write_int(m, 12, 1)
+    l.DwmExtendFrameIntoClientArea(hwnd, m)
+    ffi.free(m)
+}

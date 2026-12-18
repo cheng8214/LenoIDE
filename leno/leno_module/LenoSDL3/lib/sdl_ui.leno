@@ -1,0 +1,1089 @@
+// sdl_ui.leno —— 从 .ui(JSON) 建窗口（★ 2026-12-06）
+//
+// 口径：**一个窗口一个 .ui 文件**；.ui 只描述"结构 + 属性"，行为留在 .leno 里按 id 绑定。
+// 为什么这么做：设计器直接编辑 JSON ⇒ 不需要"扫描源码 / 定点改写文本"那一整套，
+//   结构、属性、层级都是数据，改哪里就是改哪里（不再有 locate_prop 这类脆弱环节）。
+//
+// 用法：
+//   var w = SDL3.load_ui("ui/main.ui")
+//   w.on_click("btnClaim", func() { ... })
+//   w.find("status").set_text("...")
+//   w.win.run(..., func(Renderer r) { r.clearColor(w.bg) })
+//
+// .ui 格式（JSON）：
+//   {
+//     "title": "我的窗口", "w": 620, "h": 720, "bg": "#1B1C22", "resizable": true,
+//     "children": [
+//       { "id": "cardA", "type": "Panel", "x": 24, "y": 56, "w": 572, "h": 112,
+//         "bg_color": "#1C1E26", "radius": 10,
+//         "children": [ { "id": "title", "type": "Label", "x": 44, "y": 74, "text": "账号" } ] },
+//       { "id": "btnClaim", "type": "Button", "x": 24, "y": 184, "w": 130, "h": 38,
+//         "text": "立即签到", "type": "primary" }
+//     ]
+//   }
+//   · 布局容器（HBox/VBox）的子项可以用 "basis"/"grow"/"shrink"/"align"/"expand" 控制尺寸
+//   · "titlebar": true + "titlebar_h": 32 → 挂自绘标题栏（sdl_titlebar），内容自动从下方开始
+//   · 颜色写成 "#RRGGBB" 或 "#RRGGBBAA"
+import dirs
+import files
+import jsons
+import strings
+
+import "sdl_core.leno" as core
+use core.(Color, WindowFlag)
+import "sdl_image.leno" as img       // 2026-12-12：窗口图标（icon 属性）要真的设到窗口上
+import "sdl_window.leno" as wnd
+use wnd.(Window)
+import "sdl_widget.leno" as wgt
+import "sdl_schema.leno" as sch       // ★ 控件属性单一来源（键/类型/作用域）
+use wgt.Widget
+import "sdl_button.leno" as btn
+use btn.Button
+import "sdl_label.leno" as lbl
+use lbl.Label
+import "sdl_edit.leno" as edt
+use edt.Edit
+import "sdl_checkbox.leno" as chk
+use chk.CheckBox
+import "sdl_radio.leno" as rb
+use rb.RadioButton
+import "sdl_slider.leno" as sld
+use sld.Slider
+import "sdl_progress.leno" as prg
+use prg.ProgressBar
+import "sdl_combobox.leno" as cbb
+use cbb.ComboBox
+import "sdl_imageview.leno" as iv
+use iv.ImageView
+import "sdl_canvas.leno" as cnv
+use cnv.Canvas
+import "sdl_panel.leno" as pnl
+use pnl.Panel
+import "sdl_layout.leno" as lay
+use lay.(HBox, VBox, AnchorBox)
+import "sdl_scrollview.leno" as scv
+use scv.ScrollView
+// ★ 2026-12-06：设计器工具箱里的控件要能真的被 .ui 建出来（原来只认 13 种，
+//   开关/链接/列表/数值框/分隔线/环形进度/分组框/卡片/选项卡全被 Panel 兜底 ⇒
+//   "设计器里拖进去，跑起来变成一块面板"）。这里把剩下的实现也接上。
+import "sdl_toggle.leno" as tgl
+import "sdl_linkbutton.leno" as lnk
+import "sdl_listbox.leno" as lb
+import "sdl_spinbox.leno" as spb
+import "sdl_separator.leno" as sep
+import "sdl_ring.leno" as ring
+import "sdl_groupbox.leno" as gbx
+import "sdl_card.leno" as crd
+import "sdl_tab.leno" as tab
+// ★ 2026-12-11：Table 进 .ui —— 以前 .ui 里声明 Table 会被 Panel 兜底（"设计器里是表格、
+//   跑起来变一块空面板"），应用只能代码里 createTable 再手工挂上去（CacheSweep 就是这么绕的）。
+import "sdl_table.leno" as tbl
+use tbl.Table
+import "sdl_overlay_dialog.leno" as ovd
+use ovd.OverlayDialog
+// ★ 2026-12-08：.ui 也能加载成**真对话框窗口**（OS 级弹窗，可拖出主窗口）
+import "sdl_dialog.leno" as dlgw
+// ★ 2026-12-12：.ui 根级 titlebar:true → 给窗口挂自绘标题栏（和对话框同款联动）
+import "sdl_titlebar.leno" as tbar
+use tbar.TitleBar
+import "sdl_menu.leno" as menuLib
+use menuLib.MenuBar
+import "sdl_event.leno" as evt
+use evt.Event
+import "sdl_renderer.leno" as rr
+use rr.Renderer
+use tgl.Toggle
+use lnk.LinkButton
+use lb.ListBox
+use spb.SpinBox
+use sep.Separator
+use ring.RingProgress
+use gbx.GroupBox
+use crd.Card
+use tab.TabControl
+
+// ==================== 工具 ====================
+
+func _hex_digit(string c): int {
+    int b = c.byte(0)
+    if b >= 48 and b <= 57 { return b - 48 }
+    if b >= 97 and b <= 102 { return b - 87 }
+    if b >= 65 and b <= 70 { return b - 55 }
+    return -1
+}
+
+func _hex_byte(string h, int i): int {
+    if i + 1 >= h.len() { return -1 }
+    int hi = _hex_digit(h[i])
+    int lo = _hex_digit(h[i + 1])
+    if hi < 0 or lo < 0 { return -1 }
+    return hi * 16 + lo
+}
+
+// "#RRGGBB" / "#RRGGBBAA" → Color（内部 ARGB）
+func parse_color(any v, Color fb): Color {
+    if not (v is string) { return fb }
+    string h = strings.trim(v as string)
+    if h.starts_with("#") { h = h.slice(1, h.len() - 1) }
+    if h.len() != 6 and h.len() != 8 { return fb }
+    int r = _hex_byte(h, 0)
+    int g = _hex_byte(h, 2)
+    int b = _hex_byte(h, 4)
+    int a = 255
+    if h.len() == 8 { a = _hex_byte(h, 6) }
+    if a < 0 or r < 0 or g < 0 or b < 0 { return fb }
+    return (a << 24) | (r << 16) | (g << 8) | b
+}
+
+func _num(any v, float def): float {
+    if v is int => i { return _float(i) }
+    if v is float => f { return f }
+    return def
+}
+
+// 建控件用的 opts（白名单键；颜色串转 Color）
+// ★ 2026-12-06：键表按各 `createXxx` 的 `@optkeys`（见 SDL3.leno）**放宽到标量全集** ——
+//   LenoIDE 设计器可以在属性页给控件新增/修改这些键；这里不认的键，写进 .ui 也不会生效，
+//   那就成了"设计器改了、跑起来没变化"（等于骗人）。数组键（items/tabs）单独处理。
+// 建控件用的 opts —— ★ 2026-12-08：**完全由 sdl_schema 决定**（不再手抄白名单）
+//   · scope=widget/both 的键进 createXxx；按 kind 转成 int/float/bool/string/color
+//   · scope=size（w/h）由 _build_children 创建后 set_size（Label/Button 传 w 会警告）
+//   · scope=data（items/tabs）单独处理；scope=layout（basis/grow/…）走 _add_opts
+//   · "style" 是 .ui 的按钮样式键 ⇒ 映射回 createButton 的 type
+// 枚举 choices 两种口径：纯数字（ListBox.mode / font_style）控件要 int，
+// 标识符（RingProgress.mode = idle/sweep/value）控件要 string —— 按选项形态还原 ✓
+func _numeric_choices(Array[string] ch): bool {
+    if ch.len() == 0 { return false }
+    for ch to c {
+        if c == "" { return false }
+        for c.len() to i {
+            string digit = c.slice(i, i)
+            if digit < "0" or digit > "9" { return false }
+        }
+    }
+    return true
+}
+
+func _widget_opts(Dict d): Dict[string, any] {
+    Dict[string, any] o = {}
+    string typ = _str(d.get("type", ""))
+    for d.keys() to kk {
+        string k = _str(kk)
+        if k == "type" or k == "w" or k == "h" or k == "children" or k == "on" or k == "id" { continue }
+        // ⚠ "type" 在 .ui 里已经被"控件类型"占用了 ⇒ 按钮样式写 "style": "primary"
+        if k == "style" { o.set("type", _str(d.get(k, ""))); continue }
+        string scope = sch.key_scope(typ, k)
+        if scope != "widget" and scope != "both" { continue }   // layout/data/meta/size 都不进 create
+        string kind = sch.typed_kind(typ, k)
+        switch kind {
+            case "int" {
+                // ★ 2026-12-09 修：schema 的枚举项在 KeySpec 里是 int 索引，但 .ui 里
+                //   写的是名字（如 RingProgress 的 "mode": "value"）。旧代码直接 _int("value")
+                //   ⇒ 静默变 0（idle），圆环永远不画进度弧 ✗。按 choices 映射回索引 ✓
+                var raw = d.get(k, null)
+                Array[string] ch = sch.key_choices_for(typ, k)
+                if ch.len() > 0 and raw is string {
+                    string sv = raw as string
+                    bool numeric = _numeric_choices(ch)
+                    bool mapped = false
+                    for ch.len() to ci {
+                        if ch[ci] == sv {
+                            if numeric { o.set(k, _int(sv)) } else { o.set(k, sv) }
+                            mapped = true
+                            break
+                        }
+                    }
+                    if mapped { continue }
+                }
+                o.set(k, _int(_num(raw, 0.0)))
+            }
+            case "float" {
+                o.set(k, _num(d.get(k, null), 0.0))
+            }
+            case "bool" {
+                // 只收真布尔（老行为：字符串 "true" 不当布尔用 ✓）
+                if d.get(k, false) is bool { o.set(k, d.get(k, false) as bool) }
+            }
+            case "color" {
+                Color c = parse_color(d.get(k, null), 0)
+                if c != 0 { o.set(k, c) }
+            }
+            case "string" {
+                o.set(k, _str(d.get(k, "")))
+            }
+        }
+        // array/dict（items/tabs/on）单独处理
+    }
+    // ★ 2026-12-08：`.ui` 的 x/y/w/h 是**控件框坐标** ⇒ Label 的 居中/靠右 必须按框宽算
+    //   （手写代码里 Label 的 x 是文字锚点，给固定宽度的标签设居中会跑到框左边 ✗）。
+    //   只在 .ui 场景默认打开 align_box；手写 createLabel 保持锚点语义 ⇒ 老程序零变化 ✓
+    if typ == "Label" and d.has("align") { o.set("align_box", true) }
+    // 数组键：ComboBox / ListBox 的 items、TabControl 的 tabs
+    for ["items", "tabs"] to ak {
+        if not d.has(ak) { continue }
+        var it = d.get(ak, null)
+        if it is Array {
+            Array[string] arr = []
+            for it as Array to e {
+                if e is string { arr.add(e as string) } else { arr.add(_str(e)) }
+            }
+            o.set(ak, arr)
+        }
+    }
+    // ★ 2026-12-11：Table 的数组键（schema 里是 data 作用域，上面的通用循环不收）：
+    //   headers = 表头文字；col_widths / col_ratios = 列宽（像素 / 比例）；rows = 初始行。
+    //   Table.set 对这几个键都有 `is Array[float]` / `Array[Array[string]]` 的类型守卫，
+    //   这里按守卫口径转好再给，避免"类型不符 ⇒ 静默丢弃"。
+    if typ == "Table" {
+        if d.get("headers", null) is Array => hs {
+            Array[string] hh = []
+            for hs to h { hh.add(_str(h)) }
+            o.set("headers", hh)
+        }
+        for ["col_widths", "col_ratios"] to wk {
+            if d.get(wk, null) is Array => ws {
+                Array[float] ff = []
+                for ws to v { ff.add(_num(v, 0.0)) }
+                o.set(wk, ff)
+            }
+        }
+        if d.get("rows", null) is Array => rws {
+            Array[Array[string]] rr2 = []
+            for rws to one {
+                if not (one is Array) { continue }
+                Array[string] cells = []
+                for one as Array to c { cells.add(_str(c)) }
+                rr2.add(cells)
+            }
+            o.set("rows", rr2)
+        }
+        if d.get("row_images", null) is Array => ris {
+            Array[string] imgs = []
+            for ris to v { imgs.add(_str(v)) }
+            o.set("row_images", imgs)
+        }
+    }
+    return o
+}
+
+// 对外：`.ui` 节点 dict → createXxx 的 opts（LenoIDE 设计器预览复用同一份键表 ⇒ 不再漂移）
+export func opts_of(Dict d): Dict[string, any] { return _widget_opts(d) }
+
+// ★ 2026-12-06：控件类型 → 可绑定事件名。
+//   为什么放在框架：LenoIDE 双击弹窗要列"这个控件支持什么事件"，运行时 bind 要按事件派发。
+//   两边各写一份必然漂移（弹窗列了 change、运行时却不绑 ⇒ 选完没反应），所以共用这一张表。
+//   事件名统一小写短名：click / text / change；带参控件在 bind 里适配成零参回调。
+export func ui_events(string typ): Array[string] {
+    if typ == "Button" or typ == "LinkButton" or typ == "ImageView" or typ == "RingProgress" {
+        return ["click"]
+    }
+    if typ == "Edit" { return ["click", "text"] }
+    if typ == "ComboBox" or typ == "TabControl" { return ["change"] }
+    if typ == "Slider" or typ == "SpinBox" { return ["change"] }
+    if typ == "CheckBox" or typ == "RadioButton" or typ == "Toggle" { return ["change"] }
+    if typ == "ListBox" { return ["change"] }
+    return []
+}
+
+// 布局参数（给 add() 用，不能塞进 createXxx 的 opts）
+func _add_opts(Dict d): Dict[string, any] {
+    Dict[string, any] o = {}
+    for ["basis", "grow", "shrink"] to k {
+        if d.has(k) { o.set(k, _num(d.get(k, null), 0.0)) }
+    }
+    if d.has("align") { o.set("align", _int(_num(d.get("align", null), 0.0))) }
+    // ★ 2026-12-08：锚点容器（AnchorBox）的子项用 left/top/right/bottom 定位，
+    //   centerX/centerY 是"居中"开关 —— 与 sdl_layout 的 AnchorBox.relayout 同一套键 ✓
+    for ["left", "top", "right", "bottom"] to k {
+        if d.has(k) { o.set(k, _num(d.get(k, null), -1.0)) }
+    }
+    for ["centerX", "centerY"] to k {
+        if d.has(k) and d.get(k, false) is bool { o.set(k, d.get(k, false) as bool) }
+    }
+    if d.has("expand") and d.get("expand", false) is bool {
+        o.set("expand", d.get("expand", false) as bool)
+    }
+    return o
+}
+
+// ==================== 控件工厂（type → createXxx） ====================
+// 用 switch 而不是一长串 if：类型名集中在一张表里，加控件只加一行 case；
+//   漏了也不会静默 —— 落到 default 下的 Panel 兜底（至少能看到一个框、不崩 ✓）。
+func _create(string typ, Dict o): Widget? {
+    switch typ {
+        case "Button"       { return btn.createButton(o) }
+        case "Label"        { return lbl.createLabel(o) }
+        case "Edit"         { return edt.createEdit(o) }
+        case "CheckBox"     { return chk.createCheckBox(o) }
+        case "RadioButton"  { return rb.createRadioButton(o) }
+        case "Slider"       { return sld.createSlider(o) }
+        case "ProgressBar"  { return prg.createProgressBar(o) }
+        case "ComboBox"     { return cbb.createComboBox(o) }
+        case "ImageView"    { return iv.createImageView(o) }
+        case "Canvas"       { return cnv.createCanvas(o) }
+        case "ScrollView"   { return scv.createScrollView(o) }
+        case "HBox"         { return lay.createHBox(o) }
+        case "VBox"         { return lay.createVBox(o) }
+        // ★ 2026-12-08：锚点容器（子项按 left/top/right/bottom 贴边，窗口缩放时跟随）
+        case "AnchorBox"    { return lay.createAnchorBox(o) }
+        // ★ 2026-12-06：工具箱里其余的控件也接上（见文件头 import 段注释）
+        case "Toggle"       { return tgl.createToggle(o) }
+        case "LinkButton"   { return lnk.createLinkButton(o) }
+        case "ListBox"      { return lb.createListBox(o) }
+        case "SpinBox"      { return spb.createSpinBox(o) }
+        case "Separator"    { return sep.createSeparator(o) }
+        case "RingProgress" { return ring.createRingProgress(o) }
+        case "GroupBox"     { return gbx.createGroupBox(o) }
+        case "Card"         { return crd.createCard(o) }
+        case "TabControl"   { return tab.createTabControl(o) }
+        // ★ 2026-12-11：Table（表格）—— 列/表头/行都是数组键，见 _widget_opts 的 Table 分支
+        case "Table"        { return tbl.createTable(o) }
+        // Panel 及未知类型都用 Panel 兜底（至少能看到一个框、不崩）
+        default             { return pnl.createPanel(o) }
+    }
+}
+
+// 去重追加（同一个 handler 名被多个节点用到时只报一次）
+func _add_once(Array[string] arr, string s) {
+    for arr to x { if x == s { return } }
+    arr.add(s)
+}
+
+// ==================== UiWindow ====================
+export struct UiWindow {
+    Window win
+    // .ui overlay（kind: "overlay"）加载出来的浮层；普通窗口为 null
+    OverlayDialog? ov = null
+    // ★ 2026-12-12：.ui 根 titlebar:true 时挂上的自绘标题栏（代码里可继续改标题/动作按钮）
+    TitleBar? titleBar = null
+    // 根 titlebar_menus 建出来的嵌入式菜单；菜单项 handler 走和控件一样的 pending/bind 对账
+    MenuBar? menuBar = null
+    Dict[string, string] menuItemHandler = {}
+    // ★ 2026-12-08：真对话框窗口（load_ui_dialog）——OS 级弹窗；普通窗口/浮层为 null
+    Window? dlgWin = null
+    bool isDialogWin = false
+    // ★ 2026-12-08：对话框是**模态**还是**非模态**（.ui 里 "modal": false 就是非模态）
+    //   模态 = 独占输入（runModal，主窗口此时不响应）；非模态 = 独立窗口、主窗口照常可用
+    bool dlgModal = true
+    bool _dlgOpen = false
+    func():void dlgOnClose = null
+    Dict[string, any] byId = {}
+    Color bg = #FFFFFFFF
+    string path = ""
+    // .ui 节点里 "on": {"事件": "handler名"} 的待绑定清单：[id, 事件名, handler 名]
+    // load 时只收集不执行 —— 回调要等代码的 w.bind({...}) 注册进来才能兑现。
+    Array[Array[string]] pending = []
+    Dict[string, bool] boundNames = {}   // bind() 成功兑现过的 handler 名
+    // ★ 2026-12-06 实测：设计器为每个控件插一段 w.bind({...})，一个窗口常有多次 bind。
+    //   原来每次 bind 都拿"当前这一小撮 handler"去校验 pending 里所有名字 ⇒ 先绑 A 时误报 B 缺失，
+    //   再绑 B 时又误报 A 缺失（用户实测：两个回调都在跑，却各报一次未绑定）。
+    //   现在把多次 bind 注册的名字累积起来；没注册到的留到 win.run 前统一对账。
+    Dict[string, any] handlers = {}      // 多次 w.bind 汇总（同名后写覆盖，便于改签名重试）
+    Dict[string, bool] applied = {}      // 已兑现的 pending 项（id|事件|handler），避免重复注册同一回调
+    Dict[string, bool] reported = {}     // 已报过错的名字，避免每次 bind 重复刷屏
+    bool _checked_unbound = false        // show() 里做过一次"未绑定对账"（见 show 的说明）
+    bool _checkedUnused = false          // 反方向对账（代码 bind 了但 .ui 没声明）只报一次
+
+    func find(string id): any { return byId.get(id, null) }
+
+    // ---- overlay / 对话框便捷入口（普通窗口调用是空操作）----
+    // ★ 2026-12-08：首次 show() 时对一次账 —— .ui 里声明了 "on"、但代码里**从没 bind 过**
+    //   这些名字（最常见：浮层只写了 load_ui_overlay + show()，忘了调 attach(...)）⇒
+    //   明确打印错误。此前这种情况是**完全静默**的：用户点按钮没有任何反应，也不知道为什么
+    //  （LenoIDE 实测踩到）。提前对账比 win.run 前的终检更早，也覆盖浮层（浮层没有 beforeRun）。
+    //   ⚠ 顺序要求：先 attach/bind，再 show()（写反了就只会在第一次 show 时报这一条）。
+    func show() {
+        if not self._checked_unbound {
+            self._checked_unbound = true
+            self.report_unbound()
+            self.report_unused()
+        }
+        if self.ov is OverlayDialog => d { d.show(); return }
+        if self.isDialogWin { _dialog_show(self) }
+    }
+    func hide() {
+        if self.ov is OverlayDialog => d { d.hide(); return }
+        var dv = self.dlgWin
+        if dv is Window => dw { if dw.ok { dw.hide() } }
+    }
+    func close() {
+        if self.ov is OverlayDialog => d { d.close(); return }
+        _dialog_close(self)
+    }
+    func on_close(func():void cb) {
+        if self.ov is OverlayDialog => d { d.on_close(cb); return }
+        self.dlgOnClose = cb
+    }
+    func dialog(): OverlayDialog? { return self.ov }
+
+    // 类型化取控件（找不到 → null；调用方判空）
+    func button(string id): Button? {
+        var v = byId.get(id, null)
+        if v is Button => b { return b }
+        return null
+    }
+    func label(string id): Label? {
+        var v = byId.get(id, null)
+        if v is Label => l { return l }
+        return null
+    }
+    func edit(string id): Edit? {
+        var v = byId.get(id, null)
+        if v is Edit => e { return e }
+        return null
+    }
+    func combo(string id): ComboBox? {
+        var v = byId.get(id, null)
+        if v is ComboBox => c { return c }
+        return null
+    }
+    func checkbox(string id): CheckBox? {
+        var v = byId.get(id, null)
+        if v is CheckBox => c { return c }
+        return null
+    }
+    func slider(string id): Slider? {
+        var v = byId.get(id, null)
+        if v is Slider => s { return s }
+        return null
+    }
+    func progress(string id): ProgressBar? {
+        var v = byId.get(id, null)
+        if v is ProgressBar => p { return p }
+        return null
+    }
+    func image(string id): ImageView? {
+        var v = byId.get(id, null)
+        if v is ImageView => m { return m }
+        return null
+    }
+    func canvas(string id): Canvas? {
+        var v = byId.get(id, null)
+        if v is Canvas => c { return c }
+        return null
+    }
+    func panel(string id): Panel? {
+        var v = byId.get(id, null)
+        if v is Panel => p { return p }
+        return null
+    }
+    // ★ 2026-12-11：.ui 里的 Table 现在能建出来了，配套给个类型化取回
+    func table(string id): Table? {
+        var v = byId.get(id, null)
+        if v is Table => t { return t }
+        return null
+    }
+
+    // 事件糖：按 id 绑（找不到 id / 类型不匹配就静默跳过，不让界面崩）
+    //   ⚠ 各控件回调签名不同（ComboBox int / Slider float / CheckBox bool），所以分开
+    func on_click(string id, func():void cb) {
+        var v = byId.get(id, null)
+        if v is Button => b { b.on_click(cb) }
+    }
+    func on_combo(string id, func(int):void cb) {
+        var v = byId.get(id, null)
+        if v is ComboBox => c { c.on_change(cb) }
+    }
+    func on_slider(string id, func(float):void cb) {
+        var v = byId.get(id, null)
+        if v is Slider => s2 { s2.on_change(cb) }
+    }
+    func on_check(string id, func(bool):void cb) {
+        var v = byId.get(id, null)
+        if v is CheckBox => c { c.on_change(cb) }
+    }
+    func on_text(string id, func():void cb) {
+        var v = byId.get(id, null)
+        if v is Edit => e { e.on_change(cb) }
+    }
+
+    // ★ 2026-12-06：兑现 .ui 里的 "on" 绑定表。
+    //   为什么回调统一是零参 func():void：设计器生成的闭包骨架就是零参；带参事件
+    //   （combo/slider/check/list/tab）在这里包一层丢弃实参的适配器。
+    //   ★ 不再静默跳过：名字拼错 / 签名不符 / 事件不被该控件支持，都会打印明确错误并返回，
+    //     这是 Qt4 字符串 SIGNAL/SLOT 最坑的地方（拼错没反应），这里必须能查。
+    //   ★ 2026-12-06 修正：设计器给每个控件插一段 w.bind({...})，一个窗口会有多次 bind。
+    //     绑定表必须**跨调用累积**；只拿当前这段去校验全部 pending 会把"稍后才绑"的名字误报缺失。
+    func bind(Dict[string, any] newHandlers): Array[string] {
+        Array[string] missing = []
+        for newHandlers.keys() to k {
+            self.handlers.set(k, newHandlers.get(k, null))
+        }
+        for self.pending to b {
+            string id = b[0]
+            string ev = b[1]
+            string hname = b[2]
+            string key = id + "|" + ev + "|" + hname
+            if self.applied.has(key) { continue }
+            // 代码还没注册这个名字 ⇒ 不急着报，等 win.run 前终检（多次 bind 的常见情形）
+            if not self.handlers.has(hname) { continue }
+            var f = self.handlers.get(hname, null) as func():void
+            if f == null {
+                if not self.reported.get(hname, false) {
+                    _add_once(missing, hname)
+                    self.reported.set(hname, true)
+                }
+                continue
+            }
+            bool done = false
+            var v = self.byId.get(id, null)
+            switch ev {
+                case "click" {
+                    // 2026-12-12：标题栏菜单项不是 byId 里的控件，按 id 找到 MenuItem 塞 action
+                    if self.menuItemHandler.has(id) {
+                        var mbv = self.menuBar
+                        if mbv is MenuBar => mb {
+                            if mb.setItemAction(id, f) { done = true }
+                        }
+                    }
+                    if not done {
+                        if v is Button => w { w.on_click(f); done = true }
+                        eif v is LinkButton => w { w.on_click(f); done = true }
+                        eif v is ImageView => w { w.on_click(f); done = true }
+                        eif v is RingProgress => w { w.on_click(f); done = true }
+                        eif v is Edit => w { w.on_click(f); done = true }
+                    }
+                }
+                case "text" {
+                    if v is Edit => w { w.on_change(f); done = true }
+                }
+                case "change" {
+                    if v is ComboBox => w { w.on_change(func(int n) { f() }); done = true }
+                    eif v is TabControl => w { w.on_change(func(int n) { f() }); done = true }
+                    eif v is Slider => w { w.on_change(func(float n) { f() }); done = true }
+                    eif v is SpinBox => w { w.on_change(func(float n) { f() }); done = true }
+                    eif v is CheckBox => w { w.on_change(func(bool n) { f() }); done = true }
+                    eif v is RadioButton => w { w.on_change(func(bool n) { f() }); done = true }
+                    eif v is Toggle => w { w.on_change(func(bool n) { f() }); done = true }
+                    eif v is ListBox => w { w.on_change(func(Array[int] n) { f() }); done = true }
+                }
+            }
+            if done {
+                self.applied.set(key, true)
+                self.boundNames.set(hname, true)
+            } else {
+                if not self.reported.get(hname, false) {
+                    _add_once(missing, hname)
+                    self.reported.set(hname, true)
+                }
+            }
+        }
+        if missing.len() > 0 {
+            print("[LenoSDL3] 错误：.ui 里声明的 handler 没有成功绑定：")
+            for missing to m { print("  " + m + "\n") }
+            print("  原因：代码里 w.bind({...}) 没注册这个名字，或签名不是零参 func()，或事件名不被该控件支持。\n")
+        }
+        return missing
+    }
+
+    // win.run 前终检：到这里还没兑现、且代码从没注册过的名字才是真缺失。
+    // 注册过但签名/事件不匹配的名字，bind() 当时已经报错，这里不重复刷屏。
+    func report_unbound() {
+        Array[string] out = []
+        for self.pending to b {
+            string key = b[0] + "|" + b[1] + "|" + b[2]
+            if self.applied.has(key) { continue }
+            string hname = b[2]
+            if self.handlers.has(hname) { continue }
+            if self.reported.get(hname, false) { continue }
+            _add_once(out, hname)
+            self.reported.set(hname, true)
+        }
+        if out.len() > 0 {
+            print("[LenoSDL3] 错误：.ui 里声明的 handler 没有成功绑定：")
+            for out to m { print("  " + m + "\n") }
+            print("  原因：代码里 w.bind({...}) 没注册这个名字，或签名不是零参 func()，或事件名不被该控件支持。\n")
+        }
+    }
+
+    // 反方向对账：代码 w.bind({...}) 注册了、但 .ui 里**没有任何控件**声明这个事件名。
+    // ★ 2026-12-11 补：这是「点了没反应且不报错」的另一半 —— 上面 report_unbound 只覆盖
+    //   「.ui 声明了、代码没绑」；反过来（.ui 忘了写 "on"）此前完全是静默的，用户实测
+    //   点「选择目录」毫无反应，查了半天才发现 .ui 里漏了 on。
+    //   ⚠ 只在 beforeRun / 首次 show 报一次；同名只报一次（reported 里没有位置，单独给名字）。
+    //   ⚠ 不报 "代码里 bind 了但那就是给动态控件 on_click 用的" 这种：那些不走 bind，
+    //     走的是 w.on_click(id, cb)，不会进 handlers ⇒ 不会误报 ✓
+    func report_unused() {
+        if self._checkedUnused { return }
+        self._checkedUnused = true
+        Array[string] out = []
+        for self.handlers.keys() to k {
+            string nm = _str(k)
+            bool used = false
+            for self.pending to b {
+                if b[2] == nm { used = true; break }
+            }
+            if not used { _add_once(out, nm) }
+        }
+        if out.len() == 0 { return }
+        print("[LenoSDL3] 提示：代码里 bind 了、但 .ui 里没有任何控件声明这些事件名：")
+        for out to nm2 { print("  " + nm2 + "\n") }
+        print("  ⇒ 多半是 .ui 里漏了 \"on\": {\"click\": \"...\"}（两边缺一个都是「点了没反应」且不报错）。\n")
+    }
+
+    // .ui 里声明了但还没被 bind 兑现的名字（IDE 可拿来显示问题）
+    func unbound(): Array[string] {
+        Array[string] out = []
+        for self.pending to b {
+            string key = b[0] + "|" + b[1] + "|" + b[2]
+            if not self.applied.has(key) { _add_once(out, b[2]) }
+        }
+        return out
+    }
+}
+
+// 挂到父容器（Widget 接口没有 add，必须按具体类型分派）
+func _attach(any parent, Widget w, Dict ad, Window win) {
+    if parent == null { win.add(w); return }
+    if parent is HBox => h { h.add(w, ad); return }
+    if parent is VBox => v { v.add(w, ad); return }
+    if parent is AnchorBox => a { a.add(w, ad); return }
+    if parent is Panel => p { p.add(w); return }
+    if parent is ScrollView => s { s.set_content(w); return }
+    // ★ 2026-12-11：分组框 / 卡片原本没有分支 ⇒ 子项被 `win.add` 挂到**窗口**上，
+    //   看起来像"没进卡片"（实机错位）。GroupBox 收绝对坐标子项，Card 只有单个内容槽 ⇒ 后者取第一个。
+    if parent is gbx.GroupBox => g { g.add(w); return }
+    if parent is crd.Card => c { c.set_content(w); return }
+    win.add(w)
+}
+
+// 递归把 children 建成控件：parent 为 null ⇒ 挂到窗口上
+func _build_children(Array children, any parent, UiWindow ui) {
+    for children to it {
+        if not (it is Dict) { continue }
+        Dict d = it as Dict
+        string typ = _str(d.get("type", ""))
+        var o = _widget_opts(d)
+        Widget? w = _create(typ, o)
+        if w == null { continue }
+        if d.has("w") or d.has("h") {
+            float dw = _num(d.get("w", null), w.get_w())
+            float dh = _num(d.get("h", null), w.get_h())
+            w.set_size(dw, dh)
+        }
+        _attach(parent, w, _add_opts(d), ui.win)
+        string id = _str(d.get("id", ""))
+        if id != "" { ui.byId.set(id, w) }
+        // .ui 里的绑定声明只登记，不去找 handler —— handler 由代码的 w.bind({...}) 提供。
+        // 注意：on 是 Dict（事件名 → handler 名），不会流进 createXxx 的 opts 布尔键表。
+        var onv = d.get("on", null)
+        if id != "" and onv is Dict {
+            Dict ond = onv as Dict
+            for ond.keys() to ev {
+                string hname = _str(ond.get(ev, ""))
+                if hname != "" { ui.pending.add([id, ev, hname]) }
+            }
+        }
+        var kids = d.get("children", null)
+        if kids is Array {
+            _build_children(kids as Array, w, ui)
+        }
+    }
+}
+
+// 浮层 .ui：顶层节点挂到 AnchorBox body，x/y 转成 left/top（跟随浮层卡片移动）。
+//   · HBox/VBox/AnchorBox/ScrollView 保留真实父子关系（内部由布局/锚点排）
+//   · Panel/GroupBox/Card 这类"绝对坐标容器"的子项**拍平到 body** ——
+//     否则子项坐标是卡片绝对坐标，却不会跟着容器移动（运行时会错位）
+func _build_overlay_children(Array children, AnchorBox body, UiWindow ui) {
+    for children to it {
+        if not (it is Dict) { continue }
+        Dict d = it as Dict
+        string typ = _str(d.get("type", ""))
+        var o = _widget_opts(d)
+        Widget? w = _create(typ, o)
+        if w == null { continue }
+        if d.has("w") or d.has("h") {
+            float dw = _num(d.get("w", null), w.get_w())
+            float dh = _num(d.get("h", null), w.get_h())
+            w.set_size(dw, dh)
+        }
+        float x = _num(d.get("x", null), 0.0)
+        float y = _num(d.get("y", null), 0.0)
+        Dict ad = _add_opts(d)
+        if not ad.has("left") { ad.set("left", x) }
+        if not ad.has("top") { ad.set("top", y) }
+        body.add(w, ad)
+        string id = _str(d.get("id", ""))
+        if id != "" { ui.byId.set(id, w) }
+        var onv = d.get("on", null)
+        if id != "" and onv is Dict {
+            Dict ond = onv as Dict
+            for ond.keys() to ev {
+                string hname = _str(ond.get(ev, ""))
+                if hname != "" { ui.pending.add([id, ev, hname]) }
+            }
+        }
+        var kids = d.get("children", null)
+        if kids is Array {
+            if typ == "HBox" or typ == "VBox" or typ == "AnchorBox" or typ == "ScrollView" {
+                _build_children(kids as Array, w, ui)
+            } else {
+                _build_overlay_children(kids as Array, body, ui)
+            }
+        }
+    }
+}
+
+// ★ 2026-12-12：根级 titlebar_menus → 嵌入式 MenuBar（字段口径与 sdl_menu 一致：
+//   顶层 title，菜单项 label/id/shortcut/image/separator/checkable/checked，
+//   子菜单统一写 items）。菜单项的 on.click 和控件一样进 pending，交给 w.bind 兑现。
+func _build_menus(Array src, MenuBar bar, UiWindow ui) {
+    for src to mv {
+        if not (mv is Dict) { continue }
+        Dict md = mv as Dict
+        int mi = bar.addMenu(_str(md.get("title", "")))
+        if mi < 0 { continue }
+        var items = md.get("items", null)
+        if items is Array { _build_menu_items(items as Array, mi, -1, bar, ui) }
+    }
+}
+
+func _build_menu_items(Array src, int menuIdx, int parentIdx, MenuBar bar, UiWindow ui) {
+    for src to iv {
+        if not (iv is Dict) { continue }
+        Dict d = iv as Dict
+        Dict[string, any] opts = {}
+        for ["label", "id", "shortcut", "image", "enabled", "separator", "checkable", "checked"] to k {
+            if d.has(k) { opts.set(k, d.get(k, null)) }
+        }
+        string id = _str(d.get("id", d.get("label", "")))
+        var onv = d.get("on", null)
+        if id != "" {
+            if onv is Dict => od {
+                string hname = _str(od.get("click", ""))
+                if hname != "" {
+                    ui.pending.add([id, "click", hname])
+                    ui.menuItemHandler.set(id, hname)
+                }
+            }
+        }
+        int idx = -1
+        if parentIdx < 0 { idx = bar.addItem(menuIdx, opts) }
+        else { idx = bar.addSubmenuItem(menuIdx, parentIdx, opts) }
+        var sub = d.get("items", d.get("submenu", null))
+        if idx >= 0 and sub is Array {
+            _build_menu_items(sub as Array, menuIdx, idx, bar, ui)
+        }
+    }
+}
+
+// 相对 .ui 路径解析（★ 2026-12-09 修）：
+//   未打包时按入口脚本目录找；单文件打包后 `_script()` = exe 自身路径，
+//   资源则被 VM 解包到 `dirs.res_dir()` 的哈希缓存目录 ⇒ 必须回退到那里，
+//   否则 `load_ui("ui/main.ui")` 静默失败、窗口一闪都不出（用户实测）✗
+func _resolve_ui_path(string path): string {
+    bool abs = path.starts_with("/") or (path.len() >= 2 and path[1] == ":")
+    if abs { return path }
+    string real = path
+    string base = dirs.dirname(_script())
+    if base != "" and base != "." { real = dirs.join(base, path) }
+    if files.exists(real) { return real }
+    string rd = dirs.res_dir()
+    if rd != "" and rd != "." {
+        string fromRes = dirs.join(rd, path)
+        if files.exists(fromRes) { return fromRes }
+    }
+    return real
+}
+
+// 载入 .ui（JSON）→ 建好整棵控件树，返回 UiWindow
+export func load(string path): UiWindow {
+    var ui = new UiWindow()
+    // 相对路径按**入口脚本所在目录**解析（从 IDE 运行、或别的 cwd 启动都能找到 ui/main.ui）
+    string real = _resolve_ui_path(path)
+    ui.path = real
+    if not files.exists(real) { return ui }
+    var d = null
+    try { d = jsons.decode(files.read(real)) } catch e { return ui }
+    if not (d is Dict) { return ui }
+    Dict doc = d as Dict
+
+    string title = _str(doc.get("title", "窗口"))
+    float w = _num(doc.get("w", null), 800.0)
+    float h = _num(doc.get("h", null), 600.0)
+    bool resizable = true
+    if doc.get("resizable", true) is bool { resizable = doc.get("resizable", true) as bool }
+    int flags = 0
+    // ★ 2026-12-12：窗口属性原来在设计器只有 5 项，根因是 sdl_schema 的 Window 条目
+    //   被生成器写死成 5 键（createWindow 明明支持 flags/aa/icon，load 已支持 min_w/min_h）。
+    //   现在 schema 补齐，这里也要把每个属性**真正落地**，否则设计器写了 .ui 但运行没变化。
+    //   flags 是 SDL 位掩码：resizable 只补 RESIZABLE 位，其它位照抄 .ui
+    if resizable { flags = flags | WindowFlag.RESIZABLE }
+    if doc.has("flags") { flags = flags | _int(_num(doc.get("flags", null), 0.0)) }
+    ui.bg = parse_color(doc.get("bg", null), #FFFFFFFF)
+    Dict[string, any] wo = {"title": title, "w": w, "h": h, "flags": flags}
+    if doc.has("aa") { wo.set("aa", _num(doc.get("aa", null), 0.0)) }
+    ui.win = wnd.createWindow(wo)
+    if not ui.win.ok { return ui }
+    // icon 是 SDL3.createWindow 门面收的键，这里直调 wnd.createWindow ⇒ 自己按同样方式设一次。
+    // 相对路径按 .ui 文件所在目录解析（和图片控件一致：写 .ui 时旁边放图片最省事）。
+    string iconPath = _str(doc.get("icon", ""))
+    if iconPath != "" {
+        if not iconPath.starts_with("/") and not (iconPath.len() >= 2 and iconPath[1] == ':') {
+            iconPath = dirs.join(dirs.dirname(real), iconPath)
+        }
+        var surf = img.load(iconPath)
+        if surf != null { ui.win.setIcon(surf) }
+    }
+    // 位置：createWindow 没有 x/y 选项，只能建完窗再 setPosition
+    float wx = _num(doc.get("x", null), 0.0)
+    float wy = _num(doc.get("y", null), 0.0)
+    if wx != 0.0 or wy != 0.0 { ui.win.setPosition(_int(wx), _int(wy)) }
+    // ★ 2026-12-11：.ui 也能声明最小尺寸（以前只能代码里 win.setMinSize）
+    float mnw = _num(doc.get("min_w", null), 0.0)
+    float mnh = _num(doc.get("min_h", null), 0.0)
+    if mnw > 0.0 or mnh > 0.0 { ui.win.setMinSize(_int(mnw), _int(mnh)) }
+    // 透明度：0=全透明，1=不透明；不写则保持框架默认（doc.has 才能让 opacity=0 生效）
+    if doc.has("opacity") { ui.win.setOpacity(_num(doc.get("opacity", null), 1.0)) }
+    // 运行前对账：闭包按引用捕获 ui（已实测），run 时 pending 已填好、多次 w.bind 也都执行完了
+    ui.win.setBeforeRun(func() { ui.report_unbound(); ui.report_unused() })
+
+    var kids = doc.get("children", null)
+    // ★ 2026-12-12：窗口联动自绘标题栏（sdl_titlebar）—— 和 _dialog_build 同款：
+    //   TitleBar 挂上后自己会去原生边框并恢复可缩放；内容必须放进 setRootAt(body,0,h)
+    //   的内容区，否则第一个控件会压在标题栏下面。原生 flags/resizable 仍照常生效。
+    var tbv = doc.get("titlebar", false)
+    bool wantTB = false
+    if tbv is bool => tb { wantTB = tb }
+    if tbv is int => ti { wantTB = ti != 0 }
+    if _str(tbv) == "true" { wantTB = true }
+    if wantTB {
+        float tbh = _num(doc.get("titlebar_h", null), 32.0)
+        if tbh < 16.0 { tbh = 16.0 }
+        // 2026-12-12：TitleBar 的其余能力走 .ui 根级 `titlebar_<键>`（设计器属性页
+        // 写的就是这些键）。按 schema 转成 createTitleBar 的 opts，类型口径和控件一致。
+        // h/title/resizable 仍以窗口根为准，避免两处写同一个东西互相打架。
+        Dict[string, any] tbd = {}
+        // ★ _widget_opts 用 dict 的 "type" 查 schema；漏了它全部键都会被当未知键跳过
+        //   （实测 title_align 没进 tbOpts ⇒ 标题一直是 left，被菜单挤到偏右）
+        tbd.set("type", "TitleBar")
+        for sch.keys_of("TitleBar") to tk {
+            string rk = "titlebar_" + tk
+            if doc.has(rk) { tbd.set(tk, doc.get(rk, null)) }
+        }
+        Dict[string, any] tbOpts = _widget_opts(tbd)
+        tbOpts.set("title", title)
+        tbOpts.set("h", tbh)
+        tbOpts.set("resizable", resizable)
+        // actions 是 Array[Dict]，_widget_opts 只转标量 ⇒ 单独收窄后透传
+        if doc.get("titlebar_actions", null) is Array => av {
+            Array[Dict] acts = []
+            for av to ae { if ae is Dict => ad { acts.add(ad) } }
+            tbOpts.set("actions", acts)
+        }
+        var tbarW = tbar.createTitleBar(tbOpts)
+        ui.win.add(tbarW)
+        ui.titleBar = tbarW
+        // 自绘 × 不发系统 close 事件，必须显式关窗（对话框路径也是这么接的）
+        tbarW.on_close(func() { ui.win.requestClose() })
+        // 2026-12-12：titlebar_menus → 嵌入式菜单。必须先 setWindowHandle 再 set_center_menu，
+        // 否则下拉会被画到别的窗口、边界也夹不准（sdl_menu 按窗口句柄隔离弹层）。
+        var menus = doc.get("titlebar_menus", null)
+        if menus is Array {
+            var bar = menuLib.createMenuBar({
+                x: 0, y: 0, w: 0, h: tbh - 8.0,
+                font_size: 14, transparent: true, auto_width: true
+            })
+            bar.setWindowHandle(ui.win.handle)
+            _build_menus(menus as Array, bar, ui)
+            tbarW.set_center_menu(bar)
+            ui.menuBar = bar
+        }
+        var body = lay.createAnchorBox({pad_x: 0.0, pad_y: 0.0})
+        if kids is Array {
+            var ka = kids as Array
+            // ★ 2026-12-16：自绘标题栏窗口通常只有**一个**顶层内容根布局（VBox/HBox/AnchorBox，
+            //   贴左上角 x=0,y=0）。若不在 .ui 里写 right/bottom，AnchorBox 会按节点固定 w/h
+            //   每帧回写尺寸 ⇒ 窗口缩放后内容又弹回设计稿原尺寸（CacheSweep 实测）。
+            //   这里只对"唯一顶层根布局且未显式写锚点"自动补 left/top/right/bottom=0 铺满 body；
+            //   多子项（真正做绝对定位/浮层的）保持原语义不动。
+            if ka.len() == 1 {
+                var k0 = ka[0]
+                if k0 is Dict => kd {
+                    string kt = _str(kd.get("type", ""))
+                    if kt == "HBox" or kt == "VBox" or kt == "AnchorBox" {
+                        if _num(kd.get("x", null), 0.0) == 0.0 and _num(kd.get("y", null), 0.0) == 0.0
+                           and not kd.has("right") and not kd.has("bottom") {
+                            kd.set("left", 0.0)
+                            kd.set("top", 0.0)
+                            kd.set("right", 0.0)
+                            kd.set("bottom", 0.0)
+                        }
+                    }
+                }
+            }
+            _build_overlay_children(kids as Array, body, ui)
+        }
+        ui.win.setRootAt(body, 0.0, tbarW.get_h())
+        return ui
+    }
+    if kids is Array {
+        _build_children(kids as Array, null, ui)
+    }
+    return ui
+}
+
+// 载入浮层 .ui（JSON）→ 建 OverlayDialog 并挂到 host，返回带绑定能力的 UiWindow。
+//   .ui 的 w/h 是**整张卡片**（含标题行）；children 的 x/y 是卡片内容区坐标（标题行下面）。
+//   用法：
+//     var ov = SDL3.load_ui_overlay(w.win, "ui/login.ui")
+//     ov.bind({...})
+//     ov.show()
+export func load_overlay(Window host, string path): UiWindow {
+    var ui = new UiWindow()
+    ui.win = host
+    string real = _resolve_ui_path(path)
+    ui.path = real
+    if not files.exists(real) { return ui }
+    var d = null
+    try { d = jsons.decode(files.read(real)) } catch e { return ui }
+    if not (d is Dict) { return ui }
+    Dict doc = d as Dict
+
+    string title = _str(doc.get("title", "浮层"))
+    float w = _num(doc.get("w", null), 420.0)
+    float h = _num(doc.get("h", null), 260.0)
+    ui.bg = parse_color(doc.get("bg", null), #FFFFFFFF)
+
+    Dict[string, any] oo = {}
+    oo.set("w", w)
+    oo.set("h", h)
+    oo.set("title", title)
+    oo.set("radius", _num(doc.get("radius", null), 10.0))
+    oo.set("scrim", _int(_num(doc.get("scrim", null), 140.0)))
+    if doc.has("bg") { oo.set("bg_color", ui.bg) }
+    var dlg = ovd.createOverlayDialog(oo)
+    ui.ov = dlg
+
+    // body 用 AnchorBox：顶层控件按 left/top 定位，卡片移动/窗口缩放时自动跟随
+    var body = lay.createAnchorBox({pad_x: 0.0, pad_y: 0.0})
+    var kids = doc.get("children", null)
+    if kids is Array {
+        _build_overlay_children(kids as Array, body, ui)
+    }
+    dlg.set_body(body, 0.0)
+    host.addOverlayDialog(dlg)
+    return ui
+}
+
+// ==================== 真对话框窗口（.ui）★ 2026-12-08 ====================
+// 与浮层同一份 .ui 格式（w/h = 整张卡片，含 40px 标题行；children 的 x/y 从内容区算），
+// 但加载成**独立 OS 弹窗**：createDialogWindow + 自绘标题栏 + runModal。
+//   var d = SDL3.load_ui_dialog(w.win, "ui/login.ui")
+//   d.bind({...})
+//   d.show()      // 弹出（模态，主窗口不可操作）
+//   d.close()     // 关闭（等同于点 ✕ / Esc）
+// ⚠ 对话框关闭时窗口会被销毁；下次 show() 自动按原 .ui 重建并重新挂已有 handler。
+
+func _dialog_close(UiWindow ui) {
+    var dv = ui.dlgWin
+    if dv is Window => dw { if dw.ok { dw.requestClose() } }
+}
+
+// 事件：关窗 / ESC 收尾（清状态 + 回调）—— 返回 false 让主循环关闭该窗口
+func _dialog_event(UiWindow ui, Event e): bool {
+    if e.isQuit() { return false }
+    bool closing = e.isWindowClose()
+    if not closing and e.isDismissKey() {
+        e.consumeDismiss()
+        closing = true
+    }
+    if closing {
+        ui._dlgOpen = false
+        ui.dlgWin = null
+        var cb = ui.dlgOnClose
+        if cb != null { cb() }
+        return false
+    }
+    return true
+}
+
+func _dialog_build(UiWindow ui) {
+    ui.dlgWin = null
+    ui._dlgOpen = false
+    ui.byId = {}
+    ui.pending = []
+    ui.applied = {}
+    ui.reported = {}
+    string real = ui.path
+    if not files.exists(real) { return }
+    var d = null
+    try { d = jsons.decode(files.read(real)) } catch e { return }
+    if not (d is Dict) { return }
+    Dict doc = d as Dict
+
+    string title = _str(doc.get("title", "对话框"))
+    float w = _num(doc.get("w", null), 420.0)
+    float h = _num(doc.get("h", null), 260.0)
+    ui.bg = parse_color(doc.get("bg", null), #FFFFFFFF)
+
+    // ★ 2026-12-08：模态 / 非模态由 .ui 的 "modal" 决定（缺省 = 模态，老 .ui 行为不变）。
+    //   模态：createDialogWindow + runModal（独占输入，主窗口此时不响应）
+    //   非模态：createModelessDialog + run()（独立窗口、进任务栏，主窗口照常可用）
+    bool modal = true
+    var mv = doc.get("modal", null)
+    if mv is bool => mb { modal = mb }
+    ui.dlgModal = modal
+    var dw = if modal
+             then dlgw.createDialogWindow({title: title, w: _int(w), h: _int(h)})
+             else dlgw.createModelessDialog({title: title, w: _int(w), h: _int(h)})
+    if not dw.ok { return }
+    ui.dlgWin = dw
+    ui.win = dw
+
+    // 标题行 40px = 设计器浮层预览口径；内容区从标题栏下方开始
+    var tb = dlgw.dialogTitleBarEx(dw, title, {"h": 40.0})
+    float top = tb.get_h()
+    var body = lay.createAnchorBox({pad_x: 0.0, pad_y: 0.0})
+    var kids = doc.get("children", null)
+    if kids is Array {
+        _build_overlay_children(kids as Array, body, ui)
+    }
+    dw.setRootAt(body, 0.0, top)
+    tb.on_close(func() { _dialog_close(ui) })
+    dw.setBeforeRun(func() { ui.report_unbound(); ui.report_unused() })
+
+    // 重建（关闭后再次 show）：把之前 bind 过的 handler 重新挂到新控件
+    if ui.handlers.len() > 0 {
+        var hs = ui.handlers
+        ui.handlers = {}
+        ui.bind(hs)
+    }
+}
+
+func _dialog_show(UiWindow ui) {
+    if ui._dlgOpen { return }
+    var cur = ui.dlgWin
+    bool alive = false
+    if cur is Window => cw { if cw.ok { alive = true } }
+    if not alive { _dialog_build(ui) }
+    var dv = ui.dlgWin
+    if dv is Window => dw {
+        if not dw.ok { return }
+        ui._dlgOpen = true
+        if ui.dlgModal {
+            // 模态：runModal 独占输入（主窗口此时不响应）
+            dlgw.runModal(dw,
+                func(Event e): bool { return _dialog_event(ui, e) },
+                func(Renderer r) { r.clearColor(ui.bg) })
+        } else {
+            // ★ 2026-12-08：非模态 —— 用普通 run()（主循环已在跑时它只"注册"窗口就返回，
+            //   不阻塞调用方）；事件/关闭收尾与模态共用 _dialog_event ✓
+            dw.run(
+                func(Event e): bool { return _dialog_event(ui, e) },
+                func(Renderer r) { r.clearColor(ui.bg) })
+        }
+    }
+}
+
+// 载入 .ui → 真对话框窗口（隐藏；show() 时才弹出）
+export func load_dialog(Window host, string path): UiWindow {
+    var ui = new UiWindow()
+    ui.win = host
+    ui.isDialogWin = true
+    string real = _resolve_ui_path(path)
+    ui.path = real
+    _dialog_build(ui)     // 先建好控件：load 后即可 bind / find
+    return ui
+}

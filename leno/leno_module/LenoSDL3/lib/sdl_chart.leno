@@ -1,0 +1,820 @@
+// sdl_chart.leno — 图表控件：柱状图(BarChart) / 折线图(LineChart) / 饼图(PieChart)
+// 均为即时模式 Widget：win.add(SDL3.createBarChart({...})) 注册后，主循环自动 render。
+// 特性：坐标轴 / 网格 / 类目与数值标签 / 多系列 / 悬停高亮（柱、点）/ 图例（饼图）。
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import "sdl_event.leno"   as evt; use evt.Event
+import "sdl_widget.leno"  as wgt; use wgt.(Widget, HitTest, Visible)
+import "sdl_font.leno"    as fnt; use fnt.Font
+import "sdl_core.leno"     as core; use core.SystemCursor; use core.SDL_Rect
+import "sdl_theme.leno"    as theme; use theme.(Theme, Color)
+import maths          // min/max/clamp（原来自己抄了三个，2026-11-01 删掉 ✓）
+
+// ===================== 模块级辅助 =====================
+// 系列配色（与看板风格一致）— 打包 int 颜色 0xAARRGGBB
+Array[Color] _CHART_PALETTE = [
+    #58A0FFFF, #50D296FF, #FFAA50FF, #BE78FFFF,
+    #FF6E82FF, #78D2EBFF, #EBD26EFF, #AAB4C8FF
+]
+
+// ★ 2026-11-01：删掉自建的 _cmin/_cmax/_clampf（maths 里就是这三条，白抄一遍）
+//   ⇒ 统一用 maths.min / maths.max / maths.clamp（单次调用只贵 1~4ns，见 LenoDocsSrc/site/module_maths.html ✓）
+
+// 计算「漂亮」的上界（1/2/5 ×10^n）
+func _niceMax(float v): float {
+    if v <= 1.0 { return 1.0 }
+    float mag = 1.0; float t = v
+    while t >= 10.0 { t = t / 10.0; mag = mag * 10.0 }
+    float step
+    if t <= 1.0 { step = 1.0 } else if t <= 2.0 { step = 2.0 }
+    else if t <= 5.0 { step = 5.0 } else { step = 10.0 }
+    return step * mag
+}
+
+func _palette(int i): Color {
+    int n = _CHART_PALETTE.len()
+    return _CHART_PALETTE[i % n]
+}
+
+// 数值转字符串：**整数就显示整数、有小数就如实显示**（2026-10-13 修 ✓）
+//   ⚠ 旧实现是 `_int(v) as string`（原来的注释还写着"图表数据通常为整数指标"）—— 对**小数指标在说谎** ✗：
+//     实测把评分 7.7/8.2/9.3/8.4 画成柱状图，柱上标签显示成 **7/8/9/8**（差异被吃掉 ✓）；
+//     这个函数同时供 **Y 轴刻度 / 柱上数值 / 悬停提示 / 折线/饼图图例** 用 ⇒ 一处错、全图错 ✗
+//   ⚠ 也不能无脑 `_str(v)`：整数值会显示成 "8.0"（刻度上一堆 .0 很啰嗦 ✗）
+//   ⇒ 先判"是否整数值"，是就取整、不是就交给 `_str`（实测 `_str(7.7)="7.7"` ✓、尾随 0 会去掉 ✓）
+func _fmtNum(float v): string {
+    int i = _int(v)                     // 语言层 _int 是**截断**（不是四舍五入 ✓）
+    float d = v - _float(i)
+    if d < 0.0 { d = 0.0 - d }          // 负数（如 -7.9 ⇒ i=-7, d=-0.9）取绝对值再比 ✓
+    if d < 0.0001 { return (i as string) }
+    return _str(v)
+}
+
+// 超长标签截断为 availW 宽度并追加省略号（复用 sdl_table 的二分 + slice 范式）
+func _truncLabel(Font? font, string t, float availW): string {
+    if font == null or availW <= 0.0 { return t }
+    var f = font      // font 已被收窄为 Font，这行只为下文沿用 `f` 这个名字
+    var[float, float](ew_w, ew_h) = f.measureString("\u2026")   // "…"
+    float limit = availW - ew_w
+    if limit <= 0.0 { return "\u2026" }
+    int n = t.len()
+    int lo = 0; int hi = n
+    while lo < hi {
+        int mid = (lo + hi + 1) / 2
+        var[float, float](mw, mh) = f.measureString(t.slice(0, mid - 1))
+        if mw <= limit { lo = mid } else { hi = mid - 1 }
+    }
+    if lo >= n { return t }
+    return t.slice(0, lo - 1) + "\u2026"
+}
+
+// 绘制悬停提示气泡（背景圆角框 + 描边 + 文字）
+func _drawTip(Renderer r, Font? font, float mx, float my, string text) {
+    if font == null { return }       // 没字体就画不了提示框（调用方传入的 _font 是字段，可能为 null）
+    var f = font                     // font 已被收窄为 Font，这行只为下文沿用 `f` 这个名字
+    Theme th = theme.getTheme()
+    var[float, float](tw, th2) = f.measureString(text)
+    float bx = mx + 12.0; float by = my + 12.0
+    float pad = 6.0
+    r.setColor(theme.withAlpha(th.tipBg, 235))
+    r.fillRoundedRect(bx, by, tw + pad * 2.0, th2 + pad * 2.0, 5.0)
+    r.setColor(th.tipBrd)
+    r.drawRoundedRect(bx, by, tw + pad * 2.0, th2 + pad * 2.0, 5.0)
+    r.drawText(f, text, bx + pad, by + pad, th.tipTxt)
+}
+
+// ===================== 柱状图 =====================
+
+export struct BarChart impl Widget, HitTest, Visible {
+    float x = 0.0; float y = 0.0; float w = 300.0; float h = 200.0
+    string title = ""
+    Array[string] cats = []
+    Array[float] vals = []
+    int fsize = 12
+    bool showValues = true
+    bool showGrid = true
+    pri bool hover = false
+    float _mx = -1.0; float _my = -1.0
+    bool visible = true            // ★ 2026-10-29 反哺：见 set_visible / render 判断
+    bool enabled = true
+    bool _loaded = false
+    Font? _font
+    float _fontSize = 0.0
+    pri Array[float] animVals = []      // 柱高动画当前显示值
+    pri bool animating = false
+    pri float animLast = 0.0
+    pri float animSpeed = 12.0
+    // 标签测量缓存（避免每帧重复 measureString）
+    float _maxCatW = 0.0
+    pri Array[float] catW = []         // 每个类目标签宽度缓存（绘制居中用，随 _catDirty 一起重算）
+    pri bool catDirty = true
+    // Y 轴刻度缓存（避免每帧 measureString）：ymax 不变时 padL/maxYLabW 直接复用
+    pri float cachedYMax = -1.0
+    pri float cachedMaxYLabW = 0.0
+    // 主题配色 — 打包 int 颜色
+    pri Color titleColor = #CDDAFFFF
+    pri Color gridColor = #3C404CFF
+    pri Color axisColor = #5A6070FF
+    pri Color labColor = #96A0B2FF
+    pri Color valColor = #E1E6F0FF
+    pri Color catColor = #A0AABCFF
+
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        titleColor = th.txt
+        gridColor = th.sep
+        axisColor = th.border
+        labColor = th.txtDim
+        valColor = th.txt
+        catColor = th.txtDim
+        x = opts.get("x", 0); y = opts.get("y", 0)
+        w = opts.get("w", 300); h = opts.get("h", 200)
+        title = opts.get("title", "")
+        fsize = opts.get("font_size", 12)
+        showValues = opts.get("show_values", true)
+        showGrid = opts.get("show_grid", true)
+        _loaded = true
+    }
+    func set_data(Array[string] _cats, Array[float] _vals) {
+        cats = _cats; vals = _vals
+        catDirty = true   // 标签变化，需重算最大宽度
+        cachedYMax = -1.0   // 数据变化，Y 轴缓存失效
+        if animVals.len() != vals.len() {
+            Array[float] nv = []
+            for vals.len() to i { nv.add(0.0) }
+            animVals = nv
+        }
+        animating = true; animLast = 0.0
+    }
+
+    func get_w(): float { return w }
+    // ★ 2026-10-29 反哺：内部已有 hover 字段（用于高亮邻近数据点），但没暴露 ⇒ 补齐 ✓
+    func is_hover(): bool { return hover }
+    func get_h(): float { return h }
+    // ★ 2026-10-29 反哺：图表原来只有 get_w/get_h，没有坐标与显隐
+    //   ⇒ 想"切数据时临时藏一组"或"算图表矩形"都做不到 ✗ 补齐 ✓
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    func set_visible(bool v) { visible = v }
+    // ★ 2026-12-07：命中路由要据此跳过隐藏图表
+    func is_visible(): bool { return visible }
+    func set_enabled(bool v) { enabled = v }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { w = sw; h = sh }
+
+    // ★ 2026-12-06：HitTest —— 容器把指针按键/滚轮只投给命中的子控件（见 sdl_widget.HitTest）
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + get_w() and my >= y and my <= y + get_h()
+    }
+
+    func process(Event ev) {
+        if not _loaded or not visible { return }
+        if ev.isMouseMotion() {
+            var[float, float](_emx, _emy) = ev.mousePos(); _mx = _emx; _my = _emy
+            bool wasHover = hover
+            hover = _mx >= x and _mx <= x + w and _my >= y and _my <= y + h
+            if wasHover != hover { core.markFrameRedraw() }
+        }
+    }
+
+    func render(Renderer r) {
+        if not _loaded or not visible { return }
+        step_anim()
+        if animating { core.requestRedraw() }
+        if _font == null or not _font.ok or _fontSize != fsize {
+            if _font != null and _font.ok { fnt.releaseFont(_font) }
+            _font = fnt.acquireFontAuto(fsize)
+            _fontSize = fsize
+        }
+        Font? f = _font
+        int n = vals.len()
+        if n == 0 { return }
+
+        float padR = 14.0; float padT = 26.0; float padB = 30.0
+        int ticks = 4
+
+        float vmax = 0.0
+        for n to i { vmax = maths.max(vmax, vals[i]) }
+        float ymax = _niceMax(vmax)
+        if ymax <= 0.0 { ymax = 1.0 }
+
+        // 根据 Y 轴刻度标签的最大宽度动态确定左侧边距，预留距离避免最左侧数字被裁剪
+        // ★ 缓存：ymax 不变时直接复用上次结果，避免每帧 ticks+1 次 measureString
+        if ymax != cachedYMax {
+            cachedYMax = ymax
+            cachedMaxYLabW = 0.0
+            for 0 : ticks to ti {
+                string lab = _fmtNum(ymax * ti / _float(ticks))
+                var[float, float](mww, mwh) = f.measureString(lab)
+                if mww > cachedMaxYLabW { cachedMaxYLabW = mww }
+            }
+        }
+        float padL = cachedMaxYLabW + 12.0
+        if padL < 38.0 { padL = 38.0 }
+
+        float plotX = x + padL; float plotY = y + padT
+        float plotW = w - padL - padR; float plotH = h - padT - padB
+        if plotW <= 0 or plotH <= 0 { return }
+
+        // 标题固定在最上方
+        if title != "" { r.setColor(titleColor); r.drawText(f, title, x + 10.0, y + 6.0, titleColor) }
+
+        // 类目标签抽稀：类目过多时只画不重叠的，避免挤在一起
+        // 使用缓存的标签最大宽度（仅在 set_data 时重算），避免每帧 O(n) measureString
+        if catDirty and f.ok {
+            _maxCatW = 0.0
+            catW = []
+            for cats.len() to i {
+                var[float, float](mw, mh) = f.measureString(cats[i])
+                catW.add(mw)
+                if mw > _maxCatW { _maxCatW = mw }
+            }
+            catDirty = false
+        }
+        float maxCatW = _maxCatW
+        float slot = plotW / n
+        float bw = slot * 0.6
+        int catStride = 1
+        if slot > 0.0 { int s = _int((maxCatW + 6.0) / slot) + 1; if s > catStride { catStride = s } }
+        if catStride > n { catStride = n }
+        int hi = -1
+        if hover {
+            float idx = (_mx - plotX) / slot
+            if idx >= 0.0 and idx < n { hi = _int(idx) }
+        }
+
+        // 裁剪绘图区到图表主体范围：顶部紧贴 plotY，柱子一旦超过上边界即被裁剪，不会压到标题。
+        // 左界取 x 以容纳 Y 轴刻度标签，底部类目标签在取消裁剪后绘制。
+        SDL_Rect _clip = SDL_Rect.malloc()
+        _clip.x = _int(x); _clip.y = _int(plotY)
+        _clip.w = _int(w) + 1; _clip.h = _int(plotH) + 1   // +1 覆盖浮点截断的亚像素
+        r.pushClipRect(_clip.to_ptr())
+
+        // 网格线（Y 轴数字标签放到取消裁剪后绘制，避免上下半被裁剪显示不完整）
+        if showGrid {
+            for 0 : ticks to ti {
+                float frac = ti / _float(ticks)
+                float gy = plotY + plotH * (1.0 - frac)
+                r.setColor(gridColor); r.drawLine(plotX, gy, plotX + plotW, gy)
+            }
+        }
+
+        // 轴线
+        r.setColor(axisColor)
+        r.drawLine(plotX, plotY, plotX, plotY + plotH)
+        r.drawLine(plotX, plotY + plotH, plotX + plotW, plotY + plotH)
+
+        // 第一遍：在裁剪区内绘制柱子（超出上边界的部分被裁掉）
+        for n to i {
+            float vh = plotH * (animVals[i] / ymax)
+            float bx = plotX + slot * i + (slot - bw) / 2.0
+            float by = plotY + plotH - vh
+            Color c = _palette(i)
+            r.setColor(c)
+            r.fillRect(bx, by, bw, vh)
+        }
+
+        // 取消裁剪，绘制数值标签与类目标签（不再受上边界限制，但需避免与标题重叠）
+        r.popClipRect(); _clip.free()
+
+        // Y 轴数字标签（不裁剪，完整显示）
+        for 0 : ticks to ti {
+            float frac = ti / _float(ticks)
+            float gy = plotY + plotH * (1.0 - frac)
+            string lab = _fmtNum(ymax * frac)
+            var[float, float](msw, msh) = f.measureString(lab)
+            r.setColor(labColor)
+            r.drawText(f, lab, plotX - 6.0 - msw, gy - msh / 2.0, labColor)
+        }
+
+        // 第二遍：数值标签与类目标签
+        for n to i {
+            float vh = plotH * (animVals[i] / ymax)
+            float bx = plotX + slot * i + (slot - bw) / 2.0
+            float by = plotY + plotH - vh
+            if showValues {
+                string s = _fmtNum(animVals[i])
+                var[float, float](msw, msh) = f.measureString(s)
+                // 若标签会顶到上边界（可能压到标题），改为绘制到柱子内部，避免与标题重叠
+                float ly = by - msh - 3.0
+                Color lc = valColor
+                if ly < plotY { ly = by + 2.0; lc = labColor }
+                r.drawText(f, s, bx + (bw - msw) / 2.0, ly, lc)
+            }
+            if i < cats.len() and (i % catStride) == 0 {
+                string cat = _truncLabel(f, cats[i], slot - 4.0)
+                // 截断后宽度可能变化，仅在未截断时使用缓存宽度
+                float drawW
+                if cat == cats[i] and i < catW.len() {
+                    drawW = catW[i]
+                } else {
+                    var[float, float](_cw, _ch) = f.measureString(cat); drawW = _cw
+                }
+                r.setColor(catColor)
+                r.drawText(f, cat, bx + (bw - drawW) / 2.0, plotY + plotH + 6.0, catColor)
+            }
+        }
+
+        // 末尾类目：若与上个标签间隔足够则补绘，并截断到可用宽度，避免与上一个重叠
+        if (n - 1) > _int((n - 1) / _float(catStride)) * catStride and (n - 1) < cats.len() {
+            int rgap = (n - 1) - _int((n - 1) / _float(catStride)) * catStride
+            float avail = (2.0 * rgap - catStride) * slot + 6.0
+            if avail > 0.0 {
+                float aw = slot - 4.0
+                if avail < aw { aw = avail }
+                string cat = _truncLabel(f, cats[n - 1], aw)
+                float drawW
+                if cat == cats[n - 1] and (n - 1) < catW.len() {
+                    drawW = catW[n - 1]
+                } else {
+                    var[float, float](_cw, _ch) = f.measureString(cat); drawW = _cw
+                }
+                r.setColor(catColor)
+                float bx = plotX + slot * (n - 1) + (slot - bw) / 2.0
+                r.drawText(f, cat, bx + (bw - drawW) / 2.0, plotY + plotH + 6.0, catColor)
+            }
+        }
+
+        if hi >= 0 and hi < n {
+            string tip = $"{cats[hi]}: {_fmtNum(vals[hi])}"
+            _drawTip(r, f, _mx, _my, tip)
+        }
+    }
+
+    pri func step_anim() {
+        if not animating { return }
+        if animSpeed <= 0.0 { animVals = vals; animating = false; return }
+        float now = _float(core.getTicks())
+        float dt = 0.0
+        if animLast > 0.0 { dt = (now - animLast) / 1000.0 }
+        animLast = now
+        float eps = 0.05
+        bool done = true
+        for vals.len() to i {
+            float diff = vals[i] - animVals[i]
+            if diff < 0.0 { diff = -diff }
+            if diff > eps { done = false }
+            float f = animSpeed * dt
+            if f > 1.0 { f = 1.0 }
+            animVals[i] = animVals[i] + (vals[i] - animVals[i]) * f
+        }
+        if done {
+            for vals.len() to i { animVals[i] = vals[i] }
+            animating = false
+        }
+    }
+
+    func applyTheme(Theme t) {
+        titleColor = t.txt
+        gridColor = t.sep
+        axisColor = t.border
+        labColor = t.txtDim
+        valColor = t.txt
+        catColor = t.txtDim
+    }
+
+    func dispose() { if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null }
+}
+
+// ===================== 折线图 =====================
+export struct LineChart impl Widget, HitTest, Visible {
+    float x = 0.0; float y = 0.0; float w = 300.0; float h = 200.0
+    string title = ""
+    Array[string] xlabels = []
+    Array[Array[float]] series = []
+    Array[string] seriesNames = []
+    int fsize = 12
+    bool showGrid = true
+    bool showPoints = true
+    pri bool hover = false; float _mx = -1.0; float _my = -1.0
+    bool visible = true            // ★ 2026-10-29 反哺：见 set_visible / render 判断
+    bool enabled = true
+    bool _loaded = false
+    Font? _font
+    float _fontSize = 0.0
+    pri Array[Array[float]] animSeries = []   // 折线各点 y 动画当前显示值
+    pri bool animating = false
+    pri float animLast = 0.0
+    pri float animSpeed = 12.0
+    // 标签测量缓存（避免每帧重复 measureString）
+    pri float maxLabelW = 0.0
+    pri Array[float] labelW = []       // 每个X轴标签宽度缓存（绘制居中用，随 _labelDirty 一起重算）
+    pri bool labelDirty = true
+    // Y 轴刻度缓存（避免每帧 measureString）：ymax 不变时直接复用
+    pri float cachedYMax = -1.0
+    pri Array[float] cachedYLabW = []  // 各刻度标签宽度缓存
+    pri float cachedYLabH = 0.0         // 刻度标签高度缓存
+    // 主题配色 — 打包 int 颜色
+    pri Color titleColor = #CDDAFFFF
+    pri Color gridColor = #3C404CFF
+    pri Color axisColor = #5A6070FF
+    pri Color labColor = #96A0B2FF
+    pri Color catColor = #A0AABCFF
+    pri Color hlColor = #FFFFFFFF
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        titleColor = th.txt
+        gridColor = th.sep
+        axisColor = th.border
+        labColor = th.txtDim
+        catColor = th.txtDim
+        hlColor = th.txt
+        x = opts.get("x", 0); y = opts.get("y", 0)
+        w = opts.get("w", 300); h = opts.get("h", 200)
+        title = opts.get("title", "")
+        fsize = opts.get("font_size", 12)
+        showGrid = opts.get("show_grid", true)
+        showPoints = opts.get("show_points", true)
+        _loaded = true
+    }
+    func set_data(Array[string] _xlabels, Array[Array[float]] _series, Array[string] _names) {
+        xlabels = _xlabels; series = _series; seriesNames = _names
+        labelDirty = true   // 标签变化，需重算最大宽度
+        cachedYMax = -1.0   // 数据变化，Y 轴缓存失效
+        // 同步动画数组结构：已有点保留作起点，新点从 0 长出
+        Array[Array[float]] ans = []
+        for series.len() to s {
+            Array[float] src = series[s]
+            Array[float] dst = []
+            int have = 0
+            if s < animSeries.len() { have = animSeries[s].len() }
+            for src.len() to i {
+                if i < have { dst.add(animSeries[s][i]) } else { dst.add(0.0) }
+            }
+            ans.add(dst)
+        }
+        animSeries = ans
+        animating = true; animLast = 0.0
+    }
+
+    func get_w(): float { return w }
+    // ★ 2026-10-29 反哺：内部已有 hover 字段（用于高亮邻近数据点），但没暴露 ⇒ 补齐 ✓
+    func is_hover(): bool { return hover }
+    func get_h(): float { return h }
+    // ★ 2026-10-29 反哺：图表原来只有 get_w/get_h，没有坐标与显隐
+    //   ⇒ 想"切数据时临时藏一组"或"算图表矩形"都做不到 ✗ 补齐 ✓
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    func set_visible(bool v) { visible = v }
+    // ★ 2026-12-07：命中路由要据此跳过隐藏图表
+    func is_visible(): bool { return visible }
+    func set_enabled(bool v) { enabled = v }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { w = sw; h = sh }
+
+    // ★ 2026-12-06：HitTest —— 容器把指针按键/滚轮只投给命中的子控件（见 sdl_widget.HitTest）
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + get_w() and my >= y and my <= y + get_h()
+    }
+
+    func process(Event ev) {
+        if not _loaded or not visible { return }
+        if ev.isMouseMotion() {
+            var[float, float](_emx, _emy) = ev.mousePos(); _mx = _emx; _my = _emy
+            bool wasHover = hover
+            hover = _mx >= x and _mx <= x + w and _my >= y and _my <= y + h
+            if wasHover != hover { core.markFrameRedraw() }
+        }
+    }
+
+    func render(Renderer r) {
+        if not _loaded or not visible { return }
+        step_anim()
+        if animating { core.requestRedraw() }
+        if _font == null or not _font.ok or _fontSize != fsize {
+            if _font != null and _font.ok { fnt.releaseFont(_font) }
+            _font = fnt.acquireFontAuto(fsize)
+            _fontSize = fsize
+        }
+        Font? f = _font
+        float padL = 40.0; float padR = 14.0; float padT = 26.0; float padB = 30.0
+        float plotX = x + padL; float plotY = y + padT
+        float plotW = w - padL - padR; float plotH = h - padT - padB
+        if plotW <= 0 or plotH <= 0 or series.len() == 0 { return }
+
+        int n = xlabels.len()
+        int maxn = 0
+        for animSeries.len() to s {
+            int m2 = animSeries[s].len()
+            if m2 > maxn { maxn = m2 }
+        }
+        if n == 0 { n = maxn }
+        if n == 0 { return }
+
+        if title != "" { r.setColor(titleColor); r.drawText(f, title, x + 10.0, y + 6.0, titleColor) }
+
+        float ymax = 0.0
+        for series.len() to s { for series[s].len() to i { ymax = maths.max(ymax, series[s][i]) } }
+        ymax = _niceMax(ymax); if ymax <= 0.0 { ymax = 1.0 }
+
+        int ticks = 4
+        // ★ 缓存 Y 轴刻度标签宽度：ymax 不变时直接复用
+            if ymax != cachedYMax {
+            cachedYMax = ymax
+            cachedYLabW = []
+            cachedYLabH = 0.0
+            for 0 : ticks to ti {
+                string lab = _fmtNum(ymax * ti / _float(ticks))
+                var[float, float](_w, _h) = f.measureString(lab)
+                cachedYLabW.add(_w)
+                if _h > cachedYLabH { cachedYLabH = _h }
+            }
+        }
+        for 0 : ticks to ti {
+            float frac = ti / _float(ticks)
+            float gy = plotY + plotH * (1.0 - frac)
+            if showGrid { r.setColor(gridColor); r.drawLine(plotX, gy, plotX + plotW, gy) }
+            string lab = _fmtNum(ymax * frac)
+            float labW
+            if ti < cachedYLabW.len() {
+                labW = cachedYLabW[ti]
+            } else {
+                var[float, float](_w, _h) = f.measureString(lab); labW = _w
+            }
+            r.setColor(labColor)
+            r.drawText(f, lab, plotX - 6.0 - labW, gy - cachedYLabH / 2.0, labColor)
+        }
+        r.setColor(axisColor)
+        r.drawLine(plotX, plotY, plotX, plotY + plotH)
+        r.drawLine(plotX, plotY + plotH, plotX + plotW, plotY + plotH)
+
+        int denom = n - 1
+        if n - 1 < 1 { denom = 1 }
+        float stepX = plotW / denom
+
+        // X 轴类目标签：类目过多 / 文字过长时按步长抽稀并截断，保证均匀间隔、不重叠
+        // 使用缓存的标签最大宽度（仅在 set_data 时重算），避免每帧 O(n) measureString
+        if labelDirty and f.ok {
+            maxLabelW = 0.0
+            labelW = []
+            for xlabels.len() to i {
+                var[float, float](mw, mh) = f.measureString(xlabels[i])
+                labelW.add(mw)
+                if mw > maxLabelW { maxLabelW = mw }
+            }
+            labelDirty = false
+        }
+        float maxLW = maxLabelW
+        float labelGap = 6.0
+        int stride = 1
+        if stepX > 0.0 {
+            int s = _int((maxLW + labelGap) / stepX) + 1
+            if s > stride { stride = s }
+        }
+        if stride > n { stride = n }
+        float slotW = stride * stepX - labelGap
+        int lastMul = _int((n - 1) / _float(stride)) * stride
+        for n to i {
+            if i < xlabels.len() and (i % stride) == 0 {
+                string xl = _truncLabel(f, xlabels[i], slotW)
+                float xlW
+                if xl == xlabels[i] and i < labelW.len() {
+                    xlW = labelW[i]
+                } else {
+                    var[float, float](_w, _h) = f.measureString(xl); xlW = _w
+                }
+                r.setColor(catColor)
+                float lx = plotX + stepX * i - xlW / 2.0
+                lx = maths.clamp(lx, plotX, plotX + plotW - xlW)
+                r.drawText(f, xl, lx, plotY + plotH + 6.0, catColor)
+            }
+        }
+        // 末尾类目：若与上个标签间隔足够则补绘，并截断到可用宽度，避免与上一个重叠
+        if (n - 1) > lastMul and (n - 1) < xlabels.len() {
+            int rgap = (n - 1) - lastMul
+            float avail = (2.0 * rgap - stride) * stepX + labelGap
+            if avail > 0.0 {
+                string xl = _truncLabel(f, xlabels[n - 1], avail)
+                float xlW
+                if xl == xlabels[n - 1] and (n - 1) < labelW.len() {
+                    xlW = labelW[n - 1]
+                } else {
+                    var[float, float](_w, _h) = f.measureString(xl); xlW = _w
+                }
+                r.setColor(catColor)
+                float lx = plotX + stepX * (n - 1) - xlW / 2.0
+                r.drawText(f, xl, lx, plotY + plotH + 6.0, catColor)
+            }
+        }
+
+        // 悬停检测：取距离鼠标最近的具体点（某条折线上的某一点），而非按列高亮所有折线的同列点
+        int hiS = -1; int hiI = -1
+        if hover {
+            float pickR2 = 64.0   // 拾取半径 8px 的平方
+            float best = 1000000000.0
+            for series.len() to s {
+                Array[float] d = animSeries[s]
+                for d.len() to i {
+                    float px = plotX + stepX * i; float py = plotY + plotH * (1.0 - d[i] / ymax)
+                    float dx = _mx - px; float dy = _my - py
+                    float dist2 = dx * dx + dy * dy
+                    if dist2 <= pickR2 and dist2 < best { best = dist2; hiS = s; hiI = i }
+                }
+            }
+        }
+
+        for series.len() to s {
+            Array[float] d = animSeries[s]
+            Color c = _palette(s)
+            r.setColor(theme.withAlpha(c, 235))
+            for 1 : d.len() - 1 to i {
+                float x1 = plotX + stepX * (i - 1); float y1 = plotY + plotH * (1.0 - d[i - 1] / ymax)
+                float x2 = plotX + stepX * i;   float y2 = plotY + plotH * (1.0 - d[i] / ymax)
+                r.drawLine(x1, y1, x2, y2)
+            }
+            if showPoints {
+                for d.len() to i {
+                    float px = plotX + stepX * i; float py = plotY + plotH * (1.0 - d[i] / ymax)
+                    bool hl = (s == hiS and i == hiI)
+                    if hl { r.setColor(hlColor) } else { r.setColor(c) }
+                    r.fillCircle(px, py, if hl then 5.0 else 3.0)
+                }
+            }
+        }
+
+        if hiS >= 0 and hiI >= 0 and hiI < n and series[hiS].len() > hiI {
+            string sname = if hiS < seriesNames.len() then seriesNames[hiS] else ""
+            // ★ 2026-11-15：原来是 Python 风格的 `{0}{1}: {2}` 占位符 —— 但 Leno 的 format 是
+            //   **printf 风格**（`%s`/`%d`）⇒ 提示框会原样显示 "{0}{1}: {2}"，数据一个都不填 ✗。
+            //   （被新加的 WARN_FORMAT_SPEC 扫出来的真实 bug）
+            string tip = format("%s%s: %s", (if sname != "" then sname + " " else ""), xlabels[hiI], _fmtNum(series[hiS][hiI]))
+            _drawTip(r, f, _mx, _my, tip)
+        }
+    }
+
+    pri func step_anim() {
+        if not animating { return }
+        if animSpeed <= 0.0 { animSeries = series; animating = false; return }
+        float now = _float(core.getTicks())
+        float dt = 0.0
+        if animLast > 0.0 { dt = (now - animLast) / 1000.0 }
+        animLast = now
+        float f = animSpeed * dt
+        if f > 1.0 { f = 1.0 }
+        float eps = 0.05
+        bool done = true
+        for series.len() to s {
+            for series[s].len() to i {
+                float diff = series[s][i] - animSeries[s][i]
+                if diff < 0.0 { diff = -diff }
+                if diff > eps { done = false }
+                animSeries[s][i] = animSeries[s][i] + (series[s][i] - animSeries[s][i]) * f
+            }
+        }
+        if done {
+            for series.len() to s { for series[s].len() to i { animSeries[s][i] = series[s][i] } }
+            animating = false
+        }
+    }
+
+    func applyTheme(Theme t) {
+        titleColor = t.txt
+        gridColor = t.sep
+        axisColor = t.border
+        labColor = t.txtDim
+        catColor = t.txtDim
+        hlColor = t.txt
+    }
+
+    func dispose() { if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null }
+}
+
+// ===================== 饼图 =====================
+export struct PieChart impl Widget, HitTest, Visible {
+    float x = 0.0; float y = 0.0; float w = 300.0; float h = 200.0
+    string title = ""
+    Array[string] labels = []
+    Array[float] values = []
+    int fsize = 12
+    bool visible = true            // ★ 2026-10-29 反哺：与 Bar/Line 一致
+    bool enabled = true
+    bool _loaded = false
+    Font? _font
+    float _fontSize = 0.0
+    Array[float] _animValues = []   // 饼图各扇形占比动画当前显示值
+    pri bool animating = false
+    pri float animLast = 0.0
+    pri float animSpeed = 12.0
+    // 主题配色 — 打包 int 颜色
+    pri Color titleColor = #CDDAFFFF
+    pri Color legColor = #DCE1EBFF
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        titleColor = th.txt
+        legColor = th.txt
+        x = opts.get("x", 0); y = opts.get("y", 0)
+        w = opts.get("w", 300); h = opts.get("h", 200)
+        title = opts.get("title", "")
+        fsize = opts.get("font_size", 12)
+        _loaded = true
+    }
+    func set_data(Array[string] _labels, Array[float] _values) {
+        labels = _labels; values = _values
+        if _animValues.len() != values.len() {
+            Array[float] nv = []
+            for values.len() to i { nv.add(0.0) }
+            _animValues = nv
+        }
+        animating = true; animLast = 0.0
+    }
+
+    func get_w(): float { return w }
+    func get_h(): float { return h }
+    // ★ 2026-10-29 反哺：与 BarChart/LineChart 保持一致（坐标 + 显隐）✓
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    func set_visible(bool v) { visible = v }
+    // ★ 2026-12-07：命中路由要据此跳过隐藏图表
+    func is_visible(): bool { return visible }
+    func set_enabled(bool v) { enabled = v }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { w = sw; h = sh }
+    // ⚠ PieChart 目前**没有** hover 追踪（process 是空实现、struct 里也没 hover 字段）
+    //   ⇒ 暂时不提供 is_hover()（给了也是恒 false，等于撒谎）。
+    //   要补的话得连带实现 process 里的矩形/扇区命中，留给需要时再做。
+    // ★ 2026-12-06：HitTest —— 容器把指针按键/滚轮只投给命中的子控件（见 sdl_widget.HitTest）
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + get_w() and my >= y and my <= y + get_h()
+    }
+
+    func process(Event ev) {}
+    func render(Renderer r) {
+        if not _loaded or not visible { return }
+        step_anim()
+        if animating { core.requestRedraw() }
+        if _font == null or not _font.ok or _fontSize != fsize {
+            if _font != null and _font.ok { fnt.releaseFont(_font) }
+            _font = fnt.acquireFontAuto(fsize)
+            _fontSize = fsize
+        }
+        Font? f = _font
+        if title != "" { r.setColor(titleColor); r.drawText(f, title, x + 10.0, y + 6.0, titleColor) }
+        int n = values.len()
+        if n == 0 { return }
+        float total = 0.0
+        for n to i { total = total + _animValues[i] }
+        if total <= 0.0 { return }
+
+        float pieSize = maths.min(w * 0.55, h - 30.0)
+        if pieSize < 10.0 { pieSize = 10.0 }
+        float rad = pieSize / 2.0
+        float cx = x + 8.0 + rad
+        float cy = y + 30.0 + rad
+        float legendX = x + pieSize + 24.0
+        float ly = y + 34.0
+
+        float a = 0.0
+        for n to i {
+            float frac = _animValues[i] / total
+            float a1 = a + frac * 360.0
+            Color c = _palette(i)
+            // fillPie 仍使用 R/G/B/A 分量，从打包色中提取
+            r.fillPie(cx, cy, rad, a, a1, theme.colorR(c), theme.colorG(c), theme.colorB(c), 255)
+            // 图例
+            r.setColor(c); r.fillRect(legendX, ly, 12.0, 12.0)
+            r.setColor(legColor)
+            string lab = $"{labels[i]}  {_fmtNum(_animValues[i])}"
+            r.drawText(f, lab, legendX + 18.0, ly - 1.0, legColor)
+            ly = ly + 20.0
+            a = a1
+        }
+    }
+
+    pri func step_anim() {
+        if not animating { return }
+        if animSpeed <= 0.0 { _animValues = values; animating = false; return }
+        float now = _float(core.getTicks())
+        float dt = 0.0
+        if animLast > 0.0 { dt = (now - animLast) / 1000.0 }
+        animLast = now
+        float eps = 0.05
+        bool done = true
+        for values.len() to i {
+            float diff = values[i] - _animValues[i]
+            if diff < 0.0 { diff = -diff }
+            if diff > eps { done = false }
+            float f = animSpeed * dt
+            if f > 1.0 { f = 1.0 }
+            _animValues[i] = _animValues[i] + (values[i] - _animValues[i]) * f
+        }
+        if done {
+            for values.len() to i { _animValues[i] = values[i] }
+            animating = false
+        }
+    }
+
+    func applyTheme(Theme t) {
+        titleColor = t.txt
+        legColor = t.txt
+    }
+
+    func dispose() { if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null }
+}
+
+// ===================== 工厂 =====================
+export func createBarChart(Dict opts): BarChart { BarChart c = new BarChart(); c.set(opts); return c }
+export func createLineChart(Dict opts): LineChart { LineChart c = new LineChart(); c.set(opts); return c }
+export func createPieChart(Dict opts): PieChart { PieChart c = new PieChart(); c.set(opts); return c }

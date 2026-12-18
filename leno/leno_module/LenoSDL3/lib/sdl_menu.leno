@@ -1,0 +1,1157 @@
+// sdl_menu.leno — 菜单栏控件（顶部菜单 + 下拉项 + 子菜单 + 右键上下文）
+// 通过 win.addMenuBar({...}) 创建，点击顶部标题展开下拉，悬停含子菜单的项弹出二级，
+// 点击叶子项触发回调；点击空白处 / 切换标题 / Esc 关闭。下拉层走第二遍 renderPopup，
+// 复用 sdl_core 的弹层捕获区机制（setPopupCapture），与 ComboBox 同一范式。
+//
+// 用法：
+//   var bar = win.addMenuBar({
+//     x: 0, y: 0, w: 600, h: 28,
+//     font_size: 14,          // 字号（标题与下拉项共用）；改大时行高/栏高自动跟随
+//     item_h: 26,             // 下拉项行高（<=0 或不传则按字号自适应）
+//     orientation: "horizontal",  // "horizontal" 顶部栏 / "vertical" 左侧栏
+//     align: "center",        // 顶级标题对齐："left" / "center" / "right"（vertical 默认 left，横竖通用）
+//     item_gap: 0,            // 竖直排列项之间的额外间距（下拉项 / 竖栏顶级项），默认 0
+//     menus: [
+//       { title: "文件", items: [
+//           { label: "新建", id: "new", shortcut: "Ctrl+N", action: func():void { ... } },
+//           { label: "最近打开", submenu: [ {label:"a.txt", id:"recent1"}, ... ] },
+//           { separator: true },
+//           { label: "退出", id: "exit" },
+//       ]},
+//       { title: "帮助", items: [ { label: "关于", id: "about" } ] },
+//     ]
+//   })
+//   bar.on_select(func(string menu, string id) { print($"{menu} -> {id}") })
+//
+// 额外选项：
+//   transparent     是否透明背景（默认 false，不画菜单栏背景，嵌入标题栏时推荐 true）
+//   auto_width      是否自动计算宽度（默认 false，使用 opts.w；true 时根据菜单项自适应）
+import "sdl_layer.leno" as lyr; use lyr.PopupLayer
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "Containers" as ct          // 图标纹理缓存用 ct.ClockLRU（O(1) 命中 + 容量封顶）
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import "sdl_font.leno" as fnt; use fnt.Font
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_core.leno" as core; use core.(SystemCursor, Scancode, SDL_Rect, sdl3, SDL_Point)
+import "sdl_widget.leno" as wgt; use wgt.(Widget, Tickable, HitTest, Visible)
+import "sdl_image.leno" as img
+import "sdl_opts.leno" as dochk    // 选项对账（见 sdl_opts.leno 头部的来龙去脉 ✓）
+import "sdl_tooltip.leno" as tip
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+import "sdl_animator.leno" as ani; use ani.Tween   // 菜单/子菜单弹出淡入 ✓
+use theme.Color
+import maths                      // 只需要 ceil：把内容裁剪矩形对齐到"面板的真实覆盖"（见 drawPanel ✓）
+
+// 图标纹理淘汰回调（给 `ct.ClockLRU` 的 `on_evict` 用）：缓存淘汰 / 清空时当场销毁纹理。
+// 做成**模块级函数**而不是闭包：容器把回调存成函数值，这里不需要任何上下文
+// （销毁只要指针），写成模块级可以直接传函数名，也避免闭包捕获 self。
+func destroyTex(string path, Ptr[u8] t) {
+    if t != null { core.lib().SDL_DestroyTexture(t) }
+}
+
+// 单个菜单项（可被子菜单嵌套）
+
+export struct MenuItem {
+    string label = ""
+    string id = ""
+    string shortcut = ""
+    string image = ""           // 图标路径（可选，空则不绘制图标）
+    bool enabled = true
+    bool separator = false
+    // ★ 2026-12-06：勾选态（视图 → 显示/隐藏 这类开关项）。
+    //   `checkable` 与 `checked` 分开是为了**整列预留空间**：只有菜单里存在 checkable 项时
+    //   才空出勾位列，这样勾上/取消时文字不会左右跳（VS Code 也是这样）。
+    bool checkable = false
+    bool checked = false
+    Array[MenuItem] submenu = []
+    func():void action
+}
+
+// 勾位列宽度（0 = 该菜单不预留）
+const float MENU_CHECK_W = 20.0
+
+// 由 Dict 构造一个 MenuItem（递归支持子菜单）。供解析与构建器共用。
+func _makeItem(Dict d): MenuItem {
+    // ★ 图标键是 `image`（**不是** `icon` ✗）—— 实测：传 icon 时框架不读 ⇒ 图标永远不出现 ✗
+    //   （这条坑我花了很久才定位到 ✗）⇒ 这里明确点一句 ✓（不自动改键，避免掩盖错误 ✓）
+    if d.has("icon") and not d.has("image") {
+        dochk.warn_once("菜单项", "icon",
+            "菜单项：图标键是 'image' 而不是 'icon' ⇒ 本次没有图标（请写成 image: \"路径\"）")
+    }
+    MenuItem mi = new MenuItem()
+    mi.label     = d.get("label", "")
+    mi.id        = d.get("id", mi.label)
+    mi.shortcut  = d.get("shortcut", "")
+    mi.image     = d.get("image", "")
+    mi.enabled   = d.get("enabled", true)
+    mi.separator = d.get("separator", false)
+    mi.checked   = d.get("checked", false)
+    // 只写 `checked: true` 也算可勾选项（免得调用方两处都写）
+    mi.checkable = d.get("checkable", mi.checked)
+    mi.action    = d.get("action", null) as func():void
+    var sub = d.get("submenu", [])
+    if sub is Array[Dict] { mi.submenu = parseMenuItems(sub)}
+    else { mi.submenu = [] }
+    return mi
+}
+
+// 把用户传入的 Array[Dict] 解析为 Array[MenuItem]（递归支持子菜单）
+export func parseMenuItems(Array[Dict] src): Array[MenuItem] {
+    Array[MenuItem] out = []
+    for src.len() to i { out.add(_makeItem(src[i])) }
+    return out
+}
+
+// ★ 2026-12-12：按 id 递归设置菜单项点击回调（含子菜单）。
+//   .ui 里的菜单项只写 handler 名，sdl_ui.bind 兑现时要把 func():void 塞进来；
+//   MenuItem.action 是函数字段，menus 是 struct 私有数组 ⇒ 只能在模块内这样改。
+func _set_item_action(Array[MenuItem] items, string id, func():void f): bool {
+    for items.len() to i {
+        if items[i].id == id {
+            items[i].action = f
+            return true
+        }
+        if _set_item_action(items[i].submenu, id, f) { return true }
+    }
+    return false
+}
+
+// ==================== 几何辅助（模块级，供命中判定/绘制共用） ====================
+// 菜单里是否有可勾选项 ⇒ 决定要不要整列预留勾位
+func _hasCheck(Array[MenuItem] items): bool {
+    for items.len() to i {
+        if items[i].checkable and not items[i].separator { return true }
+    }
+    return false
+}
+
+// `Font?`：菜单的字体是**字段** `_font`，字段判空不收窄类型 ⇒ 形参写非可空等于没写。
+// 没字体时无法测量文字，返回"仅图标 + 内边距"的下界宽度，避免 null 流进 measureString。
+func _colW(Array[MenuItem] items, Font? font, float itemH, float imgSize, float imgPad, float imgGap): float {
+    float chkW = if _hasCheck(items) then MENU_CHECK_W else 0.0
+    if font == null { return 60.0 + imgSize + imgPad * 2.0 + imgGap + chkW }
+    var f = font      // font 已被收窄为 Font，这行只为下文沿用 `f` 这个名字
+    float mw = 120.0
+    for items.len() to i {
+        var it = items[i]
+        if it.separator { continue }
+        float w = 60.0
+        if f.ok { var[float, float](_lw, _lh) = f.measureString(it.label); w = _lw }
+        if it.shortcut != "" and f.ok { var[float, float](_sw, _sh) = f.measureString(it.shortcut); w = w + 16.0 + _sw }
+        if it.image != "" and imgSize > 0.0 { w = w + imgPad + imgSize + imgGap }
+        if w > mw { mw = w }
+    }
+    return mw + 20.0 + chkW
+}
+func _panelH(Array[MenuItem] items, float itemH, float gap): float {
+    float hh = 0.0
+    for items.len() to i {
+        if i > 0 { hh = hh + gap }
+        if items[i].separator { hh = hh + 9.0 } else { hh = hh + itemH }
+    }
+    return hh
+}
+func _itemOffsets(Array[MenuItem] items, float itemH, float gap): Array[float] {
+    Array[float] offs = []
+    float y = 0.0
+    for items.len() to i {
+        offs.add(y)
+        float rh = if items[i].separator then 9.0 else itemH
+        y = y + rh + (if i < items.len() - 1 then gap else 0.0)
+    }
+    return offs
+}
+func _itemAt(Array[MenuItem] items, float px, float py, float pw, float mx, float my, float itemH, float gap): int {
+    var offs = _itemOffsets(items, itemH, gap)
+    for items.len() to i {
+        float iy = py + offs[i]
+        float ih = if items[i].separator then 9.0 else itemH
+        if mx >= px and mx <= px + pw and my >= iy and my <= iy + ih { return i }
+    }
+    return -1
+}
+
+// 每窗口各自的活动菜单（窗口级单例）：同一时刻每窗口仅一个弹出菜单（模态弹层），
+// 按下新菜单前只关掉「本窗口」其它菜单，不再跨窗口互相抢互斥。嵌套（未拿到句柄）菜单
+// 走 key=null 的兜底桶，保持旧行为。关闭/销毁时摘除，无悬空引用累积。
+Array[Ptr[u8]] _activeHnds = []
+Array[MenuBar] _activeMenus = []
+
+export struct MenuBar impl Widget, HitTest, Themeable, Tickable, Visible, PopupLayer {
+    // ★ 2026-11-27：菜单淡入由窗口统一推进（Tickable）✓
+    // ★ 2026-11-29：**tick 不再推进进度**（只汇报"还在动"）——
+    //   上下文菜单 / 窗口级右击菜单不在窗口控件数组里 ⇒ 根本收不到 tick ⇒
+    //   进度停在 0 ⇒ 面板按 `f < 0.01` 整体不画（"右击菜单全都不出现"✗）。
+    //   推进已移回 `renderPopup()`（任何弹层绘制都必经它，含 TitleBar 嵌入菜单）✓
+    //   若这里也 step，会与 renderPopup 里的 pump **双推** ⇒ 淡入快一倍 ✗
+    func tick(float dt): bool {
+        if open < 0 { return false }
+        return _menuFade.is_moving()
+    }
+
+    float x = 0.0, y = 0.0, w = 600.0, h = 28.0
+    pri float itemH = 26.0
+    pri float itemGap = 0.0          // 竖直排列项之间的额外间距（下拉项 / 竖栏顶级项）
+    Array[string]       _titles = []
+    pri Array[Array[MenuItem]] menus = []
+    pri int open = -1        // 当前展开的顶部菜单索引，-1 无
+    pri int hoverTop = -1    // 悬停的顶部标题索引，-1 无
+    pri int hoverItem = -1   // 当前展开菜单中悬停项索引，-1 无
+    pri int openSub = -1     // 当前展开菜单中“已展开子菜单”的项索引，-1 无
+    pri int hoverSub = -1    // 子菜单中悬停项索引，-1 无
+    // ★ 2026-10-29 反哺：上面三个是"某个标题/项被悬停"，缺一个"整条菜单栏被悬停"
+    //   ⇒ 单独加，别和它们混用（混了就分不清层次 ✓）
+    pri bool hover = false
+
+    // 右击上下文菜单（复用同一套弹层/几何逻辑；与 _menus/_titles 平行存储）
+    pri Array[bool]         ctxFlag = []    // 标记某条目是否为“上下文菜单”（无标题栏）
+    pri Array[Array[float]] ctxAnchor = []  // 上下文菜单的弹出锚点 [x, y]
+
+    float _fontSize = 15.0; pri string fontPath = ""; pri int fontStyle = 0; Font? _font
+    pri int _layerPrio = 200          // 统一弹层栈里的层级（右键菜单由 registerContextMenu 调成 240）
+    pri Ptr[u8]? winHnd            // 所属窗口句柄：上下文菜单按窗口隔离绘制；面板嵌套未拿到句柄则为 null
+
+    // 菜单项图标配置
+    pri float imgSize = 16.0      // 图标边长（0 = 不绘制图标）
+    pri float imgPad = 10.0       // 图标左侧内边距
+    pri float imgGap = 6.0        // 图标与文字间距
+    // 图标色是否**跟随文字色**（默认 true：白 PNG × txtColor ⇒ 浅色主题深图标 / 深色主题浅图标）
+    //   ★ 2026-12-01：加这个开关 —— 2026-11-27 的"图标跟随文字色"假定图标源是**纯白**的，
+    //     但有的应用用的是**彩色**图标（LenoMusic 右键菜单那批蓝/红/黄小图标）⇒ 乘上近黑的
+    //     文字色后全部变成黑块（实测：蓝色"100"歌词图标、白底红线的复制图标都成纯黑 ✗）。
+    //     关掉后按 `#FFFFFFFF` 原色画（见 draw_icon ✓）。
+    pri bool iconFollowText = true
+    // 图标纹理缓存（路径 → 纹理）。★ 2026-11-24：原来两条平行数组 + 线性扫描，而且
+    // **没有容量上限**（只增不减 ⇒ 长跑的菜单应用持续占显存，等于泄漏）。现在换成
+    // LenoContainers.ClockLRU：
+    //   · 命中 O(1)（路径→槽位字典），取代原来的 O(n) 线性扫描；
+    //   · 容量封顶 imgCacheMax，满了按 CLOCK 近似 LRU 淘汰，淘汰那一刻用 on_evict
+    //     **当场 SDL_DestroyTexture**（这是换容器前必须先有回调的原因，见 Containers README）；
+    //   · 下面那层单槽 MRU 快路径保留：同一图标在相邻行连续绘制时连字典都不碰（~10ns 级）。
+    pri ct.ClockLRU[Ptr[u8]]? imgCache = null   // 懒建（构造时才知道 cap/回调）
+    pri int imgCacheMax = 64                    // 上限：菜单图标就几十种，64 足够
+    pri string  imgLastPath = ""                // MRU 快路径：最近访问的纹理路径
+    pri Ptr[u8] imgLastTex = null               // MRU 快路径：最近访问的纹理指针
+    pri float fontH = 0.0                   // 字体行高缓存（避免每帧 measureString）
+
+    // 配色 — 打包 int 颜色
+    pri Color barColor = #22232CFF       // 菜单栏背景
+    pri Color barHovColor = #32343EFF    // 悬停/激活标题背景
+    pri Color bgColor = #1E2026FF        // 下拉面板背景
+    pri Color hovColor = #3C78C8FF       // 项悬停背景
+    pri Color txtColor = #E1E4EBFF       // 文字色
+    pri Color disColor = #787A82FF       // 禁用文字色
+    pri Color sepColor = #50545CFF       // 分隔线色
+    pri Color bdrColor = #5A5F6EFF       // 边框色
+    pri Color accColor = #50A0F5FF       // 激活下划线
+    pri int cursor = SystemCursor.POINTER
+    int _winW = 0, _winH = 0          // 所属窗口逻辑宽高（边界夹紧用；0=未知）
+    pri string orient = "horizontal"         // 布局方向："horizontal" 顶部栏 / "vertical" 左侧栏
+    pri string textAlign = ""                    // 顶级标题对齐："left" / "center" / "right"
+    bool enabled = true, visible = true, _loaded = false
+    pri bool transparent = false             // 透明背景（不画菜单栏背景）
+    pri bool autoWidth = false               // 自动根据内容计算宽度
+    pri func(string, string):void onSelect
+    pri func ensure_font() {
+        if _font == null or not _font.ok {
+            if _font != null and _font.ok { fnt.releaseFont(_font) }
+            // ★ 2026-12-10：样式在申请时给（字形进池键），不在共享 Font 上 setStyle（否则同字号控件一起变样）
+            if fontPath != "" { _font = fnt.acquireFont(fontPath, _fontSize, fontStyle) }
+            else { _font = fnt.acquireFontAuto(_fontSize, fontStyle) }
+            if _font.ok { var[float, float](_agw, _agh) = _font.measureString("Ag"); fontH = _agh }
+        }
+    }
+
+    // ==================== 布局接口 ====================
+    func get_w(): float { return w }
+    // ★ 2026-10-29 反哺：⚠ 语义 = 「鼠标在**整条菜单栏**上」，
+    //   某个标题/项被悬停用 hoverTop / hoverItem / hoverSub ✓
+    func is_hover(): bool { return hover }
+    func get_h(): float { return h }
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { w = sw; h = sh }
+    // 设置所属窗口逻辑宽高，供上下文菜单弹出时做边界夹紧
+    func setWindowSize(int ww, int hh) { _winW = ww; _winH = hh }
+
+
+    func set(Dict opts) {
+        x       = opts.get("x", 0)
+        y       = opts.get("y", 0)
+        w       = opts.get("w", 600)
+        h       = opts.get("h", 28)
+        _fontSize = opts.get("font_size", 15)
+        fontPath = opts.get("font_path", "")
+        fontStyle = opts.get("font_style", 0)
+        orient    = opts.get("orientation", "horizontal")
+        textAlign     = opts.get("align", "")
+        if textAlign == "" { textAlign = if orient == "vertical" then "left" else "center" }
+        // item_h：显式传入则用，否则按字号自适应（避免大字号被裁切）
+        if opts.has("item_h") { itemH = opts.get("item_h", 26) }
+        else { itemH = _fontSize + 12.0; if itemH < 24.0 { itemH = 24.0 } }
+        itemGap = opts.get("item_gap", 0)   // 竖直项间距，默认 0
+
+        _titles = []
+        menus  = []
+        ctxFlag = []
+        ctxAnchor = []
+        var ms = opts.get("menus", [])
+        if ms is Array[Dict] {
+            for ms.len() to i {
+                _titles.add(ms[i].get("title", ""))
+                var its = ms[i].get("items", [])
+                if its is Array[Dict] { menus.add(parseMenuItems(its)) }
+                else { menus.add([]) }
+                ctxFlag.add(false)
+                ctxAnchor.add([0.0, 0.0])
+            }
+        }
+
+        // 默认配色见字段声明，以下仅 opts 覆盖
+        Theme th = theme.getTheme()
+        barColor = th.bgHeader
+        barHovColor = th.bgHover
+        bgColor = th.bgAlt
+        hovColor = th.accent
+        txtColor = th.txt
+        disColor = th.txtDim
+        sepColor = th.sep
+        bdrColor = th.border
+        accColor = th.accentBright
+        // 颜色：opts 未传则保持默认值
+        if opts.get("bg_color") is Color => t { bgColor = t }
+        if opts.get("border_color") is Color => t { bdrColor = t }
+        if opts.get("accent_color") is Color => t { accColor = t }
+
+        cursor = opts.get("cursor", SystemCursor.POINTER)
+        imgSize = opts.get("image_size", 16.0)
+        imgPad  = opts.get("image_pad", 10.0)
+        imgGap  = opts.get("image_gap", 6.0)
+        iconFollowText = opts.get("icon_follow_text", true)
+        open = -1; hoverTop = -1; hoverItem = -1; openSub = -1; hoverSub = -1   // 重置所有展开/悬停索引
+        enabled = opts.get("enabled", true)
+        visible = opts.get("visible", true)
+        transparent = opts.get("transparent", false)
+        autoWidth = opts.get("auto_width", false)
+        ensure_font()
+        _loaded = true
+
+    }
+
+    // 关闭当前活动菜单（若有且非自身），保证同一时刻仅一个弹出菜单（模态弹层）
+    pri func closeOtherMenus() {
+        var am = _getActiveMenu(self.getWindowHandle())
+        if am is MenuBar and am != self and am.isOpen() { am.close() }
+    }
+
+    // ==================== 设置方法 ====================
+    func on_select(func(string, string):void cb) { onSelect = cb }
+    func set_enabled(bool e) { enabled = e }
+    func set_visible(bool v) { visible = v }
+    func is_visible(): bool { return visible }
+    func set_font_size(float s) {
+        _fontSize = s
+        if _font != null and _font.ok { fnt.releaseFont(_font) }
+        _font = null
+        itemH = _fontSize + 12.0; if itemH < 24.0 { itemH = 24.0 }  // 字号变化时行高自适应
+        if h < _fontSize + 14.0 { h = _fontSize + 14.0 }                // 顶部栏高度跟随字号，避免标题被裁
+    }
+    // 设置顶级标题对齐方式："left" / "center" / "right"
+    func set_align(string a) { textAlign = a }
+    // 显式设置下拉项行高（传入 <=0 则忽略）
+    func set_item_h(float ih) { if ih > 0.0 { itemH = ih } }
+    // 设置竖直项之间的额外间距（下拉项 / 竖栏顶级项）
+    func set_item_gap(float g) { itemGap = g }
+    // 设置菜单项图标尺寸 / 内边距 / 间距
+    func set_image_size(float s) { imgSize = s }
+    func set_image_pad(float p)  { imgPad = p }
+    func set_image_gap(float g)  { imgGap = g }
+    // 图标是否跟随文字色：true（默认）适合**纯白单色**图标；彩色图标传 false 按原色画
+    //   ★ 2026-12-01：见 `iconFollowText` 字段注释（彩色图标被乘成黑块的问题 ✓）
+    func set_icon_follow_text(bool on) { iconFollowText = on }
+    // 记录所属窗口句柄，供上下文菜单按窗口隔离绘制（渲染循环据 hwnd 只画本窗口菜单）
+    func setWindowHandle(Ptr[u8] hwnd) { winHnd = hwnd }
+    func getWindowHandle(): Ptr[u8] { return winHnd }
+    func close() { open = -1; openSub = -1; hoverItem = -1; hoverSub = -1; _menuFade.snap(0.0); _clearActiveMenu(self) }
+
+    // 程序化展开某个顶级菜单（★ 2026-12-06）：键盘菜单键 / 自动化截图探针用。
+    // 与"点击标题"走同一套状态（幂等：传 -1 等于收起），这样渲染与事件互斥规则不会分叉。
+    func open_menu(int idx) {
+        if idx < 0 or idx >= menus.len() { close(); return }
+        closeOtherMenus()
+        open = idx; openSub = -1; hoverItem = -1; hoverSub = -1
+        _menu_shine()
+        _setActiveMenu(self)
+    }
+    // 淡入起点：只有"从完全关闭到打开"才从头播；子菜单/换一个顶部菜单不重播 ✓
+    pri func _menu_shine() {
+        if _menuFade.value() <= 0.01 { _menuFade.snap(0.0) }
+        _menuFade.set_target(1.0)
+    }
+    // 设置透明背景（嵌入标题栏时推荐开启）
+    func set_transparent(bool t) { transparent = t; core.markFrameRedraw() }
+    // 设置自动宽度
+    func set_auto_width(bool aw) { autoWidth = aw; core.markFrameRedraw() }
+
+    // ★ 根据所有顶级菜单标题计算所需宽度（仅计算非上下文菜单项）
+    pri func recalcAutoWidth() {
+        if _titles.len() == 0 or _font == null or not _font.ok { return }
+        float totalW = 0.0
+        for _titles.len() to i {
+            if i < ctxFlag.len() and ctxFlag[i] { continue }  // 跳过上下文菜单
+            var[float, float](tw, th) = _font.measureString(_titles[i])
+            float itemW = tw + 28.0  // 内边距（与 _topRects 一致）
+            if itemW < 40.0 { itemW = 40.0 }
+            totalW = totalW + itemW
+        }
+        if totalW > 0.0 and totalW != w {
+            w = totalW
+        }
+    }
+    // 是否有菜单（含上下文菜单）处于展开状态
+    func isOpen(): bool { return open >= 0 }
+    // ---- 统一弹层栈（sdl_layer）：菜单下拉是第二层 ----
+    func layer_match(Ptr[u8] hwnd): bool { return winHnd == null or winHnd == hwnd }
+    func layer_frame(int ww, int wh) { setWindowSize(ww, wh) }
+    func layer_prio(): int { return _layerPrio }
+    func layer_open(): bool { return isOpen() }
+    func layer_draw(Renderer r) { renderPopup(r) }
+    func layer_close() { close() }
+    // 捕获区 = 下拉 + 子菜单飞出 的包围盒（统一由弹层栈登记）
+    func layer_rect(): Array[float] {
+        if open < 0 or open >= menus.len() { return [] }
+        var g = panelRect(open)
+        float capX = g[0], capY = g[1], capR = g[0] + g[2], capB = g[1] + g[3]
+        var its = menus[open]
+        if openSub >= 0 and openSub < its.len() and its[openSub].submenu.len() > 0 {
+            var sg = subRect(openSub)
+            if sg[0] < capX { capX = sg[0] }
+            if sg[1] < capY { capY = sg[1] }
+            if sg[0] + sg[2] > capR { capR = sg[0] + sg[2] }
+            if sg[1] + sg[3] > capB { capB = sg[1] + sg[3] }
+        }
+        return [capX, capY, capR - capX, capB - capY]
+    }
+    func set_layer_prio(int p) { _layerPrio = p }
+
+    // ==================== 构建器（避免多层嵌套字面量；每项单行 Dict 即可） ====================
+    // 新增一个顶级菜单，返回其索引
+    func addMenu(string title): int {
+        _titles.add(title)
+        menus.add([])
+        ctxFlag.add(false)          // 与 _menus/_titles 平行存储，保持索引对齐
+        ctxAnchor.add([0.0, 0.0])
+        return _titles.len() - 1
+    }
+    // 向指定顶级菜单追加一项，返回该项在菜单内的索引（可用于挂子菜单）
+    func addItem(int menuIdx, Dict opts): int {
+        if menuIdx < 0 or menuIdx >= menus.len() { return -1 }
+        var mi = _makeItem(opts)
+        menus[menuIdx].add(mi)
+        return menus[menuIdx].len() - 1
+    }
+    // 向指定顶级菜单追加分隔线
+    func addSeparator(int menuIdx) {
+        if menuIdx < 0 or menuIdx >= menus.len() { return }
+        var mi = new MenuItem(); mi.separator = true; mi.submenu = []
+        menus[menuIdx].add(mi)
+    }
+    // 向某顶级菜单的某一项（parentIdx）追加子菜单项，返回子菜单内索引
+    func addSubmenuItem(int menuIdx, int parentIdx, Dict opts): int {
+        if menuIdx < 0 or menuIdx >= menus.len() { return -1 }
+        var arr = menus[menuIdx]
+        if parentIdx < 0 or parentIdx >= arr.len() { return -1 }
+        var mi = _makeItem(opts)
+        arr[parentIdx].submenu.add(mi)
+        return arr[parentIdx].submenu.len() - 1
+    }
+    // 向某顶级菜单的某一项追加子菜单分隔线
+    func addSubmenuSeparator(int menuIdx, int parentIdx) {
+        if menuIdx < 0 or menuIdx >= menus.len() { return }
+        var arr = menus[menuIdx]
+        if parentIdx < 0 or parentIdx >= arr.len() { return }
+        var mi = new MenuItem(); mi.separator = true; mi.submenu = []
+        arr[parentIdx].submenu.add(mi)
+    }
+
+    // ==================== 右击上下文菜单（与顶部菜单共用 _menus/_titles） ====================
+    // 定义（一次性）：返回一个“上下文菜单句柄”（即它在 _menus 中的索引，带 ctx 标记）
+    func addContextMenu(string name): int {
+        _titles.add(name)
+        menus.add([])
+        ctxFlag.add(true)
+        ctxAnchor.add([0.0, 0.0])
+        return _titles.len() - 1
+    }
+    func addContextItem(int ctxIdx, Dict opts): int {
+        if ctxIdx < 0 or ctxIdx >= menus.len() or not ctxFlag[ctxIdx] { return -1 }
+        var mi = _makeItem(opts)
+        menus[ctxIdx].add(mi)
+        return menus[ctxIdx].len() - 1
+    }
+    func addContextSeparator(int ctxIdx) {
+        if ctxIdx < 0 or ctxIdx >= menus.len() or not ctxFlag[ctxIdx] { return }
+        var mi = new MenuItem(); mi.separator = true; mi.submenu = []
+        menus[ctxIdx].add(mi)
+    }
+    // ★ 2026-12-15：在上下文菜单的指定位置插入项 / 分隔线（index=0 即最前；越界夹到末尾）。
+    //   为什么补：Edit 等框架控件自带默认右击菜单（撤销/重做/剪切/复制/粘贴/全选），这些项的
+    //   启停状态由框架按历史/选区/剪贴板实时维护 ⇒ 应用想把自己的项放到最前时，不能用
+    //   clearContextItems 清空重建（否则默认项和状态维护全丢）；原来的 addContextItem 只能追加到末尾。
+    //   实测场景：LenoIDE 编辑器右击要把「跳转定义 / 查找引用 / 运行」放在默认编辑项前面。
+    func insertContextItem(int ctxIdx, int index, Dict opts): int {
+        if ctxIdx < 0 or ctxIdx >= menus.len() or not ctxFlag[ctxIdx] { return -1 }
+        if index < 0 { index = 0 }
+        if index > menus[ctxIdx].len() { index = menus[ctxIdx].len() }
+        var mi = _makeItem(opts)
+        menus[ctxIdx].insert(index, mi)
+        return index
+    }
+    func insertContextSeparator(int ctxIdx, int index) {
+        if ctxIdx < 0 or ctxIdx >= menus.len() or not ctxFlag[ctxIdx] { return }
+        if index < 0 { index = 0 }
+        if index > menus[ctxIdx].len() { index = menus[ctxIdx].len() }
+        var mi = new MenuItem(); mi.separator = true; mi.submenu = []
+        menus[ctxIdx].insert(index, mi)
+    }
+    // 清空某顶级菜单的全部项（供动态重建菜单项，如书签列表）
+    func clearMenu(int menuIdx) {
+        if menuIdx < 0 or menuIdx >= menus.len() { return }
+        menus[menuIdx] = []
+    }
+    // ★ 2026-12-06：清空某项的子菜单（动态重建"最近工程/最近打开"这类列表）
+    func clearSubmenu(int menuIdx, int parentIdx) {
+        if menuIdx < 0 or menuIdx >= menus.len() { return }
+        var arr = menus[menuIdx]
+        if parentIdx < 0 or parentIdx >= arr.len() { return }
+        arr[parentIdx].submenu = []
+    }
+    // 清空某上下文菜单的全部项（供调用方在"弹出前"按当前状态动态重建菜单，例如文件/文件夹右键菜单不同）
+    func clearContextItems(int ctxIdx) {
+        if ctxIdx < 0 or ctxIdx >= menus.len() or not ctxFlag[ctxIdx] { return }
+        menus[ctxIdx] = []
+    }
+    func addContextSubmenuItem(int ctxIdx, int parentIdx, Dict opts): int {
+        if ctxIdx < 0 or ctxIdx >= menus.len() or not ctxFlag[ctxIdx] { return -1 }
+        var arr = menus[ctxIdx]
+        if parentIdx < 0 or parentIdx >= arr.len() { return -1 }
+        var mi = _makeItem(opts)
+        arr[parentIdx].submenu.add(mi)
+        return arr[parentIdx].submenu.len() - 1
+    }
+    func addContextSubmenuSeparator(int ctxIdx, int parentIdx) {
+        if ctxIdx < 0 or ctxIdx >= menus.len() or not ctxFlag[ctxIdx] { return }
+        var arr = menus[ctxIdx]
+        if parentIdx < 0 or parentIdx >= arr.len() { return }
+        var mi = new MenuItem(); mi.separator = true; mi.submenu = []
+        arr[parentIdx].submenu.add(mi)
+    }
+    // 按 id 动态启用/禁用某个顶级菜单项（供调用方按当前状态刷新）
+    func setItemEnabled(int menuIdx, string id, bool en) {
+        if menuIdx < 0 or menuIdx >= menus.len() { return }
+        if ctxFlag[menuIdx] { return }   // 顶级菜单没有 ctx 标记才操作
+        for menus[menuIdx].len() to i {
+            if menus[menuIdx][i].id == id { menus[menuIdx][i].enabled = en; return }
+        }
+    }
+    // ★ 2026-12-12：.ui 声明式菜单用 —— 按 id 给菜单项（含子菜单）接零参回调。
+    //   返回是否找到，方便上层在 bind() 里判断事件是否兑现。
+    func setItemAction(string id, func():void f): bool {
+        for menus.len() to mi {
+            if ctxFlag[mi] { continue }
+            if _set_item_action(menus[mi], id, f) { return true }
+        }
+        return false
+    }
+    // 按 id 动态启用/禁用某个上下文菜单项（供调用方按当前状态刷新）
+    func setContextItemEnabled(int ctxIdx, string id, bool en) {
+        if ctxIdx < 0 or ctxIdx >= menus.len() or not ctxFlag[ctxIdx] { return }
+        for menus[ctxIdx].len() to i {
+            if menus[ctxIdx][i].id == id { menus[ctxIdx][i].enabled = en; return }
+        }
+    }
+    // 按标题找顶级菜单索引（-1 = 没有）。刷新勾选态时用，免去调用方记"第几个菜单"
+    func menuIndex(string title): int {
+        for _titles.len() to i {
+            if _titles[i] == title { return i }
+        }
+        return -1
+    }
+    // 按 id 设置/清除勾选（★ 2026-12-06）。调用方在"打开菜单前"或"切换开关后"刷一次即可。
+    func setItemChecked(int menuIdx, string id, bool on) {
+        if menuIdx < 0 or menuIdx >= menus.len() { return }
+        for menus[menuIdx].len() to i {
+            if menus[menuIdx][i].id == id {
+                menus[menuIdx][i].checked = on
+                menus[menuIdx][i].checkable = true
+                core.markFrameRedraw()
+                return
+            }
+        }
+    }
+    func setContextItemChecked(int ctxIdx, string id, bool on) {
+        if ctxIdx < 0 or ctxIdx >= menus.len() or not ctxFlag[ctxIdx] { return }
+        for menus[ctxIdx].len() to i {
+            if menus[ctxIdx][i].id == id {
+                menus[ctxIdx][i].checked = on
+                menus[ctxIdx][i].checkable = true
+                core.markFrameRedraw()
+                return
+            }
+        }
+    }
+    func isItemChecked(int menuIdx, string id): bool {
+        if menuIdx < 0 or menuIdx >= menus.len() { return false }
+        for menus[menuIdx].len() to i {
+            if menus[menuIdx][i].id == id { return menus[menuIdx][i].checked }
+        }
+        return false
+    }
+    // 统计某上下文菜单内“有效项”（非分隔线）数量；供调用方判断空菜单是否需要弹出
+    func contextItemCount(int ctxIdx): int {
+        if ctxIdx < 0 or ctxIdx >= menus.len() { return 0 }
+        int n = 0
+        for menus[ctxIdx].len() to i { if not menus[ctxIdx][i].separator { n = n + 1 } }
+        return n
+    }
+
+    // 在光标处弹出（右键时调用）；x,y 为弹出锚点（一般为鼠标位置）
+    // 同一帧内立即登记弹层捕获区，避免右键穿透到下层控件
+    func openContext(int ctxIdx, float x, float y) {
+        if ctxIdx < 0 or ctxIdx >= menus.len() or not ctxFlag[ctxIdx] { return }
+        // 空菜单（无任何有效项）不弹出，否则会画出一个 0 高圆角矩形，视觉上是一条横线
+        if contextItemCount(ctxIdx) == 0 { return }
+        closeOtherMenus()   // 展开前先关闭其它菜单（顶部菜单栏/其它右击菜单），保证仅一个
+        close()
+        open = ctxIdx
+        _menu_shine()
+        ctxAnchor[ctxIdx] = [x, y]
+        openSub = -1; hoverItem = -1; hoverSub = -1
+        ensure_font()
+        // ★ 2026-10-13：弹出前**按句柄刷一次真实窗口尺寸**。
+        //   为什么必须有：`clampRect` 的 SDL 兜底只在 `_winW <= 0` 时查一次并**缓存** ✗ ⇒
+        //   窗口 resize 之后再弹（此时菜单是关着的 ⇒ 没有任何人刷新这个字段 ✓）会先用**旧值**算一遍：
+        //   实测日志（探针 test_nested_context_menu）：`_winW=700`（旧）算出的矩形被拿去登记**弹层捕获区** ✗，
+        //   同帧稍后 `renderContextMenus` 才把它刷成 420 并重算（画的位置对了 ✓，但捕获区已经歪了 ✗）。
+        //   ⇒ 这里先刷一次，两处都用新值 ✓（顺带把"嵌套控件拿不到尺寸"的兜底也一起对上 ✓）
+        if winHnd != null {
+            SDL_Point pt = SDL_Point.malloc()
+            core.lib().SDL_GetWindowSize(winHnd, &pt.x, &pt.y)
+            if pt.x > 0 { _winW = pt.x; _winH = pt.y }
+            pt.free()
+        }
+        // 统一经 _panelRect 做窗口边界夹紧（主面板与子菜单共用同一逻辑）
+        // ★ _ctxAnchor 保持原始鼠标位置不变，_panelRect 每帧从原始锚点重新计算夹紧位置，
+        //   避免覆盖锚点后 _clampRect 在 renderPopup 中基于已夹紧位置二次计算导致漂移
+        var g = panelRect(ctxIdx)
+        core.setPopupCapture(g[0], g[1], g[2], g[3])
+        _setActiveMenu(self)   // 标记本菜单为当前活动菜单（窗口级），供互斥关闭
+        // ★ 弹出上下文菜单时清除 tooltip，避免 tip 浮在菜单上层
+        tip.tipClear()
+    }
+
+    pri func topRects(): Array[Array[float]] {
+        Array[Array[float]] out = []
+        int n = _titles.len()
+        if n == 0 { return out }
+        ensure_font()
+        if orient == "vertical" {
+            // 左侧栏：顶级项竖排（栏宽 w、项高 _itemH），项间加 _itemGap 间距
+            float ty = y
+            for n to i {
+                if i < ctxFlag.len() and ctxFlag[i] { out.add([0.0, 0.0, 0.0, 0.0]); continue }
+                out.add([x, ty, w, itemH])
+                ty = ty + itemH + itemGap
+            }
+            return out
+        }
+        float tx = x
+        for n to i {
+            // 上下文菜单无标题栏：占位 [0,0,0,0] 以保持与 _menus 索引对齐
+            if i < ctxFlag.len() and ctxFlag[i] {
+                out.add([0.0, 0.0, 0.0, 0.0])
+                continue
+            }
+            float tw = 60.0
+            if _font != null and _font.ok { var[float, float](_tw, _th) = _font.measureString(_titles[i]); tw = _tw + 28.0 }
+            if tw < 40.0 { tw = 40.0 }
+            out.add([tx, y, tw, h])
+            tx = tx + tw
+        }
+        return out
+    }
+    // 按所属窗口边界夹紧面板矩形
+    // ★ 关键修复：上下文菜单在边缘时应翻转到锚点另一侧，而非硬挤进窗口
+    pri func clampRect(float px, float py, float pw, float ph, bool isCtx): Array[float] {
+        // ★ 窗口尺寸未收到时（嵌套控件未传播到），从 SDL 查询实际窗口尺寸
+        if _winW <= 0 and winHnd != null {
+            SDL_Point pt = SDL_Point.malloc()
+            core.lib().SDL_GetWindowSize(winHnd, &pt.x, &pt.y)
+            _winW = pt.x; _winH = pt.y
+            pt.free()
+        }
+        // 使用实际窗口尺寸或保守估计（1080p 屏幕）
+        float winW = if _winW > 0 then _float(_winW) else 1920.0
+        float winH = if _winH > 0 then _float(_winH) else 1080.0
+
+        if isCtx {
+            // 上下文菜单：以锚点为基准，优先向右下展开，溢出则翻转
+            // 水平：右溢出则左翻转
+            if px + pw > winW { px = px - pw }
+            // 垂直：下溢出则上翻转
+            if py + ph > winH { py = py - ph }
+        } else {
+            // 顶部/侧边栏下拉：硬挤到窗口内（保持与触发点对齐）
+            if px + pw > winW { px = winW - pw }
+            if py + ph > winH { py = winH - ph }
+        }
+        // 最后保底：确保不超出左上角
+        if px < 0.0 { px = 0.0 }
+        if py < 0.0 { py = 0.0 }
+        return [px, py, pw, ph]
+    }
+    pri func panelRect(int mIdx): Array[float] {
+        // 上下文菜单：直接使用弹出锚点，而非标题/侧栏旁
+        if mIdx >= 0 and mIdx < ctxFlag.len() and ctxFlag[mIdx] {
+            float ax = ctxAnchor[mIdx][0], ay = ctxAnchor[mIdx][1]
+            float pw = _colW(menus[mIdx], _font, itemH, imgSize, imgPad, imgGap)
+            float ph = _panelH(menus[mIdx], itemH, itemGap)
+            return clampRect(ax, ay, pw, ph, true)
+        }
+        var rs = topRects()
+        var r = rs[mIdx]
+        float pw = _colW(menus[mIdx], _font, itemH, imgSize, imgPad, imgGap)
+        float ph = _panelH(menus[mIdx], itemH, itemGap)
+        if orient == "vertical" {
+            // 左侧栏：子菜单从顶级项右侧飞出
+            float px = r[0] + r[2]
+            float py = r[1]
+            return clampRect(px, py, pw, ph, false)
+        }
+        // 顶部栏：下拉自标题下方
+        float px = r[0]
+        float py = y + h
+        return clampRect(px, py, pw, ph, false)
+    }
+    pri func subRect(int parentIdx): Array[float] {
+        var g = panelRect(open)
+        var offs = _itemOffsets(menus[open], itemH, itemGap)
+        float iy = g[1] + offs[parentIdx]
+        var sub = menus[open][parentIdx].submenu
+        float fw = _colW(sub, _font, itemH, imgSize, imgPad, imgGap)
+        float fh = _panelH(sub, itemH, itemGap)
+        float fx = g[0] + g[2] - 2.0
+        float fy = iy
+        // 水平超界则翻转到父菜单左侧弹出；垂直超界则上移夹紧
+        if _winW > 0 and fx + fw > _winW { fx = g[0] - fw + 2.0 }
+        if _winH > 0 and fy + fh > _winH { fy = _winH - fh }
+        if fx < 0.0 { fx = 0.0 }
+        if fy < 0.0 { fy = 0.0 }
+        return [fx, fy, fw, fh]
+    }
+
+    // ==================== 动作 ====================
+    pri func invokeItem(int mIdx, int itIdx) {
+        var it = menus[mIdx][itIdx]
+        if it.action != null { it.action() }
+        if onSelect != null { onSelect(_titles[mIdx], it.id) }
+        close()
+    }
+    pri func invokeSub(int parentIdx, int subIdx) {
+        var sub = menus[open][parentIdx].submenu
+        var it = sub[subIdx]
+        if it.action != null { it.action() }
+        if onSelect != null { onSelect(_titles[open], it.id) }
+        close()
+    }
+
+    // ==================== 交互 ====================
+    // ★ 2026-12-06：HitTest —— 容器把指针按键/滚轮只投给命中的子控件（见 sdl_widget.HitTest）
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + get_w() and my >= y and my <= y + get_h()
+    }
+
+    func process(Event ev) {
+        if not _loaded { return }
+        if not visible { hover = false; return }
+        if not enabled { hover = false; close(); return }
+
+        var[float, float](mx, my) = ev.mousePos()
+        // ★ 2026-10-29 反哺：整体 hover（菜单条自身被悬停；展开后的事件处理逻辑不受影响 ✓）
+        hover = mx >= x and mx <= x + w and my >= y and my <= y + h
+
+        // ★ 2026-11-21：ESC **和** Android 返回键都收（`isDismissKey`）——
+        //   手机上按返回键的期望就是"收起这个下拉"，不是"退出程序" ✓
+        if ev.isDismissKey() {
+            if open >= 0 { close(); ev.consumeDismiss() }   // 真关掉了才声明消费 ✓
+            return
+        }
+
+        if ev.isMouseMotion() {
+            int prevHoverTop = hoverTop, prevHoverItem = hoverItem
+            int prevHoverSub = hoverSub, prevOpenSub = openSub
+            var rs = topRects()
+            hoverTop = -1
+            for rs.len() to i {
+                var r = rs[i]
+                if mx >= r[0] and mx <= r[0] + r[2] and my >= r[1] and my <= r[1] + r[3] { hoverTop = i }
+            }
+            if open >= 0 {
+                var g = panelRect(open)
+                hoverItem = _itemAt(menus[open], g[0], g[1], g[2], mx, my, itemH, itemGap)
+                if openSub >= 0 {
+                    // 先看光标是否落在已展开的子菜单飞出层内（避免移到飞出层时父项悬停丢失导致关闭）
+                    var sg = subRect(openSub)
+                    int si = _itemAt(menus[open][openSub].submenu, sg[0], sg[1], sg[2], mx, my, itemH, itemGap)
+                    if si >= 0 {
+                        hoverSub = si
+                    } else {
+                        if hoverItem >= 0 and menus[open][hoverItem].submenu.len() > 0 and menus[open][hoverItem].enabled {
+                            openSub = hoverItem; hoverSub = -1
+                        } else {
+                            openSub = -1; hoverSub = -1
+                        }
+                    }
+                } else {
+                    if hoverItem >= 0 and menus[open][hoverItem].submenu.len() > 0 and menus[open][hoverItem].enabled {
+                        openSub = hoverItem; hoverSub = -1
+                    }
+                }
+            }
+            core.markFrameMotion()
+            if hoverTop != prevHoverTop or hoverItem != prevHoverItem or hoverSub != prevHoverSub or openSub != prevOpenSub { core.requestRedraw() }
+            if (hoverTop >= 0 or (open >= 0 and hoverItem >= 0)) and cursor >= 0 { core.requestCursor(cursor) }
+        }
+
+        if ev.isMouseButtonUp() { return }
+
+        // 仅左键参与菜单展开/选择/关闭；右键由应用层 onEvent 调 openContext 处理
+        if ev.isMouseButtonDown() and ev.mouseButton() == 1 {
+            var rs = topRects()
+            int hitTop = -1
+            for rs.len() to i {
+                var r = rs[i]
+                if mx >= r[0] and mx <= r[0] + r[2] and my >= r[1] and my <= r[1] + r[3] { hitTop = i }
+            }
+            if hitTop >= 0 {
+                if open == hitTop { open = -1; _clearActiveMenu(self) }   // 再次点击同一标题：收起
+                else {
+                    closeOtherMenus()   // 展开新标题前关闭其它菜单（如编辑框右击菜单），保证仅一个
+                    open = hitTop; openSub = -1; hoverItem = -1; hoverSub = -1
+                    _menu_shine()
+                    _setActiveMenu(self)   // 标记本菜单为当前活动菜单（窗口级），供互斥关闭
+                }
+                return
+            }
+            if open >= 0 {
+                // 优先判定子菜单飞出层
+                if openSub >= 0 {
+                    var sub = menus[open][openSub].submenu
+                    var sg = subRect(openSub)
+                    int si = _itemAt(sub, sg[0], sg[1], sg[2], mx, my, itemH, itemGap)
+                    if si >= 0 and sub[si].enabled and not sub[si].separator { invokeSub(openSub, si); return }
+                }
+                // 主下拉项
+                var g = panelRect(open)
+                int it = _itemAt(menus[open], g[0], g[1], g[2], mx, my, itemH, itemGap)
+                if it >= 0 and menus[open][it].enabled and not menus[open][it].separator {
+                    if menus[open][it].submenu.len() > 0 { openSub = it; hoverSub = -1 }
+                    else { invokeItem(open, it) }
+                    return
+                }
+                // 点击下拉区域外：收起
+                close()
+            }
+        }
+    }
+
+    // ==================== 渲染：仅画菜单栏（下拉走 renderPopup 第二遍） ====================
+    func render(Renderer r) {
+        if not _loaded or not visible { return }
+        ensure_font()
+
+        // ★ 自动宽度：根据菜单项标题计算所需宽度
+        if autoWidth { recalcAutoWidth() }
+
+        // 仅当存在"顶部菜单"时才绘制菜单栏背景；纯上下文菜单管理器无需画栏
+        bool anyTop = false
+        for ctxFlag.len() to i { if not ctxFlag[i] { anyTop = true; break } }
+        if anyTop and not transparent {
+            r.setColor(barColor)
+            r.fillRect(x, y, w, h)
+            r.setColor(theme.withAlpha(bdrColor, 220))
+            if orient == "vertical" { r.drawLine(x + w, y, x + w, y + h) }
+            else { r.drawLine(x, y + h, x + w, y + h) }
+        }
+
+        var rs = topRects()
+        for rs.len() to i {
+            if i < ctxFlag.len() and ctxFlag[i] { continue }   // 上下文菜单不画标题栏
+            var rr = rs[i]
+            bool active = (open == i)
+            bool hov = (hoverTop == i) or active
+            if hov { r.setColor(barHovColor); r.fillRect(rr[0], rr[1], rr[2], rr[3]) }
+            if _font != null and _font.ok and _titles[i] != "" {
+                float th = fontH
+                var[float, float](tw, _mh) = _font.measureString(_titles[i])
+                float ty = rr[1] + (if th > rr[3] then 0.0 else (rr[3] - th) / 2.0)
+                // 水平对齐：left 缩进 / right 靠右 / center 居中（横栏竖栏共用）
+                float tx
+                if textAlign == "left" { tx = rr[0] + 12.0 }
+                else if textAlign == "right" { tx = rr[0] + rr[2] - tw - 12.0 }
+                else { tx = rr[0] + (rr[2] - tw) / 2.0 }
+                if tx < rr[0] + 2.0 { tx = rr[0] + 2.0 }   // 防止过宽标题溢出左边界
+                r.drawText(_font, _titles[i], r.snapX(tx), r.snapY(ty), txtColor)
+            }
+            if active {
+                if orient == "vertical" { r.setColor(accColor); r.fillRect(rr[0], rr[1], 2.0, rr[3]) }
+                else { r.setColor(accColor); r.fillRect(rr[0], rr[1] + rr[3] - 2.0, rr[2], 2.0) }
+            }
+        }
+    }
+
+    // 第二遍：把下拉面板（含子菜单）画在最上层，并登记弹层捕获区
+    func renderPopup(Renderer r) {
+        if not _loaded or open < 0 { return }
+        // ★ 2026-11-29：**淡入必须在这里推进**（谁画谁推进），不能只靠 tick()
+        //   实测事故：改为 tick() 推进后，**所有右键上下文菜单都不显示了** ✗
+        //   根因：tick() 只由窗口对 `_runWidgets` / root 调用，而右键菜单根本不在窗口控件数组里
+        //     · 控件内嵌菜单（Edit / Table / TreeView）走 `registerContextMenu` ⇒ 只在 `_ctxMenuRegistry`
+        //     · 窗口级菜单走 `setContextMenu` ⇒ 只在 `_runCtxBar`
+        //   它们都由第二遍 `renderContextMenus` / `renderPopup` 绘制 ⇒ 没人 tick ⇒ `_menuFade` 永远 0
+        //   ⇒ `drawPanel` 的 `if f < 0.01 { return }` 直接跳过整块面板（菜单"打开了但看不见"）
+        //   ⚠ 该行不能删：删了会退化成"右键菜单永不淡入也永不显示"的静默故障
+        if _menuFade.pump() { core.requestRedraw() }   // 淡入没走完就续帧 ✓
+        var items = menus[open]
+        var g = panelRect(open)
+        float px = g[0], py = g[1], pw = g[2]
+
+        // 捕获区由统一弹层栈登记（见 layer_rect）
+        drawPanel(r, items, px, py, pw, hoverItem)
+        if openSub >= 0 and openSub < items.len() and items[openSub].submenu.len() > 0 {
+            var sg = subRect(openSub)
+            drawPanel(r, items[openSub].submenu, sg[0], sg[1], sg[2], hoverSub)
+        }
+    }
+
+    // 纹理缓存：按 path 取/载纹理，避免每帧重载与纹理泄漏（对齐 Table/ComboBox 模式）
+    // ★ MRU 快路径：连续多行常共用同一图标（如全选复制/粘贴），单槽快路径连字典都不碰
+    // ★ 2026-11-24：缓存本体换成 ct.ClockLRU（O(1) 命中 + 容量封顶 + 淘汰即销毁）
+    pri func _icon_cache(): ct.ClockLRU[Ptr[u8]] {
+        var c = imgCache
+        if c != null { return c }        // 分支内视作非空（否则「可空值流入非可空」警告）
+        var n = new ct.ClockLRU[Ptr[u8]](cap = imgCacheMax, on_evict = destroyTex)
+        imgCache = n
+        return n
+    }
+
+    pri func get_tex(Renderer r, string path): Ptr[u8] {
+        if path == imgLastPath and imgLastTex != null { return imgLastTex }
+        var cache = _icon_cache()
+        Ptr[u8] hit = cache.get(path, null)
+        if hit != null {
+            imgLastPath = path; imgLastTex = hit
+            return hit
+        }
+        Ptr[u8] t = img.loadTexture(r.handle, path)
+        // 满了会淘汰一个并当场销毁（on_evict）。MRU 不会悬空：下面一行立刻把 MRU 指向新纹理，
+        // 而被淘汰的若是旧 MRU，那个指针此刻只留在 MRU 槽里（sdl_font 当年的"错字"bug 是
+        // **环数组槽位被覆盖、索引还留着旧值** —— 这条路径在这里不存在）。
+        cache.put(path, t)
+        imgLastPath = path; imgLastTex = t
+        return t
+    }
+    pri func free_img_cache() {
+        var c = imgCache
+        if c != null { c.clear() }   // clear 对每条现存缓存触发 on_evict ⇒ 纹理全部销毁
+        imgLastPath = ""; imgLastTex = null
+    }
+
+    // 绘制菜单项图标（aspectFit 模式），返回图标占据的总宽度（含间距），供文字偏移
+    pri func draw_icon(Renderer r, string ipath, float px, float ry): float {
+        if ipath == "" or imgSize <= 0.0 { return 0.0 }
+        Ptr[u8] tex = get_tex(r, ipath)
+        if tex == null { return 0.0 }
+        float imgX = px + imgPad
+        float imgY = ry + (itemH - imgSize) / 2.0
+        // 图标源统一是纯白透明 PNG：白 × txtColor = txtColor。
+        // 这样浅色主题里是深灰图标、深色主题里是浅色图标，不再"白底上白图标" ✗
+        // ★ 2026-12-01：彩色图标源可关掉（`icon_follow_text = false` ⇒ 不用乘法着色，按原色画）
+        Color icC = if iconFollowText then txtColor else #FFFFFFFF
+        var[float, float](nw, nh) = r.getTextureSize(tex)
+        // aspectFit：保持比例完整显示
+        float s = imgSize / nw; if imgSize / nh < s { s = imgSize / nh }
+        float dw = nw * s, dh = nh * s
+        r.drawImageCrisp(tex, ipath,
+            imgX + (imgSize - dw) / 2.0, imgY + (imgSize - dh) / 2.0, dw, dh, 255, icC)
+        return imgPad + imgSize + imgGap
+    }
+
+    // 勾选标记：两段折线（不画填充块，和菜单里的细线条风格一致）
+    pri func _draw_check(Renderer r, float px, float cy, Color c) {
+        r.setColor(c)
+        r.drawLine(px, cy, px + 4.0, cy + 4.5)
+        r.drawLine(px + 4.0, cy + 4.5, px + 11.0, cy - 4.5)
+        // 偏移 1px 再画一遍 = 2px 粗（1px 细线在浅色底上偏淡，远看不清）
+        r.drawLine(px + 1.0, cy, px + 5.0, cy + 4.5)
+        r.drawLine(px + 5.0, cy + 4.5, px + 12.0, cy - 4.5)
+    }
+
+    pri func drawPanel(Renderer r, Array[MenuItem] items, float px, float py, float pw, int hoverIdx) {
+        float ph = _panelH(items, itemH, itemGap)
+        // ★ 2026-11-27：整块面板按淡入进度乘 alpha（见 _menuFade 注释）
+        float f = _menuFade.value()
+        if f < 0.01 { return }
+        r.setColor(_menuA(bgColor, f))
+        r.fillRoundedRect(px, py, pw, ph, 6.0)
+
+        SDL_Rect clip = SDL_Rect.malloc()
+        clip.x = _int(px); clip.y = _int(py)
+        // ★ 2026-10-13：裁剪矩形要**正好等于面板**，别给 +1 —— 旧代码比面板真身多 1px ⇒
+        //   末项（常只露一半）的文字下沿会漏到面板/边框外面 1px ✗ ⇒ 用 ceil 算真实覆盖 ✓
+        clip.w = _int(maths.ceil(px + pw)) - _int(px)
+        clip.h = _int(maths.ceil(py + ph)) - _int(py)
+        r.pushClipRect(clip.to_ptr())
+
+        float iy = py
+        bool hasChk = _hasCheck(items)
+        float chkW = if hasChk then MENU_CHECK_W else 0.0
+        for items.len() to i {
+            var it = items[i]
+            if it.separator {
+                r.setColor(theme.withAlpha(sepColor, _int(200.0 * f)))
+                r.drawLine(px + 10.0, iy + 4.0, px + pw - 10.0, iy + 4.0)
+                iy = iy + 9.0 + (if i < items.len() - 1 then itemGap else 0.0)
+                continue
+            }
+            float ry = iy
+            bool hov = (i == hoverIdx) and it.enabled
+            if hov {
+                r.setColor(_menuA(hovColor, f))
+                // 悬停行统一走渲染器的共用件：圆角**锚在面板的边**上 ✓
+                //   ⚠ 旧写法"首尾项按自己的矩形补圆角"在末项只露一半时，圆角落到面板底边
+                //     下方 ⇒ 面板两个底角变方、各冒一块底色方块 ✗（2026-10-13 实测 ✓）
+                r.fillRowInPanel(px, py, pw, ph, 6.0, px, ry, pw, itemH)
+            }
+            Color lc = txtColor
+            if not it.enabled { lc = disColor }
+            lc = _menuA(lc, f)      // 淡入（三角/快捷字都用同一份 lc ✓）
+            // 勾（★ 2026-12-06）：整列已预留 ⇒ 勾/不勾文字位置都不动
+            if hasChk and it.checked { _draw_check(r, px + 11.0, ry + itemH / 2.0, lc) }
+            // 图标
+            float iconW = draw_icon(r, it.image, px + chkW, ry)
+            if _font != null and _font.ok {
+                float th = fontH
+                float ty = ry + (if th > itemH then 0.0 else (itemH - th) / 2.0)
+                // 有图标时文字紧跟图标（+10）；没图标沿用原来的 12 左边距
+                float tx = px + 12.0 + chkW + iconW
+                if iconW > 0.0 { tx = px + chkW + imgPad + imgSize + 10.0 }
+                r.drawText(_font, it.label, r.snapX(tx), r.snapY(ty), lc)
+                if it.shortcut != "" {
+                    var[float, float](sw, _sh2) = _font.measureString(it.shortcut)
+                    r.drawText(_font, it.shortcut, r.snapX(px + pw - 12.0 - sw), r.snapY(ty), lc)
+                }
+                if it.submenu.len() > 0 {
+                    float ax = px + pw - 14.0, ay = ry + itemH / 2.0
+                    // ⚠ 用 `drawTriangleC`（内部已把 0~255 归一化）：`drawTriangle` 的色参是
+                    //   0~1 浮点，直接喂 colorR() 会被钳成纯白 ⇒ 浅色主题下子菜单箭头看不见 ✗
+                    r.drawTriangleC(ax, ay, 5.0, 90.0, lc)
+                }
+            }
+            iy = iy + itemH + (if i < items.len() - 1 then itemGap else 0.0)
+        }
+        r.popClipRect()
+        clip.free()
+
+        r.setColor(theme.withAlpha(bdrColor, _int(220.0 * f)))
+        r.drawRoundedRect(px, py, pw, ph, 6.0)
+    }
+
+    func dispose() {
+        lyr.remove_layer(self)
+        if _font != null and _font.ok { fnt.releaseFont(_font) }
+        _font = null
+        free_img_cache()
+        // ★ 先**真关**再摘除：原来只 `_clearActiveMenu` + 摘注册，若此刻正开着，
+        //   `open` 仍非 -1，万一还留在登记表里就会被下一帧照画（表现为"切页后菜单滞留"✗）
+        close()
+        _clearActiveMenu(self)
+        // 已在 dispose 开头 lyr.remove_layer(self) 摘除
+    }
+
+// ==================== 运行时主题切换 ====================
+func applyTheme(Theme t) {
+    barColor = t.bgHeader
+    barHovColor = t.bgHover
+    bgColor = t.bgAlt
+    hovColor = t.accent
+    txtColor = t.txt
+    disColor = t.txtDim
+    sepColor = t.sep
+    bdrColor = t.border
+    accColor = t.accentBright
+}
+}
+
+// ==================== 控件内嵌右击上下文菜单登记 ====================
+// 控件在创建/加入窗口时登记自身（自带窗口句柄）；面板/布局嵌套等拿不到句柄的控件也登记，
+// 但 _winHnd 为 null，绘制时由任意窗口兜底绘制（保持旧行为，避免嵌套控件右键菜单不显示）。
+// 区别于旧的「全局数组永不摘除」反模式：本数组在 MenuBar.dispose() 时摘除自身，
+// 窗口销毁（递归 dispose 所有控件）后不残留，无悬空引用累积、无跨窗口数组无限增长。
+// ★ 2026-11-27：下拉 / 右键菜单弹出**淡入**（0→1，约 100ms）
+//   为什么只做淡入、不做"从上往下拉开"：菜单是"高频短促"的交互，鼠标在弹出瞬间已经在目标项上，
+//   高度动画会让项的位置在移动中撞到光标（感觉"抓不住"）。ComboBox 弹层能做高度动画，是因为
+//   它出现时鼠标通常还停在触发器上 ✓
+//   ⚠ 模块级变量默认 null ⇒ 必须 new（struct 字段才默认构造）
+Tween _menuFade = new Tween()
+// 按淡入进度给颜色乘 alpha（菜单里每处颜色都要走它）
+func _menuA(Color c, float f): Color {
+    return theme.withAlpha(c, _int(_float(theme.colorA(c)) * f))
+}
+// 菜单淡入进度（0~1，1 = 完全不透明）—— 自测断言用
+export func menuFade(): float { return _menuFade.value() }
+
+// ★ 2026-12-08：右键菜单不再单独维护注册表 —— 直接进统一弹层栈（prio 240，盖住菜单下拉）
+export func registerContextMenu(MenuBar m) {
+    if not (m is MenuBar) { return }
+    m.set_layer_prio(240)
+    lyr.add_layer(m)
+}
+// ★ 2026-10-09 新增：**主动关闭**上下文菜单（切页 / 收起容器的调用方用，见 sdl_tab.closePopups ✓）
+//   为什么必须有它：这些菜单不归宿主控件绘制 —— 它们由上面的 `renderContextMenus` **第二遍统一画**，
+//   判据只有 `isOpen()`（**不看宿主还在不在** ✗）⇒ 宿主被切页/隐藏后，菜单会**继续留在屏幕上** ✗；
+//   更糟的是隐藏控件收不到事件（TabControl 只把事件转给当前页 ✓）⇒ 菜单**点不动也关不掉**，只能
+//   切回去再点一下才好 ✗✗（用户实测报的就是它 ✓ 原话："table 右击菜单后切换 tab，菜单还在停留"）
+//   口径与 renderContextMenus 对齐：只关归属本窗口的，加上未登记句柄（嵌套控件）的兜底项 ✓
+export func closeContextMenus(Ptr[u8] hwnd) {
+    // 统一弹层栈：一次性收起本窗口所有弹层（下拉 / 菜单 / 右键菜单）
+    lyr.close_layers(hwnd)
+}
+
+// ==================== 窗口级活动菜单（按窗口句柄分桶） ====================
+// 置于文件末尾，便于引用 _activeHnds/_activeMenus 且解析 MenuBar 方法。
+func _setActiveMenu(MenuBar m) {
+    if not (m is MenuBar) { return }
+    var h = m.getWindowHandle()
+    for _activeHnds.len() to i { if _activeHnds[i] == h { _activeMenus[i] = m; return } }
+    _activeHnds.add(h); _activeMenus.add(m)
+}
+func _getActiveMenu(Ptr[u8] h): MenuBar? {
+    for _activeHnds.len() to i { if _activeHnds[i] == h { return _activeMenus[i] } }
+    return null
+}
+func _clearActiveMenu(MenuBar m) {
+    if not (m is MenuBar) { return }
+    var h = m.getWindowHandle()
+    for _activeHnds.len() to i {
+        if _activeHnds[i] == h and _activeMenus[i] == m { _activeHnds.remove(i); _activeMenus.remove(i); return }
+    }
+}
+
+// 工厂
+export func createMenuBar(Dict opts): MenuBar {
+    MenuBar m = new MenuBar(); m.set(opts); return m
+}
+
+

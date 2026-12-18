@@ -78,6 +78,14 @@ export func exe_path(): string {
     return dirs.join(base, "lsp/linux/leno_lsp")
 }
 
+// ★ 2026-12-18：自包含 IDE 的模块根。LSP 按 <编译器目录>/leno_module/<包>/lib/
+//   注册内置模块；IDE 旁边固定带 leno/（leno.exe 与 leno_module 同级），
+//   直接把这个目录交给 LSP，避免 import "SDL3"/"Win32"/"Sys" 连锁误报 255 条。
+//   不做环境变量回退：发布包缺 leno/ 就是打包漏了，直接暴露比静默降级好排查。
+func module_root(): string {
+    return dirs.join(dirs.dirname(_script()), "leno")
+}
+
 export func available(): bool {
     if g_exe == "" { g_exe = exe_path() }
     return files.exists(g_exe)
@@ -347,7 +355,9 @@ func ensure_session(IdeApp app, string path): bool {
         "params": {
             "processId": _pid(),
             "rootUri": rootUri,
-            "capabilities": {}
+            "capabilities": {},
+            // 内置模块目录（IDE 旁的 leno/）—— LSP 靠它解析 import "SDL3" 等 ✓
+            "initializationOptions": {"lenoExecutablePath": module_root()}
         }
     }
     Dict init2 = {"jsonrpc": "2.0", "method": "initialized", "params": {}}

@@ -1,0 +1,115 @@
+// sdl_separator.leno — 分隔线控件
+// 通过 win.addSeparator({...}) 创建，支持水平/垂直方向、自定义颜色与粗细
+// 布局容器中常用作间距视觉分隔
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_widget.leno" as wgt; use wgt.(Widget, HitTest, Visible)
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+use theme.Color
+
+
+export struct Separator impl Widget, HitTest, Themeable, Visible {
+    const HORIZONTAL = 0      // 水平方向
+    const VERTICAL   = 1      // 垂直方向
+    const DEFAULT_THICKNESS = 1   // 默认线条粗细
+    const DEFAULT_ALPHA = 200     // 默认透明度
+
+    float x = 0.0, y = 0.0
+    float _w = 200.0, _h = 1.0
+    pri int dir = HORIZONTAL
+    pri int thickness = DEFAULT_THICKNESS
+    Color _color = #464A54FF   // 颜色（默认主题分隔色）
+    pri int alpha = DEFAULT_ALPHA
+    pri float margin = 0.0       // 内缩边距（两端留白）
+    bool _loaded = false, visible = true
+    pri bool hover = false         // ★ 2026-10-29 反哺：见 process / is_hover
+
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        _color = th.sep
+        x      = opts.get("x", 0)
+        y      = opts.get("y", 0)
+        dir   = opts.get("dir", Separator.HORIZONTAL)
+        thickness = opts.get("thickness", Separator.DEFAULT_THICKNESS)
+        margin = opts.get("margin", 0.0)
+        visible = opts.get("visible", true)
+        // 根据方向设定默认尺寸
+        if dir == Separator.HORIZONTAL { _w = opts.get("w", 200); _h = _float(thickness) }
+        else { _w = _float(thickness); _h = opts.get("h", 200) }
+        if opts.get("color") is Color => t { _color = t }
+        alpha = opts.get("alpha", Separator.DEFAULT_ALPHA)
+        _loaded = true
+    }
+
+    // ==================== 设置方法 ====================
+    func set_horizontal() { dir = Separator.HORIZONTAL; _h = _float(thickness) }
+    func set_vertical()   { dir = Separator.VERTICAL;   _w = _float(thickness) }
+    func set_thickness(int t) {
+        thickness = t
+        if dir == Separator.HORIZONTAL { _h = _float(t) } else { _w = _float(t) }
+    }
+    func set_color(Color color) { _color = color }
+    func set_alpha(int a) { alpha = a }
+    func set_margin(float m) { margin = m }
+    func set_visible(bool v) { visible = v }
+    func is_visible(): bool { return visible }
+    func set_enabled(bool e) {}
+
+    // ==================== 查询方法 ====================
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    func get_w(): float { return _w }
+    func get_h(): float { return _h }
+    func is_hover(): bool { return hover }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) {
+        if dir == Separator.HORIZONTAL { _w = sw; _h = _float(thickness) }
+        else { _w = _float(thickness); _h = sh }
+    }
+
+    // ★ 2026-10-29 反哺：补 hover 追踪 + is_hover（原来 process 是空的，连"鼠标在不在上面"都不知道）
+    // ★ 2026-12-06：HitTest —— 容器把指针按键/滚轮只投给命中的子控件（见 sdl_widget.HitTest）
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + get_w() and my >= y and my <= y + get_h()
+    }
+
+    func process(Event ev) {
+        if not _loaded or not visible { return }
+        if ev.isMouseMotion() or ev.isMouseButtonDown() or ev.isMouseButtonUp() {
+            var[float, float](hmx, hmy) = ev.mousePos()
+            hover = hmx >= x and hmx <= x + _w and hmy >= y and hmy <= y + _h
+        }
+    }
+
+    // ==================== 渲染 ====================
+    func render(Renderer r) {
+        if not _loaded or not visible { return }
+        r.setColor(theme.withAlpha(_color, alpha))
+        if dir == Separator.HORIZONTAL {
+            // 水平线：沿 x 方向延伸，居中绘制粗细
+            float yy = y + (_h - _float(thickness)) / 2.0
+            r.fillRect(x + margin, yy, _w - 2.0 * margin, _float(thickness))
+        } else {
+            // 垂直线：沿 y 方向延伸，居中绘制粗细
+            float xx = x + (_w - _float(thickness)) / 2.0
+            r.fillRect(xx, y + margin, _float(thickness), _h - 2.0 * margin)
+        }
+    }
+
+    func dispose() {}
+    // ==================== 运行时主题切换 ====================
+    //   ★ 2026-10-13 补：以前没有 `applyTheme` ⇒ 切主题后分隔线仍是旧色（浅色主题下几乎看不见 ✗）
+    //     ⚠ `alpha` 是语义参数（用户可调透明度）⇒ **不动它**，只换颜色 ✓
+    func applyTheme(Theme t) {
+        _color = t.sep
+    }
+}
+
+// 工厂
+export func createSeparator(Dict opts): Separator {
+    Separator s = new Separator(); s.set(opts); return s
+}
+
+

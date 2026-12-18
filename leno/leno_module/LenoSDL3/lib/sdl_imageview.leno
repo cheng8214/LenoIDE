@@ -1,0 +1,367 @@
+// sdl_imageview.leno — 图片展示控件
+// 通过 win.addImageView({...}) 创建，支持多种缩放模式、圆角、边框、点击交互
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import maths          // 像素取整统一走 maths.roundi（2026-11-01）
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_core.leno" as core; use core.(SystemCursor, sdl3)
+import "sdl_widget.leno" as wgt; use wgt.(Widget, HitTest, Visible)
+import "sdl_image.leno" as img
+import "sdl_texcache.leno" as tcx   // 纹理共享缓存：重建页面不再重新解码、不再闪 ✓
+import "sdl_tooltip.leno" as tip
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+use theme.Color
+
+
+export struct ImageView impl Widget, HitTest, Themeable, Visible {
+    // ==================== 关联常量 ====================
+    const MODE_ASPECT_FIT  = 0   // 保持比例，完整显示（可能留边）
+    const MODE_STRETCH     = 1   // 拉伸填满
+    const MODE_ASPECT_FILL = 2   // 覆盖填满（可能裁剪）
+
+    float x = 0.0, y = 0.0
+    float _w = 100.0, _h = 100.0
+    pri string imagePath = ""          // 图片路径
+    int _mode = MODE_ASPECT_FIT    // 内容模式（MODE_ASPECT_FIT/STRETCH/ASPECT_FILL）
+    // ★ 2026-12-06：小图是否允许放大填满（默认允许 = 老行为）。
+    //   预览 48×48 图标时放大到 700px 会糊 ⇒ 应用可 `upscale: false` 按原始尺寸居中。
+    bool allowUpscale = true
+    pri float radius = 0.0             // 圆角半径
+    pri bool showBorder = false        // 是否显示边框
+    pri Color bdrColor = #5A5F6EFF  // 边框色
+    pri int brdA = 200                 // 边框透明度
+    pri Color bgColor = 0         // 背景填充色（0=透明不填充）
+    pri int alpha = 255                // 图片透明度 0~255
+    pri Color tint = -1  // 着色（-1=不着色，其余为 #RRGGBBAA 着色）
+    pri int cursor = -1                // 鼠标样式（-1=不改变，SystemCursor.POINTER=手型）
+    pri func():void onClick            // 点击回调
+    pri bool hover = false, wasHover = false
+    bool enabled = true, visible = true, _loaded = false
+    string _tip = ""               // 悬停提示文本
+    pri Ptr[u8]? tex                   // 图片纹理（懒加载）
+    pri string loadedPath = ""         // 已加载的路径（避免重复加载）
+    // **悬停叠加图**（如封面上的播放钮）—— 卡片不必再单独占一列放按钮，
+    //   一屏能多放几首；默认悬停才出现（`overlay_hover_only: false` 可常显 ✓）
+    pri string overlayPath = ""
+    pri Ptr[u8]? overlayTex = null
+    pri string overlayLoaded = ""
+    pri bool overlayHoverOnly = true
+    // ---- 旋转（2026-10-27 补）----
+    //   `rotation` = 初始角度（度，顺时针）；`spin` = 每秒转多少度（>0 自转，0 停）
+    //   用途：音乐播放器的圆形唱片头像（radius = w/2 + spin ⇒ 圆盘在转 ✓）
+    //   ⚠ 自转必须**持续重绘**：这里按 ~25fps 推进角度并 markFrameRedraw，
+    //     不是每帧都推（60fps 全窗重绘对静态界面太浪费 ✓）
+    pri float rotDeg = 0.0
+    pri float spinDeg = 0.0
+    // 角度按**时间**算，不做"每帧累加"：
+    //   `rotDeg = 基准角 + 速度 × (now − 基准时刻)` ⇒ 帧率抖动不会累积成"一顿一顿" ✓
+    //   （2026-10-27 用户实测：每帧累加 + 40ms 门限 ⇒ 看着一跳一跳的 ✗）
+    pri float rotBase = 0.0
+    pri float rotStartMs = -1.0
+    pri float overlayScale = 0.5      // 叠加图边长 = min(w,h) × 该比例
+    // `overlay_size` > 0 时用**固定像素**（优先于比例）——
+    //   想要 48 源图按 24 显示（正好 0.5 倍）只能靠它；比例算出来 18.6 这种非整数尺寸会糊 ✗
+    pri float overlaySize = 0.0
+    float _natW = 0.0, _natH = 0.0  // 图片原始尺寸
+
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        bdrColor = th.border
+        x      = opts.get("x", 0)
+        y      = opts.get("y", 0)
+        _w     = opts.get("w", 100)
+        _h     = opts.get("h", 100)
+        imagePath = opts.get("image_path", "")
+        // 悬停叠加图（封面上的播放钮）：默认悬停才出现 ✓
+        overlayPath = opts.get("overlay_path", "")
+        overlayHoverOnly = opts.get("overlay_hover_only", true)
+        overlayScale = opts.get("overlay_scale", 0.5)
+        overlaySize = opts.get("overlay_size", 0.0)
+        _mode  = opts.get("image_mode", MODE_ASPECT_FIT)   // MODE_ASPECT_FIT/STRETCH/ASPECT_FILL
+        allowUpscale = opts.get("upscale", true)
+        radius = opts.get("radius", 0.0)
+        showBorder = opts.get("border", false)
+        alpha = opts.get("alpha", 255)
+        cursor = opts.get("cursor", -1)
+        enabled = opts.get("enabled", true)
+        visible = opts.get("visible", true)
+        _tip = opts.get("tip", "")
+        // 旋转：`rotation` 初始角度（度）、`spin` 每秒度数（>0 自转）
+        rotDeg = opts.get("rotation", 0.0)
+        spinDeg = opts.get("spin", 0.0)
+        rotBase = rotDeg
+        rotStartMs = -1.0
+        if opts.get("bg_color") is Color => t { bgColor = t }
+        if opts.get("border_color") is Color => t { bdrColor = t }
+        brdA = opts.get("border_alpha", 200)
+        if opts.get("image_tint") is Color => t { tint = t }
+        tex = null; loadedPath = ""
+        _loaded = true
+    }
+
+    // ==================== 设置方法 ====================
+    // 圆角图片的合成缓存（照 Card 的做法：`radius > 0` 时把「图 × 圆角蒙版」合成一次，
+    //   之后每帧只贴普通纹理 —— 每帧现场合成会切离屏 target + Clear，实测会闪 ✗）
+    pri Ptr[u8]? rrTex = null
+    pri float rrW = 0.0, rrH = 0.0, rrR = 0.0
+
+    pri func drop_rr() {
+        if rrTex != null { core.lib().SDL_DestroyTexture(rrTex); rrTex = null }
+        rrW = 0.0; rrH = 0.0; rrR = 0.0
+    }
+
+    // 换图：只**归还**旧纹（纹理归 sdl_texcache 管，留着给别的控件/下次重建复用 ✓）
+    func set_image(string path) {
+        if tex != null { tcx.release(tex); tex = null }
+        drop_rr()
+        imagePath = path; loadedPath = ""; tex = null
+    }
+    // 换/清叠加图（"" = 不显示）
+    func set_overlay(string path) {
+        if overlayTex != null { tcx.release(overlayTex); overlayTex = null }
+        overlayPath = path
+        overlayLoaded = ""
+    }
+
+    // 旋转：设角度（度，顺时针）/ 自转速度（度每秒；0 = 停）
+    //   两者都**重置时间基准**（从当前角度接着转，不会跳变 ✓）
+    func set_rotation(float deg) {
+        rotDeg = deg
+        rotBase = deg
+        rotStartMs = -1.0
+    }
+    func get_rotation(): float { return rotDeg }
+    // ⚠ 只在**速度真的变了**时才重置基准 —— 应用常每拍调用一次 set_spin(播放中/暂停)，
+    //   若无条件重置，角度会一直被打回基准（头像不转 ✗）
+    func set_spin(float degPerSec) {
+        if degPerSec == spinDeg { return }
+        spinDeg = degPerSec
+        // ★ 2026-11-17：**起停自转要请求一帧** —— render 里只在"已经在转"时才续帧，
+        //   没人起第一帧的话就永远转不起来（原来靠应用定时器 autoRedraw 兜底 ✗）
+        core.markFrameRedraw()
+        rotBase = rotDeg
+        rotStartMs = -1.0
+    }
+
+    func set_mode(int mode) { _mode = mode }
+    func set_radius(float r) { radius = r }
+    func set_border(bool b) { showBorder = b }
+    func set_alpha(int a) { alpha = a }
+    func set_tint(Color color) { tint = color }
+    func set_cursor(int c) { cursor = c }
+    func set_enabled(bool e) { enabled = e }
+    func set_visible(bool v) { visible = v }
+    func is_visible(): bool { return visible }
+    func set_tip(string t) { _tip = t }
+
+    // ==================== 查询方法 ====================
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    func get_w(): float { return _w }
+    func get_h(): float { return _h }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { _w = sw; _h = sh }
+    func is_hover(): bool { return hover }
+    func get_image_path(): string { return imagePath }
+
+    func on_click(func():void cb) { onClick = cb }
+
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + _w and my >= y and my <= y + _h
+    }
+
+    // 懒加载图片纹理（需有效渲染器）
+    //   ★ 2026-10-27：改走 **共享缓存**（sdl_texcache）—— 同一路径只解码一次，
+    //     整页重建后能立刻贴到已缓存的纹理 ⇒ 不再出现"重建那一帧是空白"的闪 ✓
+    pri func ensure_tex(Renderer r) {
+        if imagePath != "" and tex == null and loadedPath != imagePath {
+            tex = tcx.acquire(r.handle, imagePath)
+            loadedPath = imagePath
+            if tex != null {
+                var[float, float](_nw, _nh) = r.getTextureSize(tex)
+                _natW = _nw; _natH = _nh
+            }
+        }
+    }
+
+    // ==================== 交互 ====================
+    func process(Event ev) {
+        if not _loaded or not visible { return }
+        if not enabled { hover = false; return }
+        var[float, float](mx, my) = ev.mousePos()
+        if ev.isMouseWheel() { mx = ev.wheelMouseX(); my = ev.wheelMouseY() }
+        if core.inPopupCapture(mx, my) { return }
+
+        if ev.isMouseMotion() {
+            wasHover = hover
+            hover = contains(mx, my)
+            if hover != wasHover { core.markFrameRedraw() } else { core.markFrameMotion() }
+            if cursor >= 0 {
+                if hover { core.requestCursor(cursor) }
+            }
+            if hover and _tip != "" { tip.tipReport(_tip, mx, my) }
+        }
+        if ev.isMouseButtonDown() and contains(mx, my) {
+            hover = true
+            core.markFrameRedraw()
+            if onClick != null { onClick() }
+        }
+    }
+
+    // 贴图：有旋转角就绕**目标矩形中心**转（否则走原来的快路径，批处理不被打断 ✓）
+    pri func blit(Renderer r, Ptr[u8] t, float dx, float dy, float dw, float dh) {
+        if rotDeg != 0.0 {
+            r.drawTextureRotated(t, dx, dy, dw, dh, rotDeg, dw / 2.0, dh / 2.0, 0)
+        } else {
+            r.drawTextureAt(t, dx, dy, dw, dh)
+        }
+    }
+
+    // ==================== 渲染 ====================
+    func render(Renderer r) {
+        if not _loaded or not visible { return }
+        ensure_tex(r)
+        // 自转：角度 = 基准 + 速度 × 经过时间（**按时间算，不累加** ⇒ 帧率抖动不会变成"一顿一顿" ✓）
+        if spinDeg != 0.0 {
+            float now = _float(core.getTicks())
+            if rotStartMs < 0.0 { rotStartMs = now }
+            float a = rotBase + spinDeg * (now - rotStartMs) / 1000.0
+            // 取模到 [0,360)：浮点没有 %，用整数除法算整圈数
+            float turns = _float(_int(a / 360.0))
+            a = a - turns * 360.0
+            if a < 0.0 { a = a + 360.0 }
+            rotDeg = a
+            // ★★ 2026-11-18（Aria 老机器 CPU 30~40% 反哺，重要）：
+            //   原来这里是 `core.requestRedraw()` —— 那是**全局**请求 ⇒ 只要封面在转（播放中），
+            //   所有窗口（主窗整页 + 桌面歌词 + 对话框）都被拖进 **60fps 全量重绘**。
+            //   实测（LENO_FRAME_TRACE，Aria 播放本地 mp3）：
+            //     globReq≈69/s、63 帧/秒**全是全脏帧**（full=63），主窗一帧 6ms
+            //     ⇒ 单核烧掉 ~40%（老机器 4 线程、每帧慢 2~3 倍 ⇒ 总占用 30~40% ✗）
+            //   而"不开桌面歌词 10%、开了 40%"只是表象：歌词窗也多画了一份 60fps。
+            //   现在两处一起改：
+            //     ① `markFrameRedraw()` —— 渲染时有窗口上下文 ⇒ 只脏**画它的那个窗口** ✓
+            //     ② `setFrameGap(40)` —— 该窗口压到 ~25fps（唱片 24°/s，40ms 只转 1°，
+            //        肉眼看不出台阶；整页重绘次数直接砍掉 60% ✓）
+            //   注意：**每帧都要调**（不是"每 40ms 调一次"）—— 限速是窗口那边按时间判的；
+            //   这里若自己也按 40ms 卡，链条会断（下一帧不请求 ⇒ 一直停到别的定时器来叫醒 ✗）
+            core.setFrameGap(40)
+            core.markFrameRedraw()
+        }
+
+        // 背景填充（可选）
+        if bgColor != 0 {
+            r.setColor(bgColor)
+            if radius > 0.0 { r.fillRoundedRect(x, y, _w, _h, radius) }
+            else { r.fillRect(x, y, _w, _h) }
+        }
+
+        // 图片绘制
+        if tex != null {
+            r.setTextureAlpha(tex, alpha)
+            if tint >= 0 { r.setTextureColor(tex, tint) }
+            else { r.setTextureColor(tex, #FFFFFFFF) }
+
+            float dw = _w; float dh = _h
+            float dx = x; float dy = y
+
+            if _mode == MODE_STRETCH {
+                // stretch：拉伸填满
+                dw = _w; dh = _h
+            } else if _natW > 0.0 and _natH > 0.0 {
+                switch _mode {
+                    case MODE_ASPECT_FIT {
+                        // aspectFit：完整显示（可能留边，居中）
+                        float s = _w / _natW
+                        if _h / _natH < s { s = _h / _natH }
+                        if not allowUpscale and s > 1.0 { s = 1.0 }
+                        dw = _natW * s; dh = _natH * s
+                        dx = x + (_w - dw) / 2.0; dy = y + (_h - dh) / 2.0
+                    }
+                    case MODE_ASPECT_FILL {
+                        // aspectFill：覆盖填满（可能裁剪，居中）
+                        float s = _w / _natW
+                        if _h / _natH > s { s = _h / _natH }
+                        dw = _natW * s; dh = _natH * s
+                        dx = x + (_w - dw) / 2.0; dy = y + (_h - dh) / 2.0
+                    }
+                }
+            }
+            // `radius > 0` 时**图片本身也要圆角** ——
+            //   原来只有 `fillRoundedRect` 的背景/边框有圆角，图片是直角矩形 ⇒
+            //   方形封面把四个角盖住了（"封面是正方形，不是圆角矩形"）
+            if radius > 0.0 and dw >= 4.0 and dh >= 4.0 {
+                int nw = maths.roundi(dw)
+                int nh = maths.roundi(dh)
+                if rrTex == null or rrW != dw or rrH != dh or rrR != radius {
+                    drop_rr()
+                    rrTex = r.composeRoundedTexture(null, tex, null, nw, nh, radius)
+                    rrW = dw; rrH = dh; rrR = radius
+                }
+                // 圆角合成纹理再旋转：圆形蒙版转起来看不出来，里面的封面在转 ⇒ 唱片效果 ✓
+                if rrTex != null { blit(r, rrTex, dx, dy, dw, dh) }
+                else { blit(r, tex, dx, dy, dw, dh) }                // 环境不支持 ⇒ 回落方角 ✓
+            } else if rotDeg == 0.0 {
+                // ★ 2026-12-16：不旋转时走统一清晰绘制（大图缩小时 BOX 预缩放 + 物理像素对齐）
+                Color tc = if tint >= 0 then tint else #FFFFFFFF
+                r.drawImageCrisp(tex, imagePath, dx, dy, dw, dh, alpha, tc)
+            } else {
+                blit(r, tex, dx, dy, dw, dh)
+            }
+        }
+
+        // ★ 悬停叠加图（封面上的播放钮）：画在图片之上、边框之下
+        if overlayPath != "" and (not overlayHoverOnly or hover) {
+            if overlayTex == null or overlayLoaded != overlayPath {
+                if overlayTex != null { tcx.release(overlayTex); overlayTex = null }
+                overlayTex = tcx.acquire(r.handle, overlayPath)
+                overlayLoaded = overlayPath
+            }
+            if overlayTex != null {
+                float s = _w
+                if _h < s { s = _h }
+                // 固定像素优先（见 overlay_size 注释）；否则按比例
+                if overlaySize > 0.0 { s = overlaySize } else { s = s * overlayScale }
+                // ★ 尺寸和位置都**落整像素**：非整数尺寸 + 半像素偏移会让图标糊成一团
+                //   
+                s = _float(maths.roundi(s))
+                float ox = _float(_int(x + (_w - s) / 2.0 + 0.5))
+                float oy = _float(_int(y + (_h - s) / 2.0 + 0.5))
+                // ★ 2026-12-16：叠加图走统一清晰绘制（预缩放 + 物理像素对齐）
+                r.drawImageCrisp(overlayTex, overlayPath, ox, oy, s, s, 235, #FFFFFFFF)
+            }
+        }
+
+        // 边框
+        if showBorder {
+            Color bc = bdrColor
+            int ba = brdA
+            if hover { bc = theme.brighten(bdrColor, 30); ba = 255 }
+            if not enabled { bc = theme.packColor(theme.colorR(bdrColor) / 2, theme.colorG(bdrColor) / 2, theme.colorB(bdrColor) / 2) }
+            r.setColor(theme.withAlpha(bc, ba))
+            if radius > 0.0 { r.drawRoundedRect(x, y, _w, _h, radius) }
+            else { r.drawRect(x, y, _w, _h) }
+        }
+    }
+
+    // 销毁控件：**只归还引用**（纹理留在共享缓存里，下次重建立刻可用 ✓）
+    func dispose() {
+        if tex != null { tcx.release(tex); tex = null }
+        if overlayTex != null { tcx.release(overlayTex); overlayTex = null }
+        drop_rr()
+    }
+    // ==================== 运行时主题切换 ====================
+    //   ★ 2026-10-13 补：以前没有 `applyTheme` ⇒ 切主题后边框仍旧色 ✗
+    //     ⚠ 只换 `bdrColor`：`bgColor`（图片区底色）与 `tint`（着色）在 set() 里也**不取主题** ✓
+    //       —— 它们是"用户显式指定"的语义 ⇒ 主题切换不该覆盖 ✓
+    func applyTheme(Theme t) {
+        bdrColor = t.border
+    }
+}
+
+// 工厂
+export func createImageView(Dict opts): ImageView {
+    ImageView iv = new ImageView(); iv.set(opts); return iv
+}
+
+

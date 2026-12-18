@@ -1,0 +1,671 @@
+// http_server.leno -- 监听 / 收请求 / 发响应（纯 Leno，基于内置 sockets）
+//
+// 并发模型（0.2，2026-10-20 起）：
+//   · `run/serve` —— 单线程顺序处理（保持原样，适合低流量/调试）
+//   · `serve_workers/worker_loop` —— **线程池**：主线程只做 accept，把连接 fd 交给
+//     worker 线程处理（`sock.detach()` → Channel[int] → `sockets.from_fd()`）。
+//
+//     `Socket` 对象仍不能跨线程（它在创建者的 GC 堆上），但 **fd 是整数**：
+//     `detach()` 交出所有权（原对象立刻失效，不会 double close），
+//     worker 侧 `from_fd(fd)` 在自己的堆上重建 ⇒ 每连接一线程在本语言里是可行的 ✓
+//
+//   ⚠ handler 是闭包，闭包同样不能跨线程 ⇒ **app 必须在 worker 线程内构建**
+//     （`buildApp()` 里注册的路由只存在于那一个线程的堆上）。见 `worker_loop` 注释。
+//
+// 已对 sockets 做的修复（本模块的副产品）：
+//   `sock.send()` 原来是单次 send + 忽略返回值 ⇒ 大响应被**静默截断**
+//   （实测 1MB 文件客户端只收到前几十 KB）。现在改成循环发完（EINTR/EWOULDBLOCK 重试）
+import maths
+import sockets
+import strings
+import files
+import times     // 2026-10-20：慢速连接的整体截止时间（单线程服务必须有个上界）
+import threads   // 线程池（serve_workers / worker_loop）
+import "http_parse.leno" as p
+import "http_app.leno" as appmod
+import "http_date.leno" as hd
+// gzip 响应（2026-10-18）：压缩端在 LenoCompress（纯 Leno 的 DEFLATE）
+import "Compress" as z
+
+var MAX_HEADER = 65536
+var MAX_BODY = 8388608          // 8MB（v0.1 整包读进内存）
+var MAX_REQ_PER_CONN = 100
+// ★ 2026-10-20：**整个请求**的读入截止时间（秒）
+//   为什么不能只靠 socket 的 5s 收包超时：慢速客户端可以每 4.9s 送一个字节，
+//   单个 recv 永远不超时 ⇒ 单线程服务被**一个连接**卡死（slowloris）✗
+// ★ 2026-11-30：10s 太紧 —— 公网隧道（~460KB/s）下，若此刻正在下大文件（搜索索引 4.3MB、
+//   安装包等），后面点开的页面请求头会被挤到 10 秒以上，服务端直接回 400
+//   「读请求头超时（慢速连接占用 10s）」（Aria 官网实测，点教程经常出现）。
+//   这里放宽到 60s：慢速攻击由 worker 的 30s 收包超时 + 最多 4 worker 兜着，够用。
+var MAX_REQ_SECONDS = 60
+
+// 连接超时（2026-11-30 拆分"收/发"两种口径）：
+//   收：30s —— 防慢速连接长期占着 worker（slowloris）。5s 在隧道高峰时会误杀正常请求，
+//        30s 配合上面的 60s 总截止，既不被慢速连接卡死、也不冤枉慢链路；
+//   发：180s —— **慢链路 / 公网隧道**下 64KB 一块可能要好几秒，5s 会让服务端在
+//        发送中途判定超时、直接断连接。实测：20MB 安装包经隧道下载到 ~13MB 就被截断，
+//        而同一个文件在局域网一次下完 ⇒ 不是文件/HTTP 的问题，是发送超时。
+//        发盘期间不读 socket，放宽 recv 无副作用；发完恢复 30s。
+var CONN_TIMEOUT_MS = 30000
+var SEND_TIMEOUT_MS = 180000
+
+// ==================== 监听 ====================
+// 返回 {ok, sock, host, port, err}；端口传 0 由系统分配（测试用）
+export func listen(string host, int port): Dict {
+    Socket s = sockets.listen(host, port)
+    if s == null {
+        return {ok: false, sock: null, host: host, port: port,
+                err: "监听失败（端口被占用 / 无权限 / 地址不可用）：" + host + ":" + _str(port)}
+    }
+    s.set_nonblocking(true)      // 让 accept 可被 select 驱动，便于 stop()
+    return {ok: true, sock: s, host: host, port: s.local_port(), err: ""}
+}
+
+// ==================== 单个连接 ====================
+func _status_text(int code): string {
+    if code == 200 { return "OK" }
+    if code == 201 { return "Created" }
+    if code == 204 { return "No Content" }
+    if code == 301 { return "Moved Permanently" }
+    if code == 302 { return "Found" }
+    if code == 304 { return "Not Modified" }
+    if code == 400 { return "Bad Request" }
+    // ★ 2026-10-20：原来缺 401/409/429/502/503 ⇒ 全被兜成 "OK"
+    //   （实测写鉴权接口时发出 `HTTP/1.1 401 OK`，客户端/日志都很别扭）
+    if code == 401 { return "Unauthorized" }
+    if code == 403 { return "Forbidden" }
+    if code == 404 { return "Not Found" }
+    if code == 405 { return "Method Not Allowed" }
+    if code == 409 { return "Conflict" }
+    if code == 413 { return "Payload Too Large" }
+    if code == 422 { return "Unprocessable Entity" }
+    if code == 429 { return "Too Many Requests" }
+    if code == 500 { return "Internal Server Error" }
+    if code == 502 { return "Bad Gateway" }
+    if code == 503 { return "Service Unavailable" }
+    // 兜底：按类别给一个不会说谎的短语（别再把 4xx 说成 OK）
+    if code >= 500 { return "Server Error" }
+    if code >= 400 { return "Client Error" }
+    return "OK"
+}
+
+func _put(Array[int] out, string s) {
+    for s.to_bytes() to b { out.add(b) }
+}
+
+// 这个 Content-Type 值不值得压（图片/压缩包再压一遍纯属浪费 CPU）
+func _compressible(string ct): bool {
+    string c = ct.to_lower()
+    if strings.has(c, "text/") { return true }
+    if strings.has(c, "json") { return true }
+    if strings.has(c, "javascript") { return true }
+    if strings.has(c, "xml") { return true }
+    if strings.has(c, "svg") { return true }
+    return false
+}
+
+// acceptGzip：调用方按请求的 Accept-Encoding 传（不看请求头就不压 —— 有些老客户端不认）
+//   判据三条：客户端要 gzip、体积 ≥ 1KB、类型可压，且响应**没自带** Content-Encoding
+//   ⚠ Content-Length 必须写**压缩后**的长度（写错浏览器会一直等，表现为"页面转圈"✗）
+// headOnly：HEAD 请求只发响应头，正文一个字节都不发（Content-Length 仍按 GET 的口径给 ✓）
+func _write_response(Socket c, Dict res, bool keep, bool acceptGzip, bool headOnly = false): bool {
+    int st = res["status"] as int
+    string ct = res["contentType"] as string
+    Dict hs = res["headers"] as Dict
+    // RFC 9110：源服务器**必须**带 Date；GMT 固定格式（不跟随时区/区域设置）
+    string dateLine = "Date: " + hd.stamp(_int(times.now())) + "\r\n"
+    if hs.has("Date") { dateLine = "" }
+
+    // ★ 2026-10-21：大文件 / Range 走**分块发送**（res 带 file / offset / length）
+    //   为什么不在 dispatch 里读完整文件：1MB 以上会同时存在"文件字符串 + Array[int] 逐字节副本"
+    //   （原实现 `for body.to_bytes() to b { out.add(b) }`）⇒ 内存峰值约 2 倍文件大小，
+    //   几个并发下载就能把进程顶满 ✗
+    //   ⚠ 分块路径**不做 gzip**：流式压缩要边读边压，成本远高于收益（大文件多是图片/视频，本来不可压）
+    if res.has("file") {
+        string fpath = res["file"] as string
+        int offset = res["offset"] as int
+        int length = res["length"] as int
+
+        Array[int] hout = []
+        _put(hout, "HTTP/1.1 " + _str(st) + " " + _status_text(st) + "\r\n")
+        _put(hout, dateLine)
+        _put(hout, "Content-Type: " + ct + "\r\n")
+        _put(hout, "Content-Length: " + _str(length) + "\r\n")
+        _put(hout, "Connection: " + (if keep then "keep-alive" else "close") + "\r\n")
+        for hs.keys() to hk {
+            var hv = hs.get(hk, "")
+            if hv is Array {
+                for (hv as Array[string]) to hline {
+                    _put(hout, _str(hk) + ": " + hline + "\r\n")
+                }
+            } else {
+                _put(hout, _str(hk) + ": " + _str(hv) + "\r\n")
+            }
+        }
+        _put(hout, "\r\n")
+        if not c.send(strings.from_bytes(hout)) { return false }
+        if headOnly { return true }          // HEAD：头已经发了，文件内容不读不写
+
+        // ⚠ 必须 **"rb"**：文本模式在 Windows 上会把 `\r\n` 折成 `\n` ⇒ 图片/压缩包会被改坏
+        var f = files.open(fpath, "rb")
+        if f == null { return false }
+        f.seek(offset)
+        var left = length
+        c.set_timeout(SEND_TIMEOUT_MS)       // 发大文件：慢链路/隧道下不能用 5s（见常量注释）
+        while left > 0 {
+            var want = 65536
+            if left < want { want = left }
+            var chunk = f.read(want)
+            if chunk == "" { break }
+            int n = chunk.byte_len()
+            if not c.send(chunk) { f.close(); return false }
+            left = left - n
+            if n < want { break }
+        }
+        c.set_timeout(CONN_TIMEOUT_MS)       // 恢复：keep-alive 下还要按 5s 收下一个请求
+        f.close()
+        return true
+    }
+
+    // ★ 2026-11-06：**流式响应**（SSE / 边算边发）⇒ chunked 分块，不预先知道长度
+    //   res 形如 {status, contentType, headers, stream: func(): string}
+    //   producer 每调一次返回一段正文，返回空串 = 结束；期间可以阻塞（等队列/定时推送）
+    //   ⚠ 会一直占着这个 worker ⇒ 长连接流式接口要自己控制结束条件
+    if res.has("stream") {
+        var producer = res["stream"] as any
+        Array[int] hout2 = []
+        _put(hout2, "HTTP/1.1 " + _str(st) + " " + _status_text(st) + "\r\n")
+        _put(hout2, dateLine)
+        _put(hout2, "Content-Type: " + ct + "\r\n")
+        _put(hout2, "Transfer-Encoding: chunked\r\n")
+        _put(hout2, "Connection: close\r\n")
+        _put(hout2, "X-Accel-Buffering: no\r\n")        // 反代别攒：SSE 要逐条到达
+        for hs.keys() to k2 {
+            var hv2 = hs.get(k2, "")
+            if hv2 is Array {
+                for (hv2 as Array[string]) to line2 {
+                    _put(hout2, _str(k2) + ": " + line2 + "\r\n")
+                }
+            } else {
+                _put(hout2, _str(k2) + ": " + _str(hv2) + "\r\n")
+            }
+        }
+        _put(hout2, "\r\n")
+        if not c.send(strings.from_bytes(hout2)) { return false }
+        if headOnly { return true }
+        while true {
+            string piece = _str(producer())
+            if piece.byte_len() == 0 { break }
+            if not _chunk_send(c, piece) { return false }
+        }
+        return c.send("0\r\n\r\n")
+    }
+
+    var body = res["body"] as string
+    var gz = false
+    if acceptGzip and not hs.has("Content-Encoding") and body.byte_len() >= 1024 and _compressible(ct) {
+        var packed = z.gzip(body)
+        if packed.byte_len() < body.byte_len() {
+            body = packed
+            gz = true
+        }
+    }
+    Array[int] out = []
+    _put(out, "HTTP/1.1 " + _str(st) + " " + _status_text(st) + "\r\n")
+    _put(out, dateLine)
+    _put(out, "Content-Type: " + ct + "\r\n")
+    _put(out, "Content-Length: " + _str(body.byte_len()) + "\r\n")
+    _put(out, "Connection: " + (if keep then "keep-alive" else "close") + "\r\n")
+    if gz {
+        _put(out, "Content-Encoding: gzip\r\n")
+        _put(out, "Vary: Accept-Encoding\r\n")
+    }
+    for hs.keys() to k {
+        var hv = hs.get(k, "")
+        // 2026-10-20：值可以是 Array[string] ⇒ 逐行写（多枚 Set-Cookie 要各占一行 ✓）
+        if hv is Array {
+            for (hv as Array[string]) to line {
+                _put(out, k + ": " + line + "\r\n")
+            }
+        } else {
+            _put(out, k + ": " + _str(hv) + "\r\n")
+        }
+    }
+    _put(out, "\r\n")
+    if not headOnly {
+        for body.to_bytes() to b { out.add(b) }
+    }
+    // 小响应整包一次发：慢链路下也可能超过 5s（64KB 级别），同样用发送超时
+    c.set_timeout(SEND_TIMEOUT_MS)
+    bool sentBody = c.send(strings.from_bytes(out))
+    c.set_timeout(CONN_TIMEOUT_MS)
+    return sentBody
+}
+
+// 十进制长度：非法（含非数字 / 过长）⇒ -1。**不能用 _int**（`_int("abc")` 会抛）
+func _len_of(string s): int {
+    string t = s.trim()
+    if t == "" or t.byte_len() > 10 { return -1 }
+    for t.to_bytes() to b {
+        if b < 48 or b > 57 { return -1 }
+    }
+    return _int(t)
+}
+
+// 整数 → 小写十六进制（chunked 的分块长度行）
+func _hexstr(int v): string {
+    if v <= 0 { return "0" }
+    string digs = "0123456789abcdef"
+    Array[int] tmp = []
+    var n = v
+    while n > 0 {
+        tmp.add(digs.byte(n % 16))
+        n = n / 16
+    }
+    Array[int] rev = []
+    var i = tmp.len() - 1
+    while i >= 0 {
+        rev.add(tmp[i])
+        i--
+    }
+    return strings.from_bytes(rev)
+}
+
+// 发一个 chunk（含长度行与尾随 CRLF）
+func _chunk_send(Socket c, string s): bool {
+    return c.send(_hexstr(s.byte_len()) + "\r\n" + s + "\r\n")
+}
+
+// 再读一块（带整条请求的截止时间）；返回 {ok, data, err}
+//   对端关闭 ⇒ ok=false 且 err=""（正常收尾，不报错）
+func _read_more(Socket c, int t_start): Dict {
+    int remain = MAX_REQ_SECONDS - (_int(times.now()) - t_start)
+    if remain <= 0 { return {ok: false, data: "", err: "读请求体超时（慢速连接占用 " + _str(MAX_REQ_SECONDS) + "s）"} }
+    // ⚠ 2026-11-08 排查记录：曾怀疑这里的 `sockets.select` 是上传瓶颈（每次约 10ms，
+    //   4MB 分 64 次读 ≈ 0.64s），去掉后实测**速度没变**（仍是 6MB/s），已回滚。
+    //   当前实测：同进程下载 82MB/s、上传 6MB/s（本机回环，无网络因素）⇒ 瓶颈在下面
+    //   `c.recv` 或 `chunk as string` 这条字节接收路径上，尚未定位到具体哪一步。
+    var ready = sockets.select([c], remain * 1000)
+    if ready.len() == 0 { return {ok: false, data: "", err: "读请求体超时（慢速连接占用 " + _str(MAX_REQ_SECONDS) + "s）"} }
+    var chunk = c.recv(65536)
+    if chunk == null { return {ok: false, data: "", err: ""} }
+    string s = chunk as string
+    if s.byte_len() == 0 { return {ok: false, data: "", err: ""} }
+    return {ok: true, data: s, err: ""}
+}
+
+// 读一个完整请求（含请求体）。carry = 上个请求多读到的字节。
+// 返回 {ok, req, rest, err}；对端关闭/超时 ⇒ ok=false 且 err=""（正常收尾，不报错）
+func _read_request(Socket c, string carry): Dict {
+    var buf = carry
+    int t_start = _int(times.now())
+    var he = p.header_end(buf)
+    while he < 0 {
+        // ★ 只靠 recv 的 5s 超时挡不住"每 4.9s 送一个字节"：单个 recv 永远不超时 ✗
+        //   ⇒ 用 select 等"剩余时间"，到点就放弃（单线程服务不能被一个连接占死）
+        int remain = MAX_REQ_SECONDS - (_int(times.now()) - t_start);
+        if remain <= 0 {
+            return {ok: false, req: null, rest: "", err: "读请求头超时（慢速连接占用 " + _str(MAX_REQ_SECONDS) + "s）"}
+        }
+        var ready = sockets.select([c], remain * 1000)
+        if ready.len() == 0 {
+            return {ok: false, req: null, rest: "", err: "读请求头超时（慢速连接占用 " + _str(MAX_REQ_SECONDS) + "s）"}
+        }
+        var chunk = c.recv(65536)
+        if chunk == null { return {ok: false, req: null, rest: "", err: ""} }
+        string s = chunk as string
+        if s.byte_len() == 0 { return {ok: false, req: null, rest: "", err: ""} }
+        buf = buf + s
+        if buf.byte_len() > MAX_HEADER {
+            return {ok: false, req: null, rest: "", err: "请求头超过 " + _str(MAX_HEADER) + " 字节"}
+        }
+        he = p.header_end(buf)
+    }
+
+    string head = buf.byte_slice(0, he - 5)          // 去掉尾部 \r\n\r\n
+    var rest = ""
+    if he <= buf.byte_len() - 1 { rest = buf.byte_slice(he, buf.byte_len() - 1) }
+
+    Array[string] lines = p.split(head, "\r\n")
+    if lines.len() == 0 { return {ok: false, req: null, rest: "", err: "空请求"} }
+    Array[string] rl = p.split_request_line(lines[0])
+    if rl.len() < 3 { return {ok: false, req: null, rest: "", err: "请求行不完整"} }
+
+    string method = rl[0].to_upper()
+    string target = rl[1]
+    string version = rl[2]
+
+    Array[string] headers = []
+    for 1:lines.len()-1 to i { headers.add(lines[i]) }
+    Dict h = p.parse_headers(headers)
+
+    Array[string] pt = p.split_target(target)
+    string path = p.url_decode(pt[0], false)
+    Dict query = p.parse_kv(pt[1])
+
+    // ==================== 请求体 ====================
+    // ① 只有 Content-Length ⇒ 读满 clen
+    // ② Transfer-Encoding: chunked ⇒ 分块解码（★ 2026-11-06）
+    // ③ 两个都带 ⇒ 直接拒（请求走私的经典形态；RFC 9112 §6.1 要求 400）
+    var clen = 0
+    if h.has("content-length") {
+        clen = _len_of(h.get("content-length", "0") as string)
+        if clen < 0 {
+            return {ok: false, req: null, rest: "", err: "Content-Length 非法（必须是十进制数字）"}
+        }
+    }
+    var chunked = false
+    if h.has("transfer-encoding") {
+        if p.find((h.get("transfer-encoding", "") as string).to_lower(), "chunked", 0) >= 0 { chunked = true }
+    }
+    if chunked and h.has("content-length") {
+        return {ok: false, req: null, rest: "", err: "同时带 Content-Length 与 Transfer-Encoding（拒绝潜在请求走私）"}
+    }
+    if clen > MAX_BODY {
+        return {ok: false, req: null, rest: "", err: "请求体超过 " + _str(MAX_BODY) + " 字节"}
+    }
+    // `Expect: 100-continue`：客户端会**先不发正文**等这一句；不回它 curl 要白等 1 秒超时
+    if h.has("expect") and (clen > 0 or chunked) {
+        if p.find((h.get("expect", "") as string).to_lower(), "100-continue", 0) >= 0 {
+            c.send("HTTP/1.1 100 Continue\r\n\r\n")
+        }
+    }
+
+    var raw = rest
+    var body = ""
+    var leftover = ""
+    if chunked {
+        while true {
+            var dec = p.dechunk(raw)
+            if dec["ok"] as bool {
+                body = dec["body"] as string
+                leftover = dec["rest"] as string
+                break
+            }
+            if not (dec["more"] as bool) {
+                return {ok: false, req: null, rest: "", err: dec["err"] as string}
+            }
+            if raw.byte_len() > MAX_BODY + 65536 {
+                return {ok: false, req: null, rest: "", err: "分块请求体超过 " + _str(MAX_BODY) + " 字节"}
+            }
+            var more = _read_more(c, t_start)
+            if not (more["ok"] as bool) { return {ok: false, req: null, rest: "", err: more["err"] as string} }
+            raw = raw + (more["data"] as string)
+        }
+        if body.byte_len() > MAX_BODY {
+            return {ok: false, req: null, rest: "", err: "请求体超过 " + _str(MAX_BODY) + " 字节"}
+        }
+    } else {
+        int _pt0 = _int(times.ms())
+        int _pcalls = 0
+        // ★ 2026-11-13 性能修复：**别用 `raw = raw + seg` 累积**（每次新分配 + 全量拷贝 ⇒ O(n²)）。
+        //   客户端小块慢发时 recv 次数会到几千，2MB 的 body 就能拖到 10 秒 ——
+        //   实测（本机回环）：WebNet POST 2MB 10.9s / 1MB 2.2s / 512KB 0.27s，
+        //   而 curl 一次灌进来只要 0.29s（同一 handler）✗
+        //   改成每片装进数组、最后 join 一次（O(n)）✓ —— 对 curl 这类大块客户端无影响，
+        //   对小块客户端则是数量级差别（上传部署 4.5MB：28s → 数秒内 ✓）
+        Array[string] segs = []
+        if raw != "" { segs.add(raw) }
+        int got = raw.byte_len()
+        while got < clen {
+            var more = _read_more(c, t_start)
+            if not (more["ok"] as bool) { return {ok: false, req: null, rest: "", err: more["err"] as string} }
+            _pcalls++
+            string seg = more["data"] as string
+            segs.add(seg)
+            got = got + seg.byte_len()
+        }
+        raw = segs.join("")
+        if clen >= 262144 {
+            print("[perf] body " + _str(clen) + "B recv=" + _str(_pcalls) + "x in "
+                  + _str(_int(times.ms()) - _pt0) + "ms")
+        }
+        if clen > 0 and raw.byte_len() >= clen { body = raw.byte_slice(0, clen - 1) }
+        else if raw.byte_len() > 0 { body = raw }
+        if raw.byte_len() > clen { leftover = raw.byte_slice(clen, raw.byte_len() - 1) }
+    }
+
+    // 表单：urlencoded 走 parse_kv；**multipart 走 parse_multipart**（2026-10-21）
+    //   multipart 的文本字段也进 `form` ⇒ `http.formValue` 对两种格式都成立
+    Dict form = {}
+    Array[Dict] upfiles = []
+    if h.has("content-type") {
+        string ct = h.get("content-type", "") as string
+        string bnd = p.multipart_boundary(ct)
+        if bnd != "" {
+            var mp = p.parse_multipart(body, bnd)
+            form = mp["fields"] as Dict
+            upfiles = mp["files"] as Array[Dict]
+        } else if p.find(ct.to_lower(), "application/x-www-form-urlencoded", 0) >= 0 {
+            form = p.parse_kv(body)
+        }
+    }
+
+    // keep-alive：HTTP/1.1 默认保持（除非 Connection: close）；HTTP/1.0 默认关闭
+    string conn = ""
+    if h.has("connection") { conn = (h.get("connection", "") as string).to_lower() }
+    var keep = false
+    if version == "HTTP/1.1" and conn != "close" { keep = true }
+    if version == "HTTP/1.0" and conn == "keep-alive" { keep = true }
+
+    Dict req = {
+        method: method,
+        target: target,
+        path: path,
+        query: query,
+        headers: h,
+        body: body,
+        form: form,
+        files: upfiles,          // multipart 上传的文件（每项 {name, filename, contentType, body}）
+        version: version,
+        keepAlive: keep,
+        remote: c.peer_addr() + ":" + _str(c.peer_port())
+    }
+    return {ok: true, req: req, rest: leftover, err: ""}
+}
+
+// 处理一个已接受的连接（含 keep-alive 的多次请求）
+//   ★ 2026-11-05 `idle_ms`：keep-alive **空闲等待**的上界（默认 300ms）。
+//     原来处理完一个请求就直接 recv（5s 超时）⇒ 一个空闲长连接会**独占处理线程 5 秒**；
+//     线程池下 4 个空闲客户端就能占满 worker，新连接排队（实测吞吐 4110 → 7 req/s ✗）。
+//     现在先 select 等 idle_ms：可读才继续读下一请求，否则关连接（标准 HTTP 客户端会自动重连 ✓）。
+//     worker_loop 在有积压时会传 0（立刻释放空闲连接去接新活）。
+export func handle_conn(Socket c, Dict app, int idle_ms = 300): Dict {
+    // ⚠ 两个坑（实测踩出来的）：
+    //   ① **accept 出来的 socket 会继承监听端的 nonblocking**（Windows 尤其明显）⇒
+    //      若不显式关掉，recv 在"数据还没到"时立刻返回 null，keep-alive 的第二个请求
+    //      会被误判成"对端关闭"（症状：第一个请求正常，第二个永远收不到 ✗）。
+    //   ② 必须先转回阻塞再设超时，顺序反了超时也不生效。
+    var count = 0
+    // ★ 2026-10-20：整个连接处理兜一层 —— 读/写/静态文件任何一步抛异常，
+    //   都只应断掉**这一个连接**，不能让 accept 循环（整个服务）跟着退出 ✗
+    try {
+    c.set_nonblocking(false)
+    c.set_timeout(CONN_TIMEOUT_MS)          // 5s 收包超时：防慢速连接长期占着（发送期间另行放宽）
+    var carry = ""
+    while count < MAX_REQ_PER_CONN {
+        // keep-alive 的空闲等待：不再无条件 recv（那会占满 5s），先短 select 探一下
+        //   ⚠ 2026-11-06 修：`carry != ""` 时**不能** select —— 上一次 recv 可能已经把
+        //     下一个请求整包读进 carry（客户端把两个请求连在一起发就会这样），此时 socket
+        //     上再没有新字节 ⇒ select 直接超时 ⇒ 第二个请求被丢掉（症状：test_middleware ⑥
+        //     "同一连接的下一个请求仍正常" 失败，客户端只看到连接被关 ✓）
+        if count > 0 and carry == "" {
+            var rdy = sockets.select([c], idle_ms)
+            if rdy.len() == 0 { break }
+        }
+        var rr = _read_request(c, carry)
+        if not (rr["ok"] as bool) {
+            string e = rr["err"] as string
+            if app.has("debug") and e != "" { print("[http] 读请求失败：" + e) }
+            if e != "" {
+                _write_response(c, appmod.status(400, "400 Bad Request：" + e), false, false)
+            }
+            break
+        }
+        Dict req = rr["req"] as Dict
+        carry = rr["rest"] as string
+        Dict res = appmod.dispatch(app, req)
+        // gzip 协商：只有客户端声明要 gzip 才压（不看请求头就不压）
+        var ae = ""
+        Dict hhs = req["headers"] as Dict
+        if hhs.has("accept-encoding") { ae = (hhs.get("accept-encoding", "") as string).to_lower() }
+        bool acceptGzip = strings.has(ae, "gzip")
+        bool keep = (req["keepAlive"] as bool) and count < MAX_REQ_PER_CONN - 1
+        if app.has("debug") {
+            print("[http] " + (req["method"] as string) + " " + (req["target"] as string)
+                + " -> " + _str(res["status"] as int) + " keep=" + _str(keep)
+                + " carry=" + _str(carry.byte_len()))
+        }
+        bool headOnly = (req["method"] as string) == "HEAD"
+        if not _write_response(c, res, keep, acceptGzip, headOnly) {
+            if app.has("debug") { print("[http] send 失败（连接被对端关闭？）") }
+            break
+        }
+        count++
+        if not keep { break }
+    }
+    } catch e {
+        print("[http] 连接处理异常（只断这一个连接）：" + e + "\n")
+    }
+    c.close()
+    return {ok: true, requests: count, err: ""}
+}
+
+// 接受一个连接并处理（测试/自定义循环用）
+//   ★ 2026-10-20：监听器在 `listen` 里被设成**非阻塞**（便于 stop()），
+//     所以这里**必须先 select 等可读**再 accept —— 否则客户端稍晚一点连上来，
+//     `accept()` 会立刻返回 null，调用方以为"处理完了"，实际连接还躺在 backlog 里 ✗
+//     （实测：测试里刚 `threads.start` 起客户端就调 acceptOne，客户端会一直卡在 recv）
+export func accept_one(Dict server, Dict app, int timeout_ms = 5000): Dict {
+    Socket srv = server["sock"] as Socket
+    var ready = sockets.select([srv], timeout_ms)
+    if ready.len() == 0 { return {ok: false, requests: 0, err: "等待连接超时"} }
+    Socket c = srv.accept()
+    if c == null { return {ok: false, requests: 0, err: "accept 失败"} }
+    return handle_conn(c, app)
+}
+
+// 在**已有的监听器**上跑主循环（测试/自定义启动流程用，避免二次 bind）
+export func run(Dict server, Dict app): Dict {
+    Socket srv = server["sock"] as Socket
+    app.set("running", true)
+    while app["running"] as bool {
+        var ready = sockets.select([srv], 200)
+        if ready.len() == 0 { continue }
+        var c = srv.accept()
+        if c == null { continue }
+        handle_conn(c, app)
+    }
+    srv.close()
+    return {ok: true, requests: 0, err: ""}
+}
+
+// 阻塞式主循环（真正对外服务用）。app 里 running=false 或 http.stop(app) 可退出。
+export func serve(Dict app, string host, int port): Dict {
+    var server = listen(host, port)
+    if not (server["ok"] as bool) { return server }
+    return run(server, app)
+}
+
+// ==================== 线程池（多线程并发处理连接）====================
+//
+// 为什么必须"每线程自己建 app"：
+//   `threads.start` 的**入口闭包**会被重建（upvalue 重新克隆），但**实参**走
+//   `value_clone_for_channel`，其白名单是 标量/string/Array/Dict/struct/Channel ——
+//   `OBJ_CLOSURE` / `OBJ_FUNCTION` 会被明确拒绝（跨堆引用会 double-free）。
+//   路由表里存的正是 handler 闭包 ⇒ app 不能从主线程传进来 ✗
+//   ⇒ 约定：worker 入口函数内部调 `buildApp()`，路由只建在本线程堆上 ✓
+//
+// 用法（worker 必须是**具名模块函数**，arity 恰好 2）：
+//
+//   func buildApp(): Dict { var app = http.newApp(); http.get(app, "/", h); return app }
+//   func worker(int idx, Channel conns) { http.workerLoop(buildApp(), conns) }
+//   main() { http.serveWorkers(app, "0.0.0.0", 8080, 8, worker) }
+//
+// ⚠ 共享状态：**模块级 `var` 是所有线程同一份且无锁**（`ObjModule.globals` 进程级共享）。
+//   计数/缓存/session 表这类可变状态不要直接写，改用 Channel 汇到单点线程处理。
+
+// worker 侧的消费循环：从 Channel 拿 fd → 重建 Socket → 处理 → close（handle_conn 负责）
+// 返回本线程处理过的连接数（join 时汇总）
+export func worker_loop(Dict app, Channel conns): int {
+    var handled = 0
+    while true {
+        var v = conns.receive()
+        if v == null { break }              // 通道被关闭
+        int fd = _int(v)
+        if fd < 0 { break }                 // 收工信号
+        Socket c = sockets.from_fd(fd)
+        if c == null { continue }           // fd 已被对端关掉 / 重建失败
+        var t0 = times.ms()
+        // 队列里还有排队的连接 ⇒ 不回等 keep-alive（idle=0，没数据就放掉这个连接去接新活）
+        int idle = 300
+        if conns.len() > 0 { idle = 0 }
+        handle_conn(c, app, idle)           // 内部 try/catch + close（只断这一个连接）
+        if app.has("debug") {
+            print("[http] worker 处理完 fd " + _str(fd) + "（" + _str(times.ms() - t0) + "ms）")
+        }
+        handled++
+    }
+    return handled
+}
+
+// 线程池主循环：主线程只 accept + 交接 fd，业务全在 worker 里跑。
+//   app      —— 主线程那一份（只用它的 running 做退出开关、debug 打日志）
+//   workers  —— worker 线程数（建议 = CPU 核数；I/O 重可适当放大）
+//   entry    —— worker 入口，签名固定为 `func(int idx, Channel conns)`
+//   queue    —— 待处理连接队列长度（默认 workers*4）；满了直接回 503，**不让 accept 阻塞**
+//   maxConns —— 处理满 N 个连接就自动收工（0 = 不限；测试/一次性服务用）
+// 返回 {ok, requests（worker 处理总数）, accepted, dropped, err}
+export func serve_workers(Dict app, string host, int port, int workers, any entry,
+                          int queue = 0, int maxConns = 0): Dict {
+    var server = listen(host, port)
+    if not (server["ok"] as bool) { return server }
+    Socket srv = server["sock"] as Socket
+
+    workers = maths.maxi(workers, 1)
+    if queue < 1 { queue = workers * 4 }
+
+    var conns = threads.channel(queue)
+    Array[Thread] ts = []
+    for workers to i {
+        var t = threads.start(entry, i, conns)
+        if t == null { break }
+        ts.add(t)
+    }
+    if ts.len() == 0 {
+        srv.close()
+        return {ok: false, requests: 0, accepted: 0, dropped: 0,
+                err: "worker 线程一个都没起来（检查入口函数签名 func(int, Channel)）"}
+    }
+
+    var accepted = 0
+    var dropped = 0
+    app.set("running", true)
+    while app["running"] as bool {
+        if maxConns > 0 and accepted >= maxConns { break }
+        var ready = sockets.select([srv], 200)
+        if ready.len() == 0 { continue }
+        var c = srv.accept()
+        if c == null { continue }
+        // ★ 交出 fd 所有权：原 Socket 立刻失效（GC 之后不会重复 close）
+        int fd = c.detach()
+        if fd < 0 { continue }
+        if not conns.try_send(fd) {
+            // 队列满 = 已经过载：立刻回 503 关掉，避免主线程被 send 阻塞住 accept
+            Socket tmp = sockets.from_fd(fd)
+            if tmp != null {
+                _write_response(tmp, appmod.status(503, "503 Service Unavailable（连接队列已满）"), false, false)
+                tmp.close()
+            }
+            dropped++
+            continue
+        }
+        accepted++
+    }
+
+    // 收工：每个 worker 一个 -1（Channel 里可能还压着未处理的 fd，先让它们跑完）
+    for ts.len() to i { conns.send(-1) }
+    var handled = 0
+    for ts to t { handled = handled + _int(t.join()) }
+    return {ok: true, requests: handled, accepted: accepted, dropped: dropped, err: ""}
+}

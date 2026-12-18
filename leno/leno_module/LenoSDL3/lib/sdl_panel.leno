@@ -1,0 +1,198 @@
+// sdl_panel.leno — 面板容器控件（背景框 + 边框 + 裁剪，承载子控件）
+// 子控件使用「窗口绝对坐标」添加到面板：panel.add(win.addButton({x, y, ...}))
+// 面板只负责绘制背景/边框、把绘制裁剪到自身范围、并把事件转发给子控件。
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_core.leno" as core; use core.SDL_Rect
+import "sdl_widget.leno" as wgt; use wgt.(Widget, Tickable, HitTest, Visible)
+import "sdl_route.leno" as route    // ★ 2026-12-06：指针事件按命中投给子控件（不再广播）
+import "sdl_edit.leno" as edt; use edt.Edit
+import "sdl_layout.leno" as lay; use lay.HBox; use lay.VBox; use lay.AnchorBox
+import "sdl_table.leno" as tbl; use tbl.Table
+import "sdl_treeview.leno" as tvlib; use tvlib.TreeView
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+use theme.Color
+
+
+export struct Panel impl Widget, HitTest, Themeable, Tickable, Visible {
+    // ★ 2026-11-27：转发每帧推进给子控件（含 _layoutChild）
+    func tick(float dt): bool {
+        bool m = false
+        for children to c {
+            if c is Tickable => tk { if tk.tick(dt) { m = true } }
+        }
+        var lc = _layoutChild
+        if lc is Tickable => lk { if lk.tick(dt) { m = true } }
+        return m
+    }
+
+    float x = 0.0, y = 0.0, w = 200.0, h = 150.0
+    Array[Widget] children = []
+    pri route.KidCapture cap      // ★ 2026-12-06：指针捕获（按下时命中哪个子控件）
+    Widget? _layoutChild          // 自动布局子控件：每帧自动同步到 Panel 内部区域（减去 padding）
+    pri float layPad = 0.0          // _layoutChild 的内边距
+    pri Color bgColor = #2C2E36FF     // 背景色
+    pri Color bdrColor = #5A5F6EFF  // 边框色
+    pri float radius = 8.0
+    pri int brdA = 220           // 边框透明度
+    bool _drawBorder = true
+    bool _clip = true         // 是否裁剪子控件到面板范围
+    bool _loaded = false, enabled = true, visible = true
+    // ★ 2026-10-29 反哺：容器类原来没有 hover 状态 ⇒ 上层想知道"鼠标是否在面板上"
+    //   （点外面关闭浮层、hover 高亮整块）只能自己算坐标 ✗ 补成与 Button/Card 同名 ✓
+    pri bool hover = false
+    pri Ptr[u8] hwnd              // 绑定的窗口句柄，下发给需要它的子控件（如 Edit 的 IME）
+
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        bgColor = th.bgAlt
+        bdrColor = th.border
+        x    = opts.get("x", 0)
+        y    = opts.get("y", 0)
+        w    = opts.get("w", 200)
+        h    = opts.get("h", 150)
+        radius = opts.get("radius", 8.0)
+
+        // 颜色：opts 未传则保持默认值
+        if opts.get("bg_color") is Color => t { bgColor = t }
+        if opts.get("border_color") is Color => t { bdrColor = t }
+
+        brdA = opts.get("border_alpha", 220)
+        _drawBorder = opts.get("border", true)
+        _clip = opts.get("clip", true)
+        enabled = opts.get("enabled", true)
+        visible = opts.get("visible", true)
+        children = []   // 重置（二次 set 清空旧子控件）
+        _loaded = true
+    }
+
+    // ==================== 设置方法 ====================
+    func add(Widget c): Widget {
+        children.add(c)
+        if hwnd != null { pass_hwnd(c, hwnd) }
+        return c
+    }
+    // 绑定窗口句柄：记录自身，并向下分发给需要它的子控件（Edit / 布局容器 / 嵌套 Panel）
+    func _bind_window(Ptr[u8] hwnd) {
+        self.hwnd = hwnd      // 形参遮蔽字段 ⇒ 必须显式 self.
+        var lc = _layoutChild
+        if lc is Widget { pass_hwnd(lc, hwnd) }
+        for children to c { pass_hwnd(c, hwnd) }
+    }
+    // 把窗口句柄下发给子控件：委托给 sdl_layout 的统一函数，确保所有容器类型
+    // （含 ScrollView/Splitter/GroupBox/SpinBox/TabControl 等此前遗漏的类型）都能正确传递
+    pri func pass_hwnd(Widget c, Ptr[u8] hwnd) {
+        lay.passWindowHandle(c, hwnd)
+    }
+    func remove(Widget c) {
+        for children.len() to i { if children[i] == c { children.remove(i); return } }
+    }
+    func clear_children() { children = [] }
+
+    // 设置自动布局子控件：该控件会每帧自动同步位置/尺寸到 Panel 内部区域（减去 padding）。
+    // 典型用法：panel.setLayout(SDL3.createVBox({...}))，Panel 缩放时 VBox 自动跟随。
+    func setLayout(Widget c) { _layoutChild = c; layPad = 0.0 }
+    func setLayoutPadded(Widget c, float pad) { _layoutChild = c; layPad = pad }
+
+    // ★ 2026-11-17：颜色真变了才重绘（见 sdl_label.set_text 的注释 ✓）
+    func set_bg_color(Color color) {
+        if color == bgColor { return }
+        bgColor = color
+        core.markFrameRedraw()
+    }
+    func set_enabled(bool e) { enabled = e }
+    func set_visible(bool v) { visible = v }
+    func is_visible(): bool { return visible }
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    func get_w(): float { return w }
+    func get_h(): float { return h }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { w = sw; h = sh }
+
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + w and my >= y and my <= y + h
+    }
+    func is_hover(): bool { return hover }
+
+    // 转发事件给所有子控件（子控件各自处理命中）
+    func process(Event ev) {
+        if not _loaded or not enabled or not visible { return }
+        // hover 状态：上层靠它判断"点在面板外就该关闭"（浮层点空白处收起之类 ✓）
+        if ev.isMouseMotion() or ev.isMouseButtonDown() or ev.isMouseButtonUp() {
+            var[float, float](hmx, hmy) = ev.mousePos()
+            hover = contains(hmx, hmy)
+        }
+        // 先同步布局子控件位置（事件处理前，确保 hit-test 正确）
+        syncLayoutChild()
+        // ★ 2026-12-06：命中路由 + 指针捕获（按下即捕获；拖出控件/容器也收得到移动与松开）
+        var lc = _layoutChild
+        route.fan_cap(lc, children, ev, cap)
+    }
+
+    // 同步 _layoutChild 到 Panel 内部区域
+    pri func syncLayoutChild() {
+        var lc = _layoutChild
+        if lc is Widget {
+            lc.set_pos(x + layPad, y + layPad)
+            lc.set_size(w - 2.0 * layPad, h - 2.0 * layPad)
+        }
+    }
+
+    // ==================== 渲染 ====================
+    func render(Renderer r) {
+        if not _loaded or not enabled or not visible { return }
+
+        r.setColor(bgColor)
+        r.fillRoundedRect(x, y, w, h, radius)
+
+        // ⚠ 只有真要裁剪时才分配 rect：面板**每帧**都会 render ⇒ 无条件 malloc/free 是纯浪费 ✗
+        //   （`clip:false` 的面板尤其不该付这笔钱；裁剪栈里每次 push 还可能再分配一个交集 rect ✓）
+        SDL_Rect? cr = null
+        if _clip {
+            var c2 = SDL_Rect.malloc()
+            c2.x = _int(x); c2.y = _int(y)
+            c2.w = _int(w) + 1; c2.h = _int(h) + 1   // +1 防止浮点坐标截断丢失亚像素，避免子控件边缘闪烁
+            r.pushClipRect(c2.to_ptr())
+            cr = c2
+        }
+
+        // 同步并渲染布局子控件
+        syncLayoutChild()
+        var lc = _layoutChild
+        lc?.render(r)
+
+        for children to c { c.render(r) }
+
+        if _clip {
+            r.popClipRect()
+            cr?.free()
+        }
+
+        if _drawBorder {
+            r.setColor(theme.withAlpha(bdrColor, brdA))
+            r.drawRoundedRect(x, y, w, h, radius)
+        }
+    }
+
+    func dispose() {
+        var lc = _layoutChild
+        lc?.dispose()
+        for children to c { c.dispose() }
+    }
+
+// ==================== 运行时主题切换 ====================
+func applyTheme(Theme t) {
+bgColor = t.bgAlt
+bdrColor = t.border
+}
+}
+
+// 工厂
+export func createPanel(Dict opts): Panel {
+    Panel p = new Panel(); p.set(opts); return p
+}
+
+

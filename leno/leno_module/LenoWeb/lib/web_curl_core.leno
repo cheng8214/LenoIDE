@@ -1,0 +1,660 @@
+// web_curl_core.leno — LenoWeb libcurl 核心绑定（clib/常量/DLL）
+// 封装 libcurl C API，提供 HTTP 请求、回调等功能
+import ffi
+import dirs
+import files
+
+// ==================== clib curl ====================
+// libcurl C API 函数声明
+// 注意：curl_easy_setopt 是变参函数，不支持在 clib 中声明
+//       改用 ffi.call_int / ffi.call_ptr 等运行时调用
+//       其他非变参函数可以用 clib 声明
+clib curl {
+    // ==================== Easy 接口 ====================
+    Ptr[u8] curl_easy_init()
+    void    curl_easy_cleanup(Ptr[u8] handle)
+    void    curl_easy_reset(Ptr[u8] handle)
+    str8    curl_easy_escape(Ptr[u8] handle, str8 url, i32 length)
+    str8    curl_easy_unescape(Ptr[u8] handle, str8 url, i32 length, Ptr[i32] out_length)
+    void    curl_free(Ptr[u8] p)
+
+    // ==================== SList 接口 ====================
+    Ptr[u8] curl_slist_append(Ptr[u8] list, str8 str)
+    void    curl_slist_free_all(Ptr[u8] list)
+
+    // ==================== 全局初始化 ====================
+    i32 curl_global_init(i32 flags)
+    void curl_global_cleanup()
+
+    // ==================== Multi 接口（并发多路复用） ====================
+    // 一个线程上让 N 个请求同时飞行 —— 爬虫吞吐的主要来源。
+    // ⚠ multi 句柄**不是线程安全的**：一次批抓一个句柄，别跨线程共用。
+    Ptr[u8] curl_multi_init()
+    i32     curl_multi_add_handle(Ptr[u8] multi, Ptr[u8] easy)
+    i32     curl_multi_remove_handle(Ptr[u8] multi, Ptr[u8] easy)
+    i32     curl_multi_perform(Ptr[u8] multi, Ptr[i32] running)
+    Ptr[u8] curl_multi_info_read(Ptr[u8] multi, Ptr[i32] msgs_left)
+    i32     curl_multi_wait(Ptr[u8] multi, Ptr[u8] extra_fds, i32 extra_nfds, i32 timeout_ms, Ptr[i32] numfds)
+    i32     curl_multi_cleanup(Ptr[u8] multi)
+    str8    curl_multi_strerror(i32 errcode)
+
+    // ==================== 版本信息 ====================
+    str8 curl_version()
+    str8 curl_version_info(i32 type)  // 简化声明，返回 const curl_version_info_data*
+
+    // ==================== 错误信息 ====================
+    str8 curl_easy_strerror(i32 errcode)
+}
+
+// ==================== 枚举常量 ====================
+
+// CURLcode — libcurl 结果码
+export enum Code {
+    OK                  = 0       // 无错误
+    UNSUPPORTED_PROTOCOL = 1      // 不支持的协议
+    FAILED_INIT         = 2       // 初始化失败
+    URL_MALFORMAT       = 3       // URL 格式错误
+    COULDNT_RESOLVE_PROXY = 5      // 无法解析代理
+    COULDNT_RESOLVE_HOST = 6      // 无法解析主机
+    COULDNT_CONNECT     = 7       // 无法连接
+    WEIRD_SERVER_REPLY   = 8       // 服务器返回异常
+    REMOTE_ACCESS_DENIED = 9       // 远程访问被拒绝
+    FTP_ACCESS_DENIED   = 10      // FTP 访问被拒绝
+    PARTIAL_FILE        = 18      // 文件传输不完整
+    QUOTE_ERROR         = 21      // 引用命令错误
+    HTTP_RETURNED_ERROR = 22      // HTTP 返回错误
+    WRITE_ERROR         = 23      // 写入错误
+    UPLOAD_FAILED       = 25      // 上传失败
+    READ_ERROR          = 26      // 读取错误
+    OUT_OF_MEMORY       = 27      // 内存不足
+    OPERATION_TIMEDOUT  = 28      // 操作超时
+    HTTP_POST_ERROR     = 34      // HTTP POST 错误
+    SSL_CONNECT_ERROR   = 35      // SSL 连接错误
+    BAD_DOWNLOAD_RESUME = 36      // 无法恢复下载
+    FILE_COULDNT_READ_FILE = 37   // 无法读取文件
+    FUNCTION_NOT_FOUND  = 41      // 函数未找到
+    ABORTED_BY_CALLBACK = 42      // 被回调中止
+    TOO_MANY_REDIRECTS  = 47      // 重定向过多
+    SSL_PEER_CERTIFICATE = 51     // SSL 证书问题
+    SSL_ENGINE_NOTFOUND  = 54     // SSL 引擎未找到
+    SSL_CACERT          = 60      // CA 证书问题
+    SSL_CACERT_BADFILE   = 66     // CA 证书文件损坏
+    SSL_CERTPROBLEM     = 58      // 证书问题
+    SSL_CIPHER          = 59      // SSL 密码问题
+    SSL_CONNECT_FAILED  = 64      // SSL 连接失败
+    SEND_ERROR          = 55      // 发送错误
+    RECV_ERROR          = 56      // 接收错误
+}
+
+// CURLoption — curl_easy_setopt 选项
+// 数值来自 curl.h: CURLOPTTYPE_LONG=0, CURLOPTTYPE_OBJECTPOINT=10000,
+// CURLOPTTYPE_FUNCTIONPOINT=20000, CURLOPTTYPE_OFF_T=30000
+// CURLOPTTYPE_STRINGPOINT/CURLOPTTYPE_SLISTPOINT/CURLOPTTYPE_CBPOINT 均等于 OBJECTPOINT(10000)
+// CURLOPTTYPE_VALUES 等于 LONG(0)
+export enum Opt {
+    // 整数选项（CURLOPTTYPE_LONG = 0）
+    VERBOSE             = 41      // CURLOPTTYPE_LONG + 41
+    HEADER              = 42      // CURLOPTTYPE_LONG + 42
+    NOPROGRESS          = 43      // CURLOPTTYPE_LONG + 43
+    NOBODY              = 44      // CURLOPTTYPE_LONG + 44
+    FAILONERROR         = 45      // CURLOPTTYPE_LONG + 45
+    FOLLOWLOCATION      = 52      // CURLOPTTYPE_LONG + 52
+    MAXREDIRS           = 68      // CURLOPTTYPE_LONG + 68
+    POST                = 47      // CURLOPTTYPE_LONG + 47
+    HTTPGET             = 80      // CURLOPTTYPE_LONG + 80
+    TIMEOUT             = 13      // CURLOPTTYPE_LONG + 13, 超时（秒）
+    TIMEOUT_MS          = 155     // CURLOPTTYPE_LONG + 155, 超时（毫秒）
+    LOW_SPEED_LIMIT     = 19      // CURLOPTTYPE_LONG + 19, 低速判定：平均速度下限（字节/秒），0=关闭
+    LOW_SPEED_TIME      = 20      // CURLOPTTYPE_LONG + 20, 低于下限持续这么多秒 ⇒ 判定断流
+    CONNECTTIMEOUT      = 78      // CURLOPTTYPE_LONG + 78, 连接超时（秒）
+    CONNECTTIMEOUT_MS   = 156     // CURLOPTTYPE_LONG + 156, 连接超时（毫秒）
+    SSL_VERIFYPEER      = 64      // CURLOPTTYPE_LONG + 64
+    SSL_VERIFYHOST      = 81      // CURLOPTTYPE_LONG + 81
+    SSLVERSION          = 32      // CURLOPTTYPE_VALUES(LONG) + 32
+    HTTP_VERSION        = 84      // CURLOPTTYPE_VALUES(LONG) + 84
+    PROXYTYPE           = 101     // CURLOPTTYPE_VALUES(LONG) + 101（修正：原 10101 错误）
+    UPLOAD              = 46      // CURLOPTTYPE_LONG + 46
+    POSTFIELDSIZE       = 60      // CURLOPTTYPE_LONG + 60
+    // ★ 2026-11-13：64 位长度版（CURLOPTTYPE_OFF_T + 20）。libcurl 官方建议大 body 用它 ——
+    //   实测同一份 2MB POST：只设 POSTFIELDSIZE 时 11.7 秒（174 KB/s），
+    //   换成 LARGE 后 0.25 秒 ⇒ 32 位 `long` 版本在 Win64 上会让发送退化成小块慢发 ✗
+    POSTFIELDSIZE_LARGE = 30020   // CURLOPTTYPE_OFF_T + 20
+    // ★ 2026-11-13：禁用 Nagle。**curl.exe 默认就开**，而 WebNet 一直没设 ⇒
+    //   大 body（POSTFIELDS 几 MB）在 Windows 上被 Nagle + 延迟 ACK 拖成龟速
+    //   （实测 2MB POST：WebNet 16.5s / curl.exe 289ms，差 50 倍 ✗）
+    TCP_NODELAY         = 121     // CURLOPTTYPE_LONG + 121
+    // ★ 2026-11-13：上传总长度（配合 READFUNCTION 让 libcurl 自己来取数据）
+    //   `POSTFIELDS` 那条路在这个 8.21.0 构建上传 2MB 要 11.8 秒（174KB/s）；
+    //   大 body 改走 UPLOAD + READFUNCTION + INFILESIZE（见 web_net 的 POST 分支）
+    INFILESIZE          = 14      // CURLOPTTYPE_LONG + 14
+    // 断点续传起始偏移：设了它 libcurl 会发 `Range: bytes=N-`，并要求服务端回 206；
+    // 服务端不支持时以 CURLE_RANGE_ERROR(33) 失败 —— 由调用方回退整体重下。
+    RESUME_FROM         = 21      // CURLOPTTYPE_LONG   + 21（32 位，已弃用）
+    RESUME_FROM_LARGE   = 30021   // CURLOPTTYPE_OFF_T  + 21（64 位，断点续传用这个）
+
+    // 字符串/对象选项（CURLOPTTYPE_OBJECTPOINT = 10000）
+    WRITEDATA           = 10001   // CURLOPTTYPE_CBPOINT    + 1, 写回调的用户数据
+    READDATA            = 10009   // CURLOPTTYPE_CBPOINT    + 9, 读回调的用户数据
+    ERRORBUFFER         = 10010   // CURLOPTTYPE_OBJECTPOINT + 10
+    POSTFIELDS          = 10015   // CURLOPTTYPE_OBJECTPOINT + 15, POST 字段（string）
+    REFERER             = 10016   // CURLOPTTYPE_STRINGPOINT + 16
+    USERAGENT           = 10018   // CURLOPTTYPE_STRINGPOINT + 18
+    COOKIE              = 10022   // CURLOPTTYPE_STRINGPOINT + 22
+    HTTPHEADER          = 10023   // CURLOPTTYPE_SLISTPOINT + 23, HTTP header（slist）（修正：原 10026 错误）
+    HTTPPOST            = 10024   // CURLOPTTYPE_OBJECTPOINT + 24（已弃用，建议用 MIME）
+    COOKIEFILE          = 10031   // CURLOPTTYPE_STRINGPOINT + 31
+    CUSTOMREQUEST       = 10036   // CURLOPTTYPE_STRINGPOINT + 36, 自定义请求方法
+    CAINFO              = 10065   // CURLOPTTYPE_STRINGPOINT + 65, CA 证书路径
+    COOKIEJAR           = 10082   // CURLOPTTYPE_STRINGPOINT + 82
+    CAPATH              = 10097   // CURLOPTTYPE_STRINGPOINT + 97, CA 证书目录
+    // ⚠ 只列**规范名**：libcurl 里 `CURLOPT_ENCODING` 就是 `CURLOPT_ACCEPT_ENCODING` 的
+    //   `#define` 别名（同一个 10102）⇒ 再列一条 ENCODING 会被编译器判「enum 值重复」✗
+    //   （2026-11-15：删掉那条别名，全仓只有这里用规范名，行为不变 ✓）
+    ACCEPT_ENCODING     = 10102   // CURLOPTTYPE_STRINGPOINT + 102
+    USERNAME            = 10173   // CURLOPTTYPE_STRINGPOINT + 173
+    PASSWORD            = 10174   // CURLOPTTYPE_STRINGPOINT + 174
+
+    // 字符串选项（CURLOPTTYPE_STRINGPOINT = 10000）
+    URL                 = 10002   // CURLOPTTYPE_STRINGPOINT + 2, 请求 URL
+    PROXY               = 10004   // CURLOPTTYPE_STRINGPOINT + 4, 代理地址
+    USERPWD             = 10005   // CURLOPTTYPE_STRINGPOINT + 5, 用户名:密码
+    PROXYUSERPWD        = 10006   // CURLOPTTYPE_STRINGPOINT + 6, 代理用户名:密码
+    RANGE               = 10007   // CURLOPTTYPE_STRINGPOINT + 7, 范围请求
+    MIMEPOST            = 10269   // CURLOPTTYPE_OBJECTPOINT + 269, multipart/form-data（curl_mime_* 句柄）
+    // ---- TLS 指纹相关（反爬基础；curl.h 顺序号见注释）----
+    // ⚠ 这几个选项**并非所有 libcurl 构建都支持**（取决于 TLS 后端/版本）。
+    //   本包不假设它们可用：`HttpClient.setCipherList / setEcCurves / setTls13Ciphers`
+    //   都把 setopt 的返回码如实返回（false = 当前 DLL 不支持，不会静默）。
+    SSL_CIPHER_LIST     = 10083   // CURLOPTTYPE_STRINGPOINT + 83, TLS 密码套件列表
+    TLS13_CIPHERS       = 10276   // CURLOPTTYPE_STRINGPOINT + 276, TLS1.3 套件（curl 7.61+）
+    SSL_EC_CURVES       = 10198   // CURLOPTTYPE_STRINGPOINT + 198, 椭圆曲线列表（curl 7.73+）
+
+    // 函数指针选项（CURLOPTTYPE_FUNCTIONPOINT = 20000）
+    WRITEFUNCTION       = 20011   // CURLOPTTYPE_FUNCTIONPOINT + 11, 写回调函数
+    READFUNCTION        = 20012   // CURLOPTTYPE_FUNCTIONPOINT + 12, 读回调函数
+    HEADERFUNCTION      = 20079   // CURLOPTTYPE_FUNCTIONPOINT + 79, header 回调函数（修正：原 20029 错误）
+    PROGRESSFUNCTION    = 20056   // CURLOPTTYPE_FUNCTIONPOINT + 56, 进度回调函数（修正：原 20057 错误）
+
+    // 回调数据指针选项（CURLOPTTYPE_CBPOINT = 10000）
+    HEADERDATA          = 10029   // CURLOPTTYPE_CBPOINT + 29, header 回调的用户数据
+    PROGRESSDATA        = 10057   // CURLOPTTYPE_CBPOINT + 57, 进度回调的用户数据
+}
+
+// CURLINFO — curl_easy_getinfo 信息码
+// 数值来自 curl.h: CURLINFO_STRING=0x100000 CURLINFO_LONG=0x200000 CURLINFO_DOUBLE=0x300000
+// CURLINFO_SLIST/PTR=0x400000 CURLINFO_OFF_T=0x600000
+// 每个 enum 值 = TYPE + 序号（编译器不支持 enum 表达式，此处使用计算后的十六进制）
+export enum Info {
+    EFFECTIVE_URL       = 0x100001  // CURLINFO_STRING + 1, 最终 URL
+    // ⚠ 同理只留规范名：`CURLINFO_HTTP_CODE` 是 `CURLINFO_RESPONSE_CODE` 的别名（都是 0x200002）
+    //   2026-11-15 删掉重复的 HTTP_CODE 那一条（代码里一律用 RESPONSE_CODE ✓）
+    RESPONSE_CODE       = 0x200002  // CURLINFO_LONG   + 2, HTTP 响应码
+    TOTAL_TIME          = 0x300003  // CURLINFO_DOUBLE + 3, 总耗时
+    NAMELOOKUP_TIME     = 0x300004  // CURLINFO_DOUBLE + 4, DNS 解析时间
+    CONNECT_TIME        = 0x300005  // CURLINFO_DOUBLE + 5, 连接时间
+    PRETRANSFER_TIME    = 0x300006  // CURLINFO_DOUBLE + 6, 预传输时间
+    SIZE_DOWNLOAD       = 0x300008  // CURLINFO_DOUBLE + 8, 下载数据大小（已弃用，建议用 SIZE_DOWNLOAD_T）
+    SIZE_DOWNLOAD_T     = 0x600008  // CURLINFO_OFF_T  + 8, 下载数据大小
+    SIZE_UPLOAD         = 0x300007  // CURLINFO_DOUBLE + 7, 上传数据大小（已弃用，建议用 SIZE_UPLOAD_T）
+    SIZE_UPLOAD_T       = 0x600007  // CURLINFO_OFF_T  + 7, 上传数据大小
+    SPEED_DOWNLOAD      = 0x300009  // CURLINFO_DOUBLE + 9, 下载速度（已弃用）
+    SPEED_DOWNLOAD_T    = 0x600009  // CURLINFO_OFF_T  + 9, 下载速度
+    SPEED_UPLOAD        = 0x30000A  // CURLINFO_DOUBLE + 10, 上传速度（已弃用）
+    SPEED_UPLOAD_T      = 0x60000A  // CURLINFO_OFF_T  + 10, 上传速度
+    HEADER_SIZE         = 0x20000B  // CURLINFO_LONG   + 11, header 大小
+    REQUEST_SIZE        = 0x20000C  // CURLINFO_LONG   + 12, 请求大小
+    SSL_VERIFYRESULT    = 0x20000D  // CURLINFO_LONG   + 13, SSL 验证结果
+    FILETIME            = 0x20000E  // CURLINFO_LONG   + 14, 文件时间
+    FILETIME_T          = 0x60000E  // CURLINFO_OFF_T  + 14, 文件时间
+    CONTENT_LENGTH_DOWNLOAD = 0x30000F  // CURLINFO_DOUBLE + 15
+    CONTENT_LENGTH_DOWNLOAD_T = 0x60000F  // CURLINFO_OFF_T + 15
+    CONTENT_LENGTH_UPLOAD   = 0x300010  // CURLINFO_DOUBLE + 16
+    CONTENT_LENGTH_UPLOAD_T   = 0x600010  // CURLINFO_OFF_T  + 16
+    STARTTRANSFER_TIME  = 0x300011  // CURLINFO_DOUBLE + 17, 开始传输时间
+    CONTENT_TYPE        = 0x100012  // CURLINFO_STRING + 18, 内容类型
+    REDIRECT_TIME       = 0x300013  // CURLINFO_DOUBLE + 19, 重定向时间
+    REDIRECT_COUNT      = 0x200014  // CURLINFO_LONG   + 20, 重定向次数
+    PRIVATE             = 0x100015  // CURLINFO_STRING + 21, 私有数据
+    HTTP_CONNECTCODE    = 0x200016  // CURLINFO_LONG   + 22, HTTP 连接码
+    HTTPAUTH_AVAIL      = 0x200017  // CURLINFO_LONG   + 23, 可用认证方式
+    PROXYAUTH_AVAIL     = 0x200018  // CURLINFO_LONG   + 24, 代理认证方式
+    OS_ERRNO            = 0x200019  // CURLINFO_LONG   + 25, 系统错误码
+    NUM_CONNECTS        = 0x20001A  // CURLINFO_LONG   + 26, 连接数
+    SSL_ENGINES         = 0x40001B  // CURLINFO_SLIST  + 27, SSL 引擎列表
+    COOKIELIST          = 0x40001C  // CURLINFO_SLIST  + 28, Cookie 列表
+    FTP_ENTRY_PATH      = 0x10001E  // CURLINFO_STRING + 30, FTP 入口路径
+    REDIRECT_URL        = 0x10001F  // CURLINFO_STRING + 31, 重定向 URL
+    PRIMARY_IP          = 0x100020  // CURLINFO_STRING + 32, 主 IP 地址
+    APPCONNECT_TIME     = 0x300021  // CURLINFO_DOUBLE + 33, SSL 连接时间
+    CONDITION_UNMET     = 0x200023  // CURLINFO_LONG   + 35, 条件未满足
+    PRIMARY_PORT        = 0x200028  // CURLINFO_LONG   + 40, 主端口
+    LOCAL_IP            = 0x100029  // CURLINFO_STRING + 41, 本地 IP
+    LOCAL_PORT          = 0x20002A  // CURLINFO_LONG   + 42, 本地端口
+}
+
+// CURL_GLOBAL — 全局初始化标志
+export enum Global {
+    NOTHING  = 0
+    SSL      = 1
+    WIN32    = 2
+    ALL      = 3       // SSL + WIN32
+}
+
+// CURL_HTTP_VERSION — HTTP 版本
+export enum HttpVersion {
+    NONE            = 0  // 不指定
+    HTTP_1_0        = 1  // HTTP/1.0
+    HTTP_1_1        = 2  // HTTP/1.1
+    HTTP_2_0        = 3  // HTTP/2
+    HTTP_2TLS        = 4  // HTTP/2 over TLS
+    HTTP_2_PRIOR_KNOWLEDGE = 5  // HTTP/2 直接
+}
+
+// CURL_SSL_VERSION — SSL 版本
+export enum SslVersion {
+    DEFAULT         = 0   // 默认
+    TLSv1           = 1   // TLS 1.0
+    SSLv2           = 2   // SSL 2.0
+    SSLv3           = 3   // SSL 3.0
+    TLSv1_0         = 4   // TLS 1.0
+    TLSv1_1         = 5   // TLS 1.1
+    TLSv1_2         = 6   // TLS 1.2
+    TLSv1_3         = 7   // TLS 1.3
+    MAX             = 9   // 最大
+}
+
+// ==================== DLL 加载 ====================
+
+// 加载 libcurl 动态库（全局缓存，避免重复加载）
+//
+// ★ 2026-11-19 起库文件**按平台分目录**存放（原来是 lib/ 下平铺，与其他模块统一）：
+//   · lib/win/libcurl-x64.dll       Windows（curl 8.21.0）
+//   · lib/linux/libcurl.so          Linux（与上面同版本；TLS 后端用源码静态链入的
+//                                   mbedTLS 3.5.2，只依赖系统通用库 z/c/dl/rt/pthread/m）
+//   · lib/android/<abi>/libcurl.so  本包暂无产物（见 leno.toml 的说明）
+//
+// 为什么传**平台相对路径**而不是裸名：库现在在 lib/ 的子目录里，裸名只会命中
+//   「模块目录/<名>」这一层，拼不到子目录 ✗
+//   ffi.load 的 2a-2 / 2c 两步会把相对路径接到**模块目录**后面 ⇒ 子目录能命中 ✓
+//   （见 src/module/ffi/ffi.c 的 ffi_load_func）
+//
+// 兜底顺序：平台子目录 → 裸名（打包后库被复制到 exe 同目录）→ 系统 soname
+//   `libcurl.so.4`（发行版普遍自带，不需要 -dev 包）。
+// 原实现 POSIX 侧找的是 `libcurl-x64.so`，本仓库并没有这个文件 ⇒ 加载必失败 ✗
+// ★ 2026-12-07：改为 **thread_local**（每线程一份）。
+//   本文件是懒加载：首次 HTTP 往往发生在搜索/下载的子线程里 ⇒ 把 cstruct 句柄写进
+//   全线程共享的模块槽，线程退出后槽里就是悬空指针（VM 现在会拒绝这类跨堆写入）。
+//   每个线程各自 `ffi.load` 一份；libcurl 句柄按引用计数存活，互不干扰 ✓
+thread_local curl g_lib = null
+
+// `_arch()` 给的是 arm64 / x64，而 Android 的 ABI 目录叫 arm64-v8a / x86_64 ⇒ 必须显式转换。
+func abi_dir(): string {
+    var a = _arch()
+    if a == "arm64" { return "arm64-v8a" }
+    if a == "x64"   { return "x86_64" }
+    if a == "arm"   { return "armeabi-v7a" }
+    return "x86"
+}
+
+// ==================== TLS 证书：Android 上要自己拼 ====================
+// 桌面（Windows/macOS/发行版）的 libcurl 都编了**默认 CA 路径**，不设 CAINFO 也能验证证书。
+// 我们这份 Android 的 libcurl 是裸编的（没有 `--with-ca-bundle`），
+// 而 Android 也**没有**给 app 用的系统 CA 文件（BoringSSL 走 Java KeyStore，
+// native 侧拿不到）⇒ 不设 CAINFO 的话，任何 https 请求都会挂在
+// CURLE_PEER_FAILED_VERIFICATION(60)。
+//
+// 办法：系统证书目录 `/system/etc/security/cacerts/` 里每个文件**就是一张 PEM**
+// （文件名是证书 subject 的 hash，0644 可读）⇒ 首次用到时把它们拼成一个 bundle
+// 落到临时目录，之后复用。这样证书跟着系统更新走，不用随包塞一份会过期的 cacert.pem。
+//
+// 只在 android 上做：桌面维持原行为（走 libcurl 自己的默认路径），避免节外生枝。
+// 读一个文件，失败返回 def —— 系统证书目录里个别条目可能读不了，
+// 那种情况**只跳过那一条**，不能让整张 bundle 变空。
+// （写成小函数而不是就地 try/catch：空 catch 会被编译器判为"静默吞异常"✗）
+func _readOr(string p, string def): string {
+    try { return files.read(p) } catch e { return def }
+}
+
+func _sizeOr(string p, int def): int {
+    try { return files.size(p) } catch e { return def }
+}
+
+// ★ 2026-12-07：CA bundle 的缓存同样改成 thread_local（与 g_lib 同理由：
+//   首次 caBundle() 可能在 HTTP 工作线程里执行，字符串不能写进共享模块槽）
+thread_local string g_caPath = ""
+thread_local bool g_caTried = false
+
+export func caBundle(): string {
+    if g_caTried { return g_caPath }
+    g_caTried = true
+    if _os() != "android" { return "" }
+
+    var srcDir = "/system/etc/security/cacerts"
+    Array[string] names = []
+    try { names = dirs.listdir(srcDir) } catch e { return "" }
+    if names.len() == 0 { return "" }
+
+    var outPath = dirs.join(_tmpdir(), "leno_ca_bundle.pem")
+    // 已有且像样（>1KB）就直接复用：每次启动重拼一遍纯浪费
+    if files.exists(outPath) and _sizeOr(outPath, 0) > 1024 {
+        g_caPath = outPath
+        return g_caPath
+    }
+
+    var buf = ""
+    for names to n {
+        buf = buf + _readOr(dirs.join(srcDir, n), "") + "\n"
+    }
+    if buf.byte_len() == 0 { return "" }
+
+    try { files.write(outPath, buf) } catch e { return "" }
+    g_caPath = outPath
+    return g_caPath
+}
+
+// ⚠ 这里是**懒加载**，全局在多线程间共享（见 web_net.leno 顶部注释）⇒ 首次并发调用时
+//   会有两个线程同时写 g_lib 的窗口。实测结论：**这一处是安全的，不必改造**——
+//   ffi.load 的库对象虽会被 GC 回收（gc.c:1680 ⇒ ffi_library_free_resources ⇒ FreeLibrary），
+//   但 handle 是**引用计数**的：N 个线程各加载一次、输家的 N-1 个对象被回收，
+//   赢家（被 g_lib 引用、GC 可达）仍持有 1 次引用 ⇒ 库不会被真正卸载。
+//   （试过改成"模块级急切加载"，但 `func f(): curl` 的返回值被判定为 struct 而非 clib，
+//     赋值给 clib 变量编译不过 ⇒ 保持懒加载。）
+export func lib(): curl {
+    if g_lib == null {
+        switch _os() {
+            case "windows" {
+                try { g_lib = ffi.load("win/libcurl-x64.dll") }
+                catch e { g_lib = ffi.load("libcurl-x64.dll") }
+            }
+            case "android" {
+                try { g_lib = ffi.load("android/" + abi_dir() + "/libcurl.so") }
+                catch e1 {
+                    try { g_lib = ffi.load("libcurl.so") }
+                    catch e2 { g_lib = ffi.load("libcurl.so.4") }
+                }
+            }
+            default {
+                try { g_lib = ffi.load("linux/libcurl.so") }
+                catch e1 {
+                    try { g_lib = ffi.load("libcurl.so") }
+                    catch e2 { g_lib = ffi.load("libcurl.so.4") }
+                }
+            }
+        }
+    }
+    return g_lib
+}
+
+// ==================== 核心函数封装 ====================
+
+// 全局初始化 libcurl（在多线程使用前必须调用）
+export func globalInit(int flags = 3): int {
+    curl l = lib()
+    if l == null { return Code.FAILED_INIT }
+    return l.curl_global_init(flags)
+}
+
+// 全局清理 libcurl
+export func globalCleanup() {
+    curl l = lib()
+    if l == null { return }
+    l.curl_global_cleanup()
+}
+
+// 获取 libcurl 版本号
+export func version(): string {
+    curl l = lib()
+    if l == null { return "libcurl not loaded" }
+    return l.curl_version()
+}
+
+// 初始化一个 easy handle
+export func easyInit(): Ptr[u8] {
+    curl l = lib()
+    if l == null { return null }
+    return l.curl_easy_init()
+}
+
+// 清理 easy handle
+export func easyCleanup(Ptr[u8] handle) {
+    curl l = lib()
+    if l == null { return }
+    l.curl_easy_cleanup(handle)
+}
+
+// 重置 easy handle 的所有选项
+export func easyReset(Ptr[u8] handle) {
+    curl l = lib()
+    if l == null { return }
+    l.curl_easy_reset(handle)
+}
+
+// 获取错误描述
+export func easyStrerror(int errcode): string {
+    curl l = lib()
+    if l == null { return "libcurl not loaded" }
+    return l.curl_easy_strerror(errcode)
+}
+
+// URL 编码
+// 使用 ffi.call_ptr 获取返回的 char* 指针，再读取字符串
+export func escape(Ptr[u8] handle, string url): string {
+    curl l = lib()
+    if l == null { return url }
+    // 注意：curl_easy_escape 的 length 参数，0 表示自动 strlen（不是 -1）
+    Ptr ptr = ffi.call_ptr(l, "curl_easy_escape", handle, url, 0)
+    if ptr == null { return url }
+    string result = ffi.read_string(ptr, 0)
+    ffi.call_void(l, "curl_free", ptr)
+    return result
+}
+
+// URL 解码
+// 使用 ffi.call_ptr 获取返回的 char* 指针，再读取字符串
+export func unescape(Ptr[u8] handle, string url): string {
+    curl l = lib()
+    if l == null { return url }
+    Ptr[u8] outLenBuf = ffi.malloc(4)
+    Ptr ptr = ffi.call_ptr(l, "curl_easy_unescape", handle, url, 0, outLenBuf)
+    ffi.free(outLenBuf)
+    if ptr == null { return url }
+    string result = ffi.read_string(ptr, 0)
+    ffi.call_void(l, "curl_free", ptr)
+    return result
+}
+
+// ==================== setopt 封装 ====================
+// 注意：curl_easy_setopt 是变参函数，不能用 clib 声明
+// 改用 ffi.call_int 运行时调用
+
+// 设置整数选项
+export func setopt_int(Ptr[u8] handle, int option, int value): int {
+    return ffi.call_int(lib(), "curl_easy_setopt", handle, option, value)
+}
+
+// 设置字符串选项
+export func setopt_str(Ptr[u8] handle, int option, string value): int {
+    return ffi.call_int(lib(), "curl_easy_setopt", handle, option, value)
+}
+
+// 设置指针选项（如回调函数、slist 等）
+export func setopt_ptr(Ptr[u8] handle, int option, any value): int {
+    return ffi.call_int(lib(), "curl_easy_setopt", handle, option, value)
+}
+
+// 设置浮点选项（如超时等，libcurl 会将 double 转为 long）
+export func setopt_double(Ptr[u8] handle, int option, float value): int {
+    return ffi.call_int(lib(), "curl_easy_setopt", handle, option, value)
+}
+
+// ==================== getinfo 封装 ====================
+
+// 获取整数信息
+export func getinfo_int(Ptr[u8] handle, int option): int {
+    Ptr[u8] buf = ffi.malloc(8)
+    // ⚠ 返回码**有意不检查**（curl 失败时下面的 read 读到的就是未初始化的值 ✓）——
+    //   改名 `_rc` 是按编译器"未使用变量"的建议显式声明这个意图 ✓
+    //   （2026-10-10：这条警告是新加的未使用变量检查报出来的 ✓ 真正的修法是给调用方
+    //    加错误处理 ✓ 那是行为变更 ⇒ 留待单独评估 ✓）
+    int _rc = ffi.call_int(lib(), "curl_easy_getinfo", handle, option, buf)
+    int val = ffi.read_int64(buf, 0)
+    ffi.free(buf)
+    return val
+}
+
+// 获取字符串信息
+export func getinfo_str(Ptr[u8] handle, int option): string {
+    Ptr[u8] buf = ffi.malloc(8)
+    // ⚠ 返回码**有意不检查**（curl 失败时下面的 read 读到的就是未初始化的值 ✓）——
+    //   改名 `_rc` 是按编译器"未使用变量"的建议显式声明这个意图 ✓
+    //   （2026-10-10：这条警告是新加的未使用变量检查报出来的 ✓ 真正的修法是给调用方
+    //    加错误处理 ✓ 那是行为变更 ⇒ 留待单独评估 ✓）
+    int _rc = ffi.call_int(lib(), "curl_easy_getinfo", handle, option, buf)
+    Ptr[u8] ptr = ffi.read_ptr(buf, 0)
+    string s = ""
+    if ptr != null { s = ffi.read_string(ptr, 0) }
+    ffi.free(buf)
+    return s
+}
+
+// 获取浮点信息
+export func getinfo_double(Ptr[u8] handle, int option): float {
+    Ptr[u8] buf = ffi.malloc(8)
+    // ⚠ 返回码**有意不检查**（curl 失败时下面的 read 读到的就是未初始化的值 ✓）——
+    //   改名 `_rc` 是按编译器"未使用变量"的建议显式声明这个意图 ✓
+    //   （2026-10-10：这条警告是新加的未使用变量检查报出来的 ✓ 真正的修法是给调用方
+    //    加错误处理 ✓ 那是行为变更 ⇒ 留待单独评估 ✓）
+    int _rc = ffi.call_int(lib(), "curl_easy_getinfo", handle, option, buf)
+    float val = ffi.read_double(buf, 0)
+    ffi.free(buf)
+    return val
+}
+
+// ==================== perform 封装 ====================
+
+// 执行 HTTP 请求
+//   ★ 2026-10-25：**空句柄绝不能往下走** —— 原来 `ffi.call_int(lib(), ...)` 直接解引用：
+//     只要 lib() 返回 null（库没加载成功）或 handle 为 null（easy_init 失败），
+//     就是一次 0xC0000005 访问违例 ⇒ 整个进程**无声死掉**（cstruct/ffi 那类崩溃，
+//     连 try/catch 都抓不住 ✗）。现在先判空并返回 CURLE_FAILED_INIT(-1)，
+//     让上层按"网络失败"处理（可重试、可提示），而不是把进程带走 ✓
+export func perform(Ptr[u8] handle): int {
+    curl l = lib()
+    if l == null { return Code.FAILED_INIT }
+    if handle == null { return Code.FAILED_INIT }
+    if _env("CURL_DBG") != null {
+        print("[curl] lib_null=" + _str(l == null) + " handle=" + _str(ffi.ptr_to_int(handle)))
+        // 诊断：若这一行就崩 ⇒ 是 clib 本身成了野指针（库对象被回收）；不崩但下面崩 ⇒ handle 坏
+        print("[curl] version=" + _str(l.curl_version()))
+    }
+    // ⚠ 不要把 `ffi.call_int(...)` 直接写在 `return` 里：分两步返回，结果更稳。
+    int rc = ffi.call_int(l, "curl_easy_perform", handle)
+    return rc
+}
+
+// ==================== Multi（并发）封装 ====================
+//
+// CURLMsg 的字段偏移（x64；见 curl.h）：
+//   0  : msg（int，CURLMSG_DONE = 1）+ 4 字节填充
+//   8  : easy_handle（指针）—— 用来认领"哪个请求完成了"
+//   16 : data.result（CURLcode）
+// 调用方（web_net.fetchAll）按这三个偏移读；偏移写错会读到垃圾句柄 ⇒ 立刻崩，
+// 所以不需要额外的防御性检查（端到端测试就是校验）。
+export func multiInit(): Ptr[u8] {
+    return lib().curl_multi_init()
+}
+
+export func multiAdd(Ptr[u8] multi, Ptr[u8] easy): int {
+    return lib().curl_multi_add_handle(multi, easy)
+}
+
+export func multiRemove(Ptr[u8] multi, Ptr[u8] easy): int {
+    return lib().curl_multi_remove_handle(multi, easy)
+}
+
+// 驱动一次；running 是 out 参数（还剩几个在飞）
+export func multiPerform(Ptr[u8] multi, Ptr[u8] running): int {
+    return lib().curl_multi_perform(multi, running)
+}
+
+// 取一条完成消息（没有则返回 null）；msgsLeft 是 out 参数
+export func multiInfoRead(Ptr[u8] multi, Ptr[u8] msgsLeft): Ptr[u8] {
+    return lib().curl_multi_info_read(multi, msgsLeft)
+}
+
+// 等 IO 事件或超时（毫秒）。用它代替忙等，把 CPU 让出去。
+export func multiWait(Ptr[u8] multi, int timeoutMs): int {
+    return lib().curl_multi_wait(multi, null, 0, timeoutMs, null)
+}
+
+export func multiCleanup(Ptr[u8] multi): int {
+    return lib().curl_multi_cleanup(multi)
+}
+
+export func multiStrerror(int code): string {
+    return lib().curl_multi_strerror(code)
+}
+
+// ==================== slist 封装 ====================
+
+// 创建 slist（用于 HTTP header 等）
+export func slistAppend(Ptr[u8] list, string str): Ptr[u8] {
+    return ffi.call_ptr(lib(), "curl_slist_append", list, str)
+}
+
+// 释放 slist
+export func slistFreeAll(Ptr[u8] list) {
+    ffi.call_void(lib(), "curl_slist_free_all", list)
+}
+
+// 释放 curl 分配的内存
+export func free(Ptr[u8] p) {
+    lib().curl_free(p)
+}
+
+// ==================== MIME（multipart/form-data）封装 ====================
+// 用途：文件上传（登录/发布类接口大量使用），替代已弃用的 CURLOPT_HTTPPOST（改走 Opt.MIMEPOST）。
+// 与 setopt_* 同风格用法：这些函数都不是变参，但走 ffi.call_* 可复用**已加载的** lib 句柄，
+// 不必再声明一个 clib 块、也不会有第二次 ffi.load 的开销。
+// 典型用法见 web_net.leno 的 HttpClient.postMultipart()。
+
+// 创建 mime 句柄（必须绑定到一个 easy handle；同一 handle 生命周期内有效）
+export func mimeInit(Ptr[u8] easy): Ptr[u8] {
+    return ffi.call_ptr(lib(), "curl_mime_init", easy)
+}
+
+// 释放 mime 句柄（请求结束、easy_cleanup 之前）
+export func mimeFree(Ptr[u8] mime) {
+    if mime == null { return }
+    ffi.call_void(lib(), "curl_mime_free", mime)
+}
+
+// 追加一个 part
+export func mimeAddPart(Ptr[u8] mime): Ptr[u8] {
+    return ffi.call_ptr(lib(), "curl_mime_addpart", mime)
+}
+
+// 设置 part 的表单字段名
+export func mimeName(Ptr[u8] part, string name): int {
+    return ffi.call_int(lib(), "curl_mime_name", part, name)
+}
+
+// 设置 part 的内容（size = 字节数；libcurl 会**立即拷贝**这份数据，故可安全传临时串）
+export func mimeData(Ptr[u8] part, string data, int size): int {
+    return ffi.call_int(lib(), "curl_mime_data", part, data, size)
+}
+
+// 设置 part 的内容来自磁盘文件（libcurl 自己读文件，流式发送 ⇒ 大文件不占内存）
+export func mimeFileData(Ptr[u8] part, string path): int {
+    return ffi.call_int(lib(), "curl_mime_filedata", part, path)
+}
+
+// 指定上传时的文件名（不设则默认用 filedata 的路径）
+export func mimeFileName(Ptr[u8] part, string name): int {
+    return ffi.call_int(lib(), "curl_mime_filename", part, name)
+}
+
+// 指定 part 的 MIME 类型（不设时 libcurl 按文件名后缀猜）
+export func mimeType(Ptr[u8] part, string mimeType): int {
+    return ffi.call_int(lib(), "curl_mime_type", part, mimeType)
+}

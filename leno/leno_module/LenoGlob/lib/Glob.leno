@@ -1,0 +1,195 @@
+// Glob.leno -- 通配符匹配与文件查找（纯 Leno）
+//
+// 为什么需要：`files` 只有 open/exists/delete/read/write，没有 glob；文件搜索类工具
+//   只能 `dirs.walk` 后自己写匹配 —— 每个工具重写一遍，还各带各的 bug。
+//
+// 用法：
+//   import "Glob" as glob
+//   glob.match("**/*.txt", "a/b/c.txt")     // true
+//   glob.glob("src/**/*.leno")              // 相对路径数组
+//   glob.globIn("D:/www", "**/*.css")       // 指定根目录
+//   glob.filter("*.md", list)               // 过滤已有列表
+//
+// 语义（有意与 shell/glob 对齐）：
+//   *     匹配**一个路径段内**的任意串（不跨 '/'）
+//   ?     匹配一个非 '/' **字符**（按 Unicode 字符，不是字节 —— 见下）
+//   [abc] / [a-z] / [!0-9]  字符类（`!` 或 `^` 取反；范围按字符比较）
+//   **    跨目录任意层级；`**/` 还能匹配"零层"（所以 `**/*.txt` 也命中根目录的 a.txt）
+// 路径分隔符统一按 '/' 处理（Windows 的 '\' 会先归一化）。
+// 大小写**区分**（与 Linux/shell 一致；要忽略大小写请自己 to_lower 两侧再比）。
+//
+// ★ 2026-11-11：匹配按**字符**（`to_codepoints()`）而不是字节 —— 此前按字节时
+//   `?.txt` 匹配不到「中.txt`（一个汉字算 3 个字节）、`[一-龥]` 这种范围也按字节比较（无意义）。
+//   改成字符后 `?` / 字符类 / 范围都符合上面写的语义，中文路径也照常可用。
+import strings
+import dirs
+import files
+
+func _slash(string p): string {
+    Array[int] out = []
+    for p.to_bytes() to b {
+        if b == 92 { out.add(47) } else { out.add(b) }     // '\' → '/'
+    }
+    return strings.from_bytes(out)
+}
+
+// 匹配内核（带**失败状态记忆**）。为什么加记忆：
+//   病态模式（多个 `*` 后接一个对不上的字面量，如 `*a*a*a*a*a*a*a*a*b`）原来是**指数级**
+//   回溯 —— 实测 8 组 `*a` + 24 个 'a' 要 620ms，再多几组会直接卡住（glob 常接用户输入）。
+//   同一 (模式位置 pi, 串位置 si) 的失败与"从哪儿来"无关 ⇒ 记下来只跳过已证明的失败态，
+//   匹配结果完全不变；状态数 ≤ |模式|×|串|，这类输入降到毫秒级。
+func _m(Array[int] p, Array[int] s, int pi, int si, Dict[int, bool] bad): bool {
+    if pi >= p.len() { return si >= s.len() }
+    int key = pi * (s.len() + 1) + si
+    if bad.has(key) { return false }
+    bool r = _m_inner(p, s, pi, si, bad)
+    if not r { bad[key] = true }
+    return r
+}
+
+func _m_inner(Array[int] p, Array[int] s, int pi, int si, Dict[int, bool] bad): bool {
+    int c = p[pi]
+    if c == 42 {                                   // '*'
+        bool dbl = (pi + 1 < p.len() and p[pi + 1] == 42)
+        if dbl {
+            var next = pi + 2
+            // ★ 2026-12-01 压测修：`**/` 只吃**完整目录段**（零段或多个 `xxx/`）。
+            //   原来 `k = k + 1` 逐字符推进 ⇒ `a/**/b` 会把 "a/xb" 里的 'x' 当"一层目录"跳过
+            //   （没有结尾 '/' 也算），于是错误命中。现在推进后只停在段首（前一个字符是 '/'）。
+            bool segment = false
+            if next < p.len() and p[next] == 47 { next = next + 1; segment = true }   // "**/" 吃掉斜杠
+            var k = si
+            while true {
+                if _m(p, s, next, k, bad) { return true }
+                if k >= s.len() { break }
+                k++
+                if segment {
+                    while k < s.len() and s[k - 1] != 47 { k = k + 1 }
+                }
+            }
+            return false
+        }
+        var k = si
+        while true {
+            if _m(p, s, pi + 1, k, bad) { return true }
+            if k >= s.len() { break }
+            if s[k] == 47 { break }                // 单 '*' 不跨目录
+            k++
+        }
+        return false
+    }
+    if c == 63 {                                   // '?'
+        if si >= s.len() or s[si] == 47 { return false }
+        return _m(p, s, pi + 1, si + 1, bad)
+    }
+    if c == 91 {                                   // '['
+        if si >= s.len() { return false }
+        if s[si] == 47 { return false }            // ★ 2026-11-30：字符类**不跨目录**（与 shell 对齐）
+        var j = pi + 1
+        var neg = false
+        if j < p.len() and (p[j] == 33 or p[j] == 94) { neg = true; j = j + 1 }
+        var matched = false
+        var closed = false
+        var first = true                            // ★ 2026-11-30：类首的 ']' 是**字面量**（`[]]` 匹配 ']'）
+        while j < p.len() {
+            if p[j] == 93 and not first { closed = true; break }         // ']'
+            first = false
+            if j + 2 < p.len() and p[j + 1] == 45 and p[j + 2] != 93 {   // a-z
+                if s[si] >= p[j] and s[si] <= p[j + 2] { matched = true }
+                j = j + 3
+            } else {
+                if s[si] == p[j] { matched = true }
+                j++
+            }
+        }
+        if not closed { return false }
+        if neg { matched = not matched }
+        if not matched { return false }
+        return _m(p, s, j + 1, si + 1, bad)
+    }
+    if si >= s.len() { return false }
+    if c != s[si] { return false }
+    return _m(p, s, pi + 1, si + 1, bad)
+}
+
+// 整个路径与模式是否匹配
+export func match(string pattern, string path): bool {
+    // 按**字符**比（见文件头的 ★）：`?` = 一个字符、字符类范围按字符比较
+    Dict[int, bool] bad = {}
+    return _m(_slash(pattern).to_codepoints(), _slash(path).to_codepoints(), 0, 0, bad)
+}
+
+func _hasWild(string p): bool {
+    for p.to_bytes() to b {
+        if b == 42 or b == 63 or b == 91 { return true }
+    }
+    return false
+}
+
+// 相对化：root 去掉 base 前缀与多余的分隔符
+func _rel(string base, string root): string {
+    var b = _slash(base)
+    var r = _slash(root)
+    if b == "." or b == "" { return r }
+    if strings.starts_with(r, b) {
+        var rest = r.byte_slice(b.byte_len(), r.byte_len() - 1)
+        while strings.starts_with(rest, "/") { rest = rest.byte_slice(1, rest.byte_len() - 1) }
+        return rest
+    }
+    return r
+}
+
+func _sort(Array[string] a): Array[string] {
+    // 插入排序：结果数量小（列目录），只要确定顺序即可
+    for 1:a.len()-1 to i {
+        string key = a[i]
+        var j = i - 1
+        while j >= 0 and a[j] > key {
+            a[j + 1] = a[j]
+            j--
+        }
+        a[j + 1] = key
+    }
+    return a
+}
+
+// 在 base 目录下按 pattern 查找（pattern 相对 base；结果路径含 base 前缀）
+export func globIn(string base, string pattern): Array[string] {
+    string pat = _slash(pattern)
+    string root0 = base
+    if root0 == "" { root0 = "." }
+    Array[string] out = []
+
+    if not _hasWild(pat) {
+        var p = root0
+        if p != "." { p = p + "/" + pat } else { p = pat }
+        if files.exists(p) { out.add(p) }
+        return out
+    }
+
+    Array[DirEntry] es = dirs.walk(root0)
+    for es to e {
+        string relRoot = _rel(root0, e.root as string)
+        for (e.files as Array[string]) to f {
+            var cand = f
+            if relRoot != "" and relRoot != "." { cand = relRoot + "/" + f }
+            if match(pat, cand) {
+                if root0 == "." { out.add(cand) }
+                else { out.add(root0 + "/" + cand) }
+            }
+        }
+    }
+    return _sort(out)
+}
+
+// 相对当前工作目录查找
+export func glob(string pattern): Array[string] {
+    return globIn(".", pattern)
+}
+
+// 过滤已有路径列表（不访问磁盘）
+export func filter(string pattern, Array[string] paths): Array[string] {
+    // ★ 2026-11-09：这个函数**名字就叫 filter**，实现却是手写循环 —— 改用 `Array.filter`。
+    //   谓词 `match(pattern, p)` 无状态（只看元素和外部常量 `pattern`）⇒ 逐字等价 ✓
+    return paths.filter(func(string p) { return match(pattern, p) })
+}

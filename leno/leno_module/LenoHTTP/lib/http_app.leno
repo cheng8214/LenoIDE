@@ -1,0 +1,801 @@
+// http_app.leno -- 应用对象、路由表、响应助手（纯 Leno）
+//
+// 设计取向（与 LenoQR/LenoCSV 一致）：**用 Dict 而不是类**
+//   app   = {routes: Array[Dict], statics: Array[Dict], running: bool}
+//   route = {method, path, handler}
+//   req   = {method, target, path, query, headers, body, form, remote, version, keepAlive}
+//   res   = {status, body, contentType, headers}
+//
+// 为什么 handler 是"函数值"：Leno 的函数可以存进变量/数组/字典并直接调用（已实测），
+//   所以路由表不需要额外的闭包容器。
+import maths
+import strings
+import jsons
+import dirs
+import files
+import "http_static.leno" as st
+import "http_parse.leno" as p        // 复用 find（模板扫描用）
+import "http_date.leno" as hd        // 静态文件的 Last-Modified / If-Modified-Since
+
+// ==================== 应用 ====================
+export func new_app(): Dict {
+    return {routes: [], statics: [], running: false, middlewares: [], authFn: null}
+}
+
+// 路由注册：第 5 参 opts 是**声明式元数据**（等价 C# 的 [Authorize] 特性）
+//   目前支持 `{auth: true}` —— 该路由需要鉴权；以后要加 role/rateLimit 就往这里塞
+//   ⚠ 默认值不能写 `{}`（Leno 要求默认值是字面量常量）⇒ 用 null 表示"没有元数据"
+export func route(Dict app, string method, string path, any handler, any opts = null): void {
+    Dict meta = {}
+    if opts is Dict { meta = opts as Dict }
+    Array[Dict] routes = app["routes"] as Array[Dict]
+    routes.add({method: method, path: path, handler: handler, meta: meta})
+    app.set("routes", routes)
+}
+
+export func get(Dict app, string path, any handler, any opts = null): void { route(app, "GET", path, handler, opts) }
+export func post(Dict app, string path, any handler, any opts = null): void { route(app, "POST", path, handler, opts) }
+export func put(Dict app, string path, any handler, any opts = null): void { route(app, "PUT", path, handler, opts) }
+export func del(Dict app, string path, any handler, any opts = null): void { route(app, "DELETE", path, handler, opts) }
+
+// ==================== 集中式路由表（2026-10-20）====================
+//   http.routes(app, [
+//       {method: "GET",  path: "/api/search", handler: search, auth: true},
+//       {method: "POST", path: "/api/login",  handler: login},
+//   ])
+//
+// 为什么要有：一行一个 `http.get(...)` 时，路由散在 main 里、鉴权标注也散着，
+//   review 要翻全文。集中成一张表后"哪些接口、哪些要鉴权"一眼看全
+//   —— 这是不动编译器前提下，最接近 C# `[HttpGet]` + `MapGet` 集中声明的形态。
+//
+// 规则：
+//   · `method` 缺省 = GET（大小写不敏感）；`path` / `handler` 必填，缺了就跳过该项
+//   · `method` / `path` / `handler` 之外的所有键**原样作为路由元数据**（如 `auth: true`）
+//   · 返回成功注册的条数（写测试/启动日志时能核对"我以为注册了 3 条"）
+export func routes(Dict app, Array table): int {
+    var n = 0
+    for table to item {
+        if not (item is Dict) { continue }
+        Dict m = item as Dict
+
+        string method = "GET"
+        string path = ""
+        var handler = null
+        if m.has("method") { method = _str(m.get("method", "GET")).to_upper() }
+        if m.has("path") { path = m.get("path", "") as string }
+        if m.has("handler") { handler = m.get("handler", null) }
+        if path == "" or handler == null { continue }
+
+        // 除约定键以外，其余键都是元数据（auth / role / 未来扩展）
+        Dict meta = {}
+        var ks = m.keys()
+        for ks to k {
+            string key = _str(k)          // keys() 的元素是无类型 any ⇒ 显式转 string
+            if key == "method" or key == "path" or key == "handler" { continue }
+            meta.set(key, m.get(key, null))
+        }
+
+        route(app, method, path, handler, meta)
+        n++
+    }
+    return n
+}
+
+// ==================== 鉴权（声明式）====================
+//   http.auth(app, fn)                    —— 注册**唯一的**鉴权检查器：fn(req) -> 用户名 / ""（空串 = 未登录）
+//   http.get(app, path, h, {auth: true})  —— 该路由需要鉴权
+//
+// 为什么是"路由上标"而不是"按路径前缀套中间件"：
+//   ① 漏保护最难发生 —— 标注与路由写在同一行，review 一眼看见；前缀方案改了路径就静默失效 ✗
+//   ② 没有前缀优先级问题（`/api/` 与 `/api/admin/` 谁先）
+//   ③ 与 ASP.NET Core 的分工一致：鉴权用特性、日志用管道
+//
+// ⚠ 路由标了 `{auth: true}` 但没注册检查器 ⇒ **500 + 明确提示**（绝不静默放行，那是安全漏洞）
+export func auth(Dict app, any fn) {
+    app.set("authFn", fn)
+}
+
+// ==================== 全局中间件（管道）====================
+//   http.before(app, fn) —— fn(req) 返回 null 表示放行；返回响应 Dict 表示**短路**（直接发出）
+// 适用：访问日志、耗时统计、CORS、维护模式；鉴权请用 `{auth: true}`（见上）
+// ⚠ 名字不叫 `use`：`use` 是**保留字**（`use m.Type`）⇒ `http.use(...)` 解析失败（实测）
+export func before(Dict app, any fn) {
+    Array mws = []
+    if app.has("middlewares") { mws = app["middlewares"] as Array }
+    mws.add(fn)
+    app.set("middlewares", mws)
+}
+
+// 带状态码的 JSON 响应（http.json 固定 200，401/400 要自己搓）
+export func json_status(int code, any obj): Dict {
+    Dict res = json(obj)
+    res.set("status", code)
+    return res
+}
+
+// ==================== 响应后置钩子 / CORS（2026-11-06）====================
+// `before` 只能"短路"，没法给**最终响应**统一加头（CORS / 安全头 / 请求 id）。
+// `after(app, fn)`：fn(req, res) → res，在 dispatch 末尾按注册顺序跑，可改 header。
+export func after(Dict app, any fn) {
+    Array afs = []
+    if app.has("afters") { afs = app["afters"] as Array }
+    afs.add(fn)
+    app.set("afters", afs)
+}
+
+// 一键 CORS：origins 传 "*" 或具体源（如 "http://localhost:5173"）
+//   · 预检（OPTIONS + Access-Control-Request-Method）⇒ 204 + Allow-* 头，不走路由
+//   · 普通响应 ⇒ after 钩子补 Access-Control-Allow-Origin
+export func cors(Dict app, string origins) {
+    // ⚠ 返回类型必须是 `Dict?`：非预检时 `return null` 表示"继续走路由"（L1 会警告）
+    before(app, func(Dict req): Dict? {
+        if (req["method"] as string) != "OPTIONS" { return null }
+        if header(req, "access-control-request-method", "") == "" { return null }   // 非预检
+        Dict h = {}
+        h.set("Access-Control-Allow-Origin", origins)
+        h.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        h.set("Access-Control-Allow-Headers",
+              header(req, "access-control-request-headers", "Content-Type, Authorization"))
+        h.set("Access-Control-Max-Age", "600")
+        return {status: 204, body: "", contentType: "text/plain; charset=utf-8", headers: h}
+    })
+    after(app, func(Dict req, Dict res): Dict {
+        Dict hs = res["headers"] as Dict
+        if hs != null and not hs.has("Access-Control-Allow-Origin") {
+            hs.set("Access-Control-Allow-Origin", origins)
+        }
+        return res
+    })
+}
+
+export func stop(Dict app) {
+    app.set("running", false)
+}
+
+// ==================== 响应助手 ====================
+export func text(string s): Dict {
+    return {status: 200, body: s, contentType: "text/plain; charset=utf-8", headers: {}}
+}
+
+export func html(string s): Dict {
+    return {status: 200, body: s, contentType: "text/html; charset=utf-8", headers: {}}
+}
+
+export func json(any obj): Dict {
+    return {status: 200, body: jsons.encode(obj), contentType: "application/json; charset=utf-8",
+            headers: {}}
+}
+
+export func bytes(string s, string ctype): Dict {
+    return {status: 200, body: s, contentType: ctype, headers: {}}
+}
+
+export func status(int code, string body): Dict {
+    return {status: code, body: body, contentType: "text/plain; charset=utf-8", headers: {}}
+}
+
+export func redirect(string url, int code): Dict {
+    Dict h = {}
+    h.set("Location", url)
+    return {status: code, body: "", contentType: "text/plain; charset=utf-8", headers: h}
+}
+
+export func not_found(): Dict { return status(404, "404 Not Found") }
+
+// ==================== 请求取值助手（2026-10-20）====================
+// 为什么加：以前每取一个参数都要四行样板 ——
+//   var q = req["query"] as Dict
+//   var v = ""
+//   if q.has("name") { v = q.get("name", "") as string }
+//   if v == "" { v = "默认" }
+// 现在一行：`http.query(req, "name", "默认")`
+//   缺键 / 值为空串 ⇒ 给默认值（表单里"留空"通常等于没填）
+
+export func query(Dict req, string name, string def): string {
+    Dict q = req["query"] as Dict
+    if not q.has(name) { return def }
+    string v = q.get(name, "") as string
+    if v == "" { return def }
+    return v
+}
+
+export func form(Dict req, string name, string def): string {
+    Dict f = req["form"] as Dict
+    if not f.has(name) { return def }
+    string v = f.get(name, "") as string
+    if v == "" { return def }
+    return v
+}
+
+// ==================== 流式响应 / SSE（2026-11-06）====================
+// producer: func(): string —— 每调一次返回一段正文，返回空串表示结束
+//   ⚠ 会一直占着 worker 线程（chunked + Connection: close），
+//     所以 producer 里必须有自己的结束条件（计数/时间/队列为空）
+export func stream(string ctype, any producer): Dict {
+    return {status: 200, body: "", contentType: ctype, headers: {}, stream: producer}
+}
+
+// SSE 便捷版：Content-Type 固定 text/event-stream，禁用缓存
+//   用法：producer 每次返回一条 `data: {...}\n\n`，结束时返回 ""
+export func sse(any producer): Dict {
+    Dict h = {}
+    h.set("Cache-Control", "no-cache")
+    return {status: 200, body: "", contentType: "text/event-stream; charset=utf-8",
+            headers: h, stream: producer}
+}
+
+// ==================== 路径参数 / 整数取参（2026-11-06）====================
+// 以前 handler 里到处是 `util.to_int(_str(pr.get("id","0")), 0)`：
+//   少写一层 to_int 就变成 `_int("abc")` 抛异常 ⇒ 500（Aria 实测被扫 `/api/playlist/songs` 刷栈 ✗）
+// ⇒ 框架这边给"取参数 + 转整数"的固定口径，非数字一律给默认值，**绝不抛**
+export func param(Dict req, string name, string def): string {
+    if not req.has("params") { return def }
+    Dict pr = req["params"] as Dict
+    if pr == null or not pr.has(name) { return def }
+    string v = _str(pr.get(name, ""))
+    if v == "" { return def }
+    return v
+}
+
+export func int_param(Dict req, string name, int def): int {
+    return _int_or(param(req, name, "").trim(), def)
+}
+
+export func query_int(Dict req, string name, int def): int {
+    return _int_or(query(req, name, "").trim(), def)
+}
+
+// ==================== 上传的文件（multipart，2026-10-21）====================
+// `_read_request` 把 multipart 的文本字段并进 `form`（所以 formValue 照样能用），
+// 文件单独放 `req["files"]`（每项 {name, filename, contentType, body}，body 是原始字节）
+export func file(Dict req, string name): Dict {
+    Array[Dict] fs = req["files"] as Array[Dict]
+    for fs to f {
+        if (f.get("name", "") as string) == name { return f }
+    }
+    return {}
+}
+
+export func files(Dict req): Array[Dict] {
+    return req["files"] as Array[Dict]
+}
+
+// 头部名不区分大小写（解析侧已统一小写，这里 also 兜一层）
+export func header(Dict req, string name, string def): string {
+    Dict hs = req["headers"] as Dict
+    string k = name.to_lower()
+    if not hs.has(k) { return def }
+    string v = hs.get(k, "") as string
+    if v == "" { return def }
+    return v
+}
+
+// ==================== 视图文件（2026-10-20）====================
+// 约定：
+//   views(app, "views")          —— 指定视图目录
+//   view(app, "hello", {x: 1})   —— 渲染 views/hello.html，并自动套 views/layout.html
+//   layout.html 用 `{{{body}}}` 插入页面内容（三花括号 = 原样，不转义）
+//
+// 为什么值得：HTML 从此放独立文件（编辑器高亮 / 不用在字符串里数反斜杠），
+//   handler 里一行出页面。缺文件时给 500 + 明确路径（不是静默空白页）。
+// ⚠ 每次请求都读盘（本地几 KB 约 0.1ms）；要更快就自己在外面加缓存层。
+export func views(Dict app, string dir) {
+    app.set("viewsDir", dir)
+}
+
+export func view(Dict app, string name, Dict vars): Dict {
+    string dir = ""
+    if app.has("viewsDir") { dir = app.get("viewsDir", "") as string }
+    if dir == "" {
+        return status(500, "500 未配置视图目录（先调 http.views(app, \"views\")）")
+    }
+
+    string file = dirs.join(dir, name + ".html")
+    if not files.exists(file) {
+        return status(500, $"500 视图不存在：{file}")
+    }
+
+    string body = render(files.read(file), vars)
+
+    string layout = dirs.join(dir, "layout.html")
+    if files.exists(layout) {
+        // layout 里除了 {{{body}}}，也可以直接用页面传进来的变量（title 等）
+        Dict lv = {}
+        var ks = vars.keys()
+        for ks to k {
+            string key = _str(k)          // keys() 的元素是无类型 any ⇒ 显式转 string
+            lv.set(key, vars.get(key, ""))
+        }
+        lv.set("body", body)
+        return html(render(files.read(layout), lv))
+    }
+    return html(body)
+}
+
+// ==================== Cookie（2026-10-20）====================
+// 为什么加：写"注册/留言板"这种有登录态的应用时，每个 handler 都要自己
+//   ① 从 `req["headers"]["cookie"]` 里按 "a=1; b=2" 切字符串；
+//   ② 想发**多枚** Set-Cookie 时无路可走（headers 只接受字符串）✗
+//   ⇒ 提供读/写各一个助手，并把"数组值 header"支持进响应写出。
+// 读：`http.cookie(req, "sid", "")`
+export func cookie(Dict req, string name, string def): string {
+    Dict hs = req["headers"] as Dict
+    if not hs.has("cookie") { return def }
+    string raw = hs.get("cookie", "") as string
+    if raw == "" { return def }
+    for strings.split(raw, ";") to part {
+        string kv = part.trim()
+        if kv == "" { continue }
+        int eq = p.find(kv, "=", 0)
+        if eq <= 0 { continue }
+        if kv.byte_slice(0, eq - 1).trim() == name {
+            return kv.byte_slice(eq + 1, kv.byte_len() - 1).trim()
+        }
+    }
+    return def
+}
+
+// 写：`return http.set_cookie(http.redirect("/"), "sid", tok, "/", 0)`
+//   maxAge = 0 ⇒ 会话 cookie（关浏览器就失效）；> 0 ⇒ Max-Age 秒
+//   ⚠ 多枚 cookie：headers["Set-Cookie"] 存成 Array[string]，由 _write_response 逐行写出 ✓
+export func set_cookie(Dict res, string name, string value, string path, int maxAge): Dict {
+    string line = name + "=" + value + "; Path=" + path + "; HttpOnly; SameSite=Lax"
+    if maxAge > 0 { line = line + "; Max-Age=" + _str(maxAge) }
+    Dict hs = res["headers"] as Dict
+    var existing = hs.get("Set-Cookie", null)
+    if existing is Array {
+        (existing as Array[string]).add(line)
+    } else {
+        Array[string] arr = []
+        arr.add(line)
+        hs.set("Set-Cookie", arr)
+    }
+    return res
+}
+
+// 可配置属性的 Cookie 写法（2026-12-12）：
+//   secure=true 加 Secure（HTTPS 下才会回传）；httpOnly=false 可省略 HttpOnly；
+//   sameSite 只允许 "Lax" / "Strict" / "None"。按现代浏览器规则，None 必须同时 Secure。
+//   maxAge=0 与旧接口一致：不输出 Max-Age（会话 cookie）；>0 输出 Max-Age 秒。
+// ⚠ 参数顺序固定，httpOnly 没有默认值上的“跳过前参”魔法；门面提供相同默认值。
+export func set_cookie_opts(Dict res, string name, string value, string path, int maxAge,
+                            bool secure, bool httpOnly, string sameSite): Dict {
+    if sameSite != "Lax" and sameSite != "Strict" and sameSite != "None" {
+        throw "Set-Cookie：sameSite 只允许 Lax / Strict / None，收到 " + sameSite
+    }
+    if sameSite == "None" and not secure {
+        throw "Set-Cookie：SameSite=None 必须同时设置 Secure=true"
+    }
+
+    string line = name + "=" + value + "; Path=" + path
+    if maxAge > 0 { line = line + "; Max-Age=" + _str(maxAge) }
+    if secure { line = line + "; Secure" }
+    if httpOnly { line = line + "; HttpOnly" }
+    line = line + "; SameSite=" + sameSite
+
+    Dict hs = res["headers"] as Dict
+    var existing = hs.get("Set-Cookie", null)
+    if existing is Array {
+        (existing as Array[string]).add(line)
+    } else {
+        Array[string] arr = []
+        arr.add(line)
+        hs.set("Set-Cookie", arr)
+    }
+    return res
+}
+
+// 删除 cookie（Max-Age=0 + 空值）
+export func clear_cookie(Dict res, string name): Dict {
+    return set_cookie(res, name, "", "/", 0)
+}
+
+// ==================== HTML 转义 / 模板（2026-10-18）====================
+// 为什么要有：手写 `s + "<p>" + user_input` 是最常见的 XSS 来源（演示站里我专门写了
+//   esc() 做对照）。这里把"转义"变成默认行为：
+//     {{name}}    ⇒ **转义**输出（默认，安全）
+//     {{{name}}}  ⇒ **原样**输出（明确信任时才用）
+//   缺键 ⇒ 空串（模板里少给一个变量不该把 "{{x}}" 印到页面上 ✗）
+export func esc(string s): string {
+    Array[int] out = []
+    for s.to_bytes() to b {
+        if b == 38 { for "&amp;".to_bytes() to x { out.add(x) } }
+        else if b == 60 { for "&lt;".to_bytes() to x { out.add(x) } }
+        else if b == 62 { for "&gt;".to_bytes() to x { out.add(x) } }
+        else if b == 34 { for "&quot;".to_bytes() to x { out.add(x) } }
+        else if b == 39 { for "&#39;".to_bytes() to x { out.add(x) } }
+        else { out.add(b) }
+    }
+    return strings.from_bytes(out)
+}
+
+export func render(string tpl, Dict vars): string {
+    Array[int] out = []
+    int n = tpl.byte_len()
+    var i = 0
+    while i < n {
+        int open = p.find(tpl, "{{", i)
+        if open < 0 {
+            for tpl.byte_slice(i, n - 1).to_bytes() to b { out.add(b) }
+            break
+        }
+        if open > i {
+            for tpl.byte_slice(i, open - 1).to_bytes() to b { out.add(b) }
+        }
+        bool raw = false
+        var kstart = open + 2
+        var closer = "}}"
+        if kstart < n and tpl.byte(kstart) == 123 {      // 第三个 '{'
+            raw = true
+            kstart++
+            closer = "}}}"
+        }
+        int cend = p.find(tpl, closer, kstart)
+        if cend < 0 {
+            // 没闭合：原样输出剩余（不猜、不报错 —— 模板写错的排查成本比崩掉低）
+            for tpl.byte_slice(open, n - 1).to_bytes() to b { out.add(b) }
+            break
+        }
+        string key = tpl.byte_slice(kstart, cend - 1).trim()
+        var val = ""
+        if vars.has(key) { val = _str(vars.get(key, "")) }
+        for (if raw then val else esc(val)).to_bytes() to b { out.add(b) }
+        i = cend + closer.byte_len()
+    }
+    return strings.from_bytes(out)
+}
+
+// 便捷：模板 → text/html 响应
+export func html_template(string tpl, Dict vars): Dict { return html(render(tpl, vars)) }
+
+// handler 允许返回 Dict（推荐）、string（自动按 text/plain）或其它（_str 兜底）
+// ⚠ 不要对 `res` 原地 set：裸 Dict 的元素类型会被**第一次写入**定死
+//   （先 set int 的 status，再 set string 的 body 就编译报"期望 int"）。
+//   这里改成"读出来 → 造一个新的响应 Dict"，类型各自独立 ✓
+func normalize(any res): Dict {
+    if res is Dict {
+        Dict d = res as Dict
+        var code = 200
+        var body = ""
+        var ct = "text/plain; charset=utf-8"
+        var hs = {}
+        if d.has("status") { code = _int(d.get("status", 200)) }
+        if d.has("body") { body = d.get("body", "") as string }
+        if d.has("contentType") { ct = d.get("contentType", "") as string }
+        if d.has("headers") { hs = d.get("headers", {}) as Dict }
+        Dict out = {status: code, body: body, contentType: ct, headers: hs}
+        // ★ 2026-11-30（文档站实测）：**大文件 / Range 的流式字段必须原样带过去**。
+        //   静态目录在文件 > STATIC_INLINE_MAX（256KB）或带 `Range` 时返回的是
+        //   `{status, file, offset, length, contentType, headers}`（body 为空、由 _write_response 分块读发）。
+        //   原先 normalize 只保留 status/body/contentType/headers ⇒ 只要挂了 `http.after`
+        //   （CORS / 安全头 / 缓存头），这些响应就退化成 `body=""` ⇒ **Content-Length: 0、一个字节都不发**
+        //   （实测：4.2MB 的 search-index.js 下载下来 0 字节，浏览器白屏）。
+        if d.has("file") {
+            out.set("file", d.get("file", "") as string)
+            out.set("offset", _int(d.get("offset", 0)))
+            out.set("length", _int(d.get("length", 0)))
+        }
+        // 流式响应（SSE）：producer 必须原样带到 _write_response
+        //   `as any` 让元素类型保持 any（否则这行 set 会把 Dict 的元素类型钉成 whatever）
+        if d.has("stream") { out.set("stream", d.get("stream", null) as any) }
+        return out
+    }
+    // 直接返回字符串 ⇒ 按 **text/html**（写网页的默认口味，省掉 http.html(...)）
+    //   要纯文本请显式 `return http.text(...)`
+    if res is string { return html(res as string) }
+    return text(_str(res))
+}
+
+// ==================== 路径参数（2026-10-20）====================
+//   http.get(app, "/api/song/:id", h)   ⇒  h 里取 `req["params"]["id"]`
+// 规则：
+//   · 只认**整段**参数：`/:id` 是参数，`/a:b` 不是（`: ` 必须在段首）
+//   · **精确路由优先**：同时注册 `/a/b` 与 `/a/:x` 时，`/a/b` 走前者（快路径）
+//   · 段数必须相同；参数值不做 URL 解码（`req["path"]` 本身也未解码，保持一致）
+//   · 混用多个参数、`/u/:uid/p/:pid` 都支持
+//   ⚠ 参数名别叫 `p`：本文件有 `import "http_parse.leno" as p`，参数会把模块名**遮蔽**掉，
+//     于是 `p.to_bytes()` 被解析成"模块 p 的方法" ⇒ 报「模块 'p' 中没有方法 'to_bytes'」
+//     （这个报错本身没错，但第一眼容易以为是模块缺方法）
+func _has_param(string pat): bool {
+    for pat.to_bytes() to b {
+        if b == 58 { return true }        // ':'
+    }
+    return false
+}
+
+func _match_pattern(string pattern, string path): Dict? {
+    Array[string] ps = strings.split(pattern, "/")
+    Array[string] ps2 = strings.split(path, "/")
+    if ps.len() != ps2.len() { return null }
+    Dict params = {}
+    for ps.len() to i {
+        string seg = ps[i]
+        string got = ps2[i]
+        if seg.byte_len() > 0 and seg.byte(0) == 58 {
+            string name = seg.byte_slice(1, seg.byte_len() - 1)
+            if name == "" { return null }
+            params.set(name, got)
+        } else if seg != got {
+            return null
+        }
+    }
+    return params
+}
+
+// 执行一个已命中的路由：塞 params → 声明式鉴权 → 调 handler（异常兜成 500）
+func _run_route(Dict app, Dict req, Dict r, Dict params): Dict {
+    string method = req["method"] as string
+    string path = req["path"] as string
+    // ⚠ `params as any` 不是多余的：`req` 是裸 `Dict`（元素类型未定），**第一次 set 会把元素类型定死**
+    //   ⇒ 先 `set("params", Dict)` 再 `set("user", string)` 就报「参数 2 期望 'Dict'，但传入 'string'」。
+    //   写成 `as any` 让元素类型保持 any，后面塞什么类型都行。
+    //   （这条摩擦的报错本身很准 —— 它会指出"元素类型是第 N 行写入定下的" ✓）
+    if params.len() > 0 { req.set("params", params as any) }
+
+    // ★★ handler / 鉴权检查器抛异常**不能把服务带走**。
+    //   实测：一个 `throw` 的 handler 让进程直接没了 —— 之后的请求全部被拒（连接拒绝 ✗）。
+    try {
+        var meta = r.get("meta", null)
+        if meta is Dict {
+            Dict md = meta as Dict
+            // ★ 2026-11-06：按路由的请求体上限（如头像 600KB、评论 4KB）
+            //   放在鉴权之前：超大包不必等鉴权判完再拒
+            if md.has("maxBody") {
+                int cap = _int_or(_str(md.get("maxBody", "0")), 0)
+                if cap > 0 and _str(req.get("body", "")).byte_len() > cap {
+                    return json_status(413, {ok: false,
+                            error: "请求体超过该接口上限（≤" + _str(cap) + " 字节）"})
+                }
+            }
+            var need = false
+            if md.has("auth") { need = md.get("auth", false) as bool }
+            if need {
+                if not app.has("authFn") or app["authFn"] == null {
+                    // 标了要鉴权却没注册检查器：宁可 500 也不放行（静默放行 = 安全漏洞）
+                    print("[http] 路由 " + method + " " + path
+                        + " 标了 auth:true，但没调用 http.auth(app, fn)\n")
+                    return status(500, "500 服务端未配置鉴权检查器（http.auth）")
+                }
+                var checker = app["authFn"] as any
+                var user = _str(checker(req))
+                if user == "" {
+                    return json_status(401, {ok: false, error: "unauthorized"})
+                }
+                req.set("user", user)          // 交给 handler（等价 HttpContext.Items）
+            }
+        }
+
+        var out = (r["handler"] as any)(req)
+        return normalize(out)
+    } catch e {
+        print("[http] handler 异常 " + method + " " + path + "：" + e + "\n")
+        return status(500, "500 Internal Server Error")
+    }
+}
+
+// ==================== 静态文件的 Range / 分块阈值（2026-10-21）====================
+//   256KB 以下整读（能享受 gzip）；以上分块发（内存峰值不随文件大小涨）
+var STATIC_INLINE_MAX = 262144
+
+// 解析单段 `Range: bytes=...`（返回 [start, end]；无效/越界 ⇒ []）
+//   支持 `a-b` / `a-` / `-n`；多段（逗号）不支持 ⇒ 按无效处理（调用方回 416）
+func _parse_range(string r, int size): Array[int] {
+    if not strings.starts_with(r, "bytes=") { return [] }
+    string spec = r.byte_slice(6, r.byte_len() - 1).trim()
+    int dash = spec.find("-")
+    if dash < 0 { return [] }
+    string a = spec.byte_slice(0, dash - 1).trim()
+    string b = spec.byte_slice(dash + 1, spec.byte_len() - 1).trim()
+    int start = 0
+    int end = size - 1
+    try {
+        if a == "" {
+            if b == "" { return [] }
+            int n = _int(b)
+            if n <= 0 { return [] }
+            start = size - n
+            start = maths.maxi(start, 0)
+        } else {
+            start = _int(a)
+            if b != "" { end = _int(b) }
+        }
+    } catch e {
+        return []       // 畸形（`bytes=abc`）⇒ 当没有 Range（调用方回 416，不 500）
+    }
+    if start < 0 or end < start or start >= size { return [] }
+    end = maths.mini(end, size - 1)
+    return [start, end]
+}
+
+// ==================== 路由分发 ====================
+// 顺序：精确路由 → **参数路由** → 静态目录 → 404/405
+//   路径命中但方法不符 ⇒ 405（有路由表的情况下，这比 404 更容易排查）
+export func dispatch(Dict app, Dict req): Dict {
+    Dict res = _dispatch(app, req)
+    // 后置钩子：给**所有**响应统一加头（CORS / 安全头 / 请求 id）；钩子炸了不能影响响应
+    if app.has("afters") {
+        Array afs = app["afters"] as Array
+        for afs to fn {
+            try {
+                res = normalize((fn as any)(req, res))
+            } catch e {
+                print("[http] after 钩子异常：" + _str(e) + "\n")
+            }
+        }
+    }
+    return res
+}
+
+func _dispatch(Dict app, Dict req): Dict {
+    string method = req["method"] as string
+    string path = req["path"] as string
+
+    // ★ 2026-11-06：**HEAD 按 GET 找路由**（RFC 9110：凡是支持 GET 的资源都必须支持 HEAD）。
+    //   正文由 `_write_response` 的 headOnly 兜掉，这里只负责"别把它判成 405"。
+    bool isHead = method == "HEAD"
+    string matchMethod = if isHead then "GET" else method
+
+    // ① 全局中间件（注册顺序；返回非 null = 短路）。
+    //    ⚠ 必须自己也兜 try/catch —— 一个坏中间件不能把整个服务带走
+    if app.has("middlewares") {
+        Array mws = app["middlewares"] as Array
+        for mws to mw {
+            try {
+                var out = (mw as any)(req)
+                if out != null { return normalize(out) }
+            } catch e {
+                print("[http] 中间件异常 " + method + " " + path + "：" + _str(e) + "\n")
+                return status(500, "500 Internal Server Error")
+            }
+        }
+    }
+
+    var pathMatched = false
+    var allow = ""                                  // 路径命中但方法不符时要回给客户端的 Allow 集合
+    Array[Dict] routes = app["routes"] as Array[Dict]
+
+    // ② 精确匹配（快路径：只比字符串，绝大多数请求走这里）
+    for routes to r {
+        if (r["path"] as string) != path { continue }
+        pathMatched = true
+        string m = r["method"] as string
+        if m == matchMethod or m == method or m == "*" {
+            return _run_route(app, req, r, {})
+        }
+        allow = _allow_add(allow, m)
+    }
+
+    // ③ 参数路由（含 `:` 段）。**放在精确之后** ⇒ 静态路径永远赢，不会被 `:x` 抢走
+    for routes to r {
+        string rp = r["path"] as string
+        if not _has_param(rp) { continue }
+        var pm = _match_pattern(rp, path)
+        if pm == null { continue }
+        pathMatched = true
+        string m = r["method"] as string
+        if m == matchMethod or m == method or m == "*" {
+            return _run_route(app, req, r, pm as Dict)
+        }
+        allow = _allow_add(allow, m)
+    }
+
+    Array[Dict] statics = app["statics"] as Array[Dict]
+    for statics to sm {
+        string prefix = sm["prefix"] as string
+        // 前缀匹配只认 `/x` 与 `/x/...`：旧实现用裸 starts_with，`/dl` 会连 `/dlfoo` 一起吃掉
+        //   （`/dl` 那层再按 rel 去 dl/ 里找 ⇒ 明明存在于站点根的同名文件反而 404 ✗）。
+        bool hit_prefix = false
+        if prefix == "/" { hit_prefix = true }
+        else if path == prefix or strings.starts_with(path, prefix + "/") { hit_prefix = true }
+        if hit_prefix {
+            // ★ 2026-12-14：静态资源**只接受 GET / HEAD**。
+            //   旧实现完全不看方法 ⇒ PUT / DELETE / OPTIONS / TRACE 全部回 200 + 文件正文
+            //   （实测 `PUT /index.html` → 200 7091 字节），漏扫工具会报「PUT 可用 / 危险方法开放」。
+            //   这里本来就不写文件，回 405 + Allow 才是真话 ✓（matchMethod 已把 HEAD 视作 GET）
+            if matchMethod != "GET" {
+                return {status: 405, body: "405 Method Not Allowed\n",
+                        contentType: "text/plain; charset=utf-8", headers: {Allow: "GET, HEAD"}}
+            }
+            string rel = path
+            if path.byte_len() >= prefix.byte_len() {
+                rel = path.byte_slice(prefix.byte_len(), path.byte_len() - 1)
+            }
+            var m = st.meta(sm["dir"] as string, rel)
+            if m["found"] as bool {
+                string etag = m["etag"] as string
+                int size = m["size"] as int
+                string ct = m["ctype"] as string
+                string fpath = m["path"] as string
+                int mtime = m["mtime"] as int
+                Dict shs = {}
+                shs.set("ETag", etag)
+                shs.set("Last-Modified", hd.stamp(mtime))   // ★ 2026-11-06：现在有正确的 GMT 格式化
+                Dict reqh = req["headers"] as Dict
+
+                // ① 缓存：`If-None-Match` 命中 ⇒ 304（无正文）
+                if reqh.has("if-none-match") {
+                    string inm = (reqh.get("if-none-match", "") as string).trim()
+                    if inm == etag {
+                        return {status: 304, body: "", contentType: ct, headers: shs}
+                    }
+                }
+                // ①-b 时间戳弱校验：`If-Modified-Since` >= 文件 mtime ⇒ 304
+                //   （HTTP 日期只到秒，mtime 也按秒比 ⇒ 文件在同一秒内改两次不会误判为未变）
+                if reqh.has("if-modified-since") {
+                    int since = hd.epoch_of(reqh.get("if-modified-since", "") as string)
+                    if since >= 0 and since >= mtime {
+                        return {status: 304, body: "", contentType: ct, headers: shs}
+                    }
+                }
+
+                // ② 断点续传/拖动播放：`Range: bytes=a-b` ⇒ 206 + 只发那一段
+                if reqh.has("range") {
+                    Array[int] rg = _parse_range(reqh.get("range", "") as string, size)
+                    if rg.len() == 2 {
+                        int s0 = rg[0]
+                        int e0 = rg[1]
+                        shs.set("Content-Range",
+                                "bytes " + _str(s0) + "-" + _str(e0) + "/" + _str(size))
+                        shs.set("Accept-Ranges", "bytes")
+                        return {status: 206, file: fpath, offset: s0, length: e0 - s0 + 1,
+                                contentType: ct, headers: shs}
+                    }
+                    // 解析不了或越界 ⇒ 416（带上总长度，客户端才知道该从哪续）
+                    shs.set("Content-Range", "bytes */" + _str(size))
+                    return {status: 416, body: "", contentType: ct, headers: shs}
+                }
+
+                // ③ 大文件：交给 `_write_response` 分块读发（不整读进内存、不 gzip）
+                if size > STATIC_INLINE_MAX {
+                    shs.set("Accept-Ranges", "bytes")
+                    return {status: 200, file: fpath, offset: 0, length: size,
+                            contentType: ct, headers: shs}
+                }
+
+                // ④ 小文件：整读（能享受 gzip）
+                var data = ""
+                try {
+                    data = files.read(fpath)
+                } catch ex {
+                    return not_found()
+                }
+                shs.set("Accept-Ranges", "bytes")
+                return {status: 200, body: data, contentType: ct, headers: shs}
+            }
+            return not_found()
+        }
+    }
+
+    if pathMatched {
+        // ★ 2026-11-06：405 **必须带 `Allow`**（RFC 9110：告诉客户端"这个方法不行，能用哪些"）。
+        //   以前只回一句纯文本，客户端除了猜没法知道该换哪个方法。
+        if allow == "" { allow = "*" }
+        Dict ah = {}
+        ah.set("Allow", allow)
+        // OPTIONS = "这个路径能用什么方法" ⇒ 204 + Allow（RFC 9110 §9.3.7），
+        //   顺带让 CORS 预检有东西可看（跨域时还要自己加 Access-Control-* 头）
+        if method == "OPTIONS" {
+            return {status: 204, body: "", contentType: "text/plain; charset=utf-8", headers: ah}
+        }
+        return {status: 405, body: "405 Method Not Allowed",
+                contentType: "text/plain; charset=utf-8", headers: ah}
+    }
+    return not_found()
+}
+
+// 把方法名并入 Allow 值（去重 + 逗号分隔；`*` = 任意方法 ⇒ 直接覆盖）
+func _allow_add(string cur, string m): string {
+    if m == "*" or cur == "*" { return "*" }
+    if cur == "" { return m }
+    for cur.split(", ") to one {
+        if one == m { return cur }
+    }
+    return cur + ", " + m
+}
+
+// 注册静态目录（prefix 形如 "/assets"）
+export func static(Dict app, string prefix, string dir) {
+    Array[Dict] statics = app["statics"] as Array[Dict]
+    statics.add({prefix: prefix, dir: dir})
+    app.set("statics", statics)
+}

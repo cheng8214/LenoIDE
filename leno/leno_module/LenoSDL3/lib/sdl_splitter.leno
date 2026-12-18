@@ -1,0 +1,417 @@
+// sdl_splitter.leno — 可拖拽分割容器（Splitter / SplitPane）
+//
+// 主流 GUI 框架的标准组件：
+//   - Qt:     QSplitter
+//   - GTK:    GtkPaned
+//   - WPF:    GridSplitter
+//   - Web:    react-split-pane / CSS resize
+//
+// 设计要点：
+//   1. 两个子控件（first / second），中间一条可拖拽分割条
+//   2. 用比例（ratio 0.0~1.0）而非绝对像素存储分割位置 → 父容器缩放时自动适配
+//   3. 分割条有视觉反馈：默认细线、悬停高亮、拖拽时加粗
+//   4. 支持最小尺寸约束，防止某一侧被拖到不可用
+//   5. 命中区域比视觉分割条更宽（±4px），降低拖拽难度
+//
+// 用法：
+//   Splitter sp = SDL3.createSplitter({x:0, y:0, w:800, h:600, orientation:0, ratio:0.3})
+//   sp.set_first(navPanel)
+//   sp.set_second(table)
+//   // 或构造时传入：createSplitter({..., first:navPanel, second:table})
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import maths          // clamp / min（分割比例夹取，2026-11-01）
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_core.leno" as core; use core.SystemCursor
+import "sdl_widget.leno" as wgt; use wgt.(Widget, Tickable, HitTest, Visible)
+import "sdl_route.leno" as route    // ★ 2026-12-06：指针事件按命中投给子控件（不再广播）
+import "sdl_edit.leno" as edt; use edt.Edit
+import "sdl_layout.leno" as lay; use lay.(HBox, VBox, AnchorBox)
+import "sdl_panel.leno" as pnl; use pnl.Panel
+import "sdl_table.leno" as tbl; use tbl.Table
+import "sdl_treeview.leno" as tvlib; use tvlib.TreeView
+import "sdl_listbox.leno" as lbx; use lbx.ListBox     // ★ 2026-10-08：它的右键菜单要窗口尺寸（ListBox 不反向依赖本文件 ⇒ 无环 ✓）
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+use theme.Color
+
+
+export struct Splitter impl Widget, HitTest, Themeable, Tickable, Visible {
+    // ==================== 关联常量 ====================
+    const HORIZONTAL = 0   // 左右分割（分割条竖向，左右拖拽）
+    const VERTICAL   = 1   // 上下分割（分割条横向，上下拖拽）
+
+    float x = 0.0, y = 0.0, w = 400.0, h = 300.0
+    Widget? _first               // 第一侧子控件（左侧 / 上侧）
+    Widget? _second              // 第二侧子控件（右侧 / 下侧）
+    pri route.KidCapture cap     // ★ 2026-12-06：指针捕获（按下时命中哪一栏）
+    pri int    orientation = HORIZONTAL  // 方向（HORIZONTAL/VERTICAL）
+    pri float  ratio = 0.3          // 分割比例：第一侧占比 (0.0~1.0)
+    pri float  dividerW = 4.0       // 分割条视觉宽度
+    pri float  hitPad   = 4.0       // 命中区域额外宽度（视觉宽度两侧各加 _hitPad）
+    pri float  minFirst  = 80.0     // 第一侧最小尺寸
+    pri float  minSecond = 80.0     // 第二侧最小尺寸
+    bool   _dragging = false     // 是否正在拖拽分割条
+    pri bool   hover    = false     // 鼠标是否悬停在分割条上
+    // ★ 2026-12-06：面板显隐（视图菜单"工程资源管理器 / 属性面板"）。
+    //   隐藏一侧 ⇒ 另一侧占满整个区域、分割条不画也不可拖；只影响本层，比例保留着，
+    //   再显示时回到原来的 ratio（不会每次重开都变默认比例）。
+    pri bool hideFirst = false
+    pri bool hideSecond = false
+    pri float  dragStartRatio = 0.0 // 拖拽起始比例（用于计算偏移）
+    pri float  dragStartMouse = 0.0 // 拖拽起始鼠标坐标
+    // 分割条颜色
+    pri Color    divColor = #5A5F6EFF      // 默认分割条色
+    pri Color    hovColor = #3C96EBFF     // 悬停/拖拽高亮色
+    bool   _loaded = false
+    bool   enabled = true, visible = true
+    pri Ptr[u8] hwnd                   // 绑定的窗口句柄
+    pri int    winW = 0, winH = 0     // 窗口尺寸（供向下传递）
+    // ★ 2026-10-13：**重排去重**用的"上次几何" —— `process` 与 `render` 各调一次 `relayout()`，
+    //   而两者看到的是同一组 (x,y,w,h,ratio) ⇒ 第二次纯属白做 ✗（子控件的 set_pos/set_size 被白调一遍 ✓）
+    pri float lastX = -1.0, lastY = -1.0, lastW = -1.0, lastH = -1.0, lastRatio = -1.0
+    pri bool  lastHideF = false
+    pri bool  lastHideS = false
+
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        divColor = th.border
+        hovColor = th.accent
+        x           = opts.get("x", 0)
+        y           = opts.get("y", 0)
+        w           = opts.get("w", 400)
+        h           = opts.get("h", 300)
+        orientation = opts.get("orientation", HORIZONTAL)
+        ratio       = opts.get("ratio", 0.3)
+        dividerW    = opts.get("sep_width", 4)
+        hitPad      = opts.get("hit_pad", 4)
+        minFirst    = opts.get("min_first", 80)
+        minSecond   = opts.get("min_second", 80)
+        // 颜色：opts 未传则保持默认值
+        if opts.get("sep_color") is Color => t { divColor = t }
+        if opts.get("hover_color") is Color => t { hovColor = t }
+        // 构造时传入子控件
+        var f = opts.get("first")
+        if f is Widget { _first = f }
+        var s = opts.get("second")
+        if s is Widget { _second = s }
+        // ★ 2026-12-05：**不要在这里 clamp**。构造时 w 还是 opts 的占位值（默认 400），
+        //   而 min_first/min_second 按 1440 的窗口设计 ⇒ 会把用户要的 0.8 永久压成 0.4，
+        //   之后 set_size 再大也回不来（LenoIDE 实测：outer 设 0.80，窗口 1440，实际第一侧 574）。
+        //   ratio 只保存"期望比例"，真正的夹取放到 divider_pos()（按当前尺寸算）。
+        _loaded = true
+    }
+
+    // ==================== 子控件管理 ====================
+    // ⚠ 换子控件要**作废 `relayout` 的去重缓存**（几何没变、但"排的是谁"变了 ✓）
+    func set_first(Widget c)  { _first = c;  lastX = -1.0; if hwnd != null { pass_hwnd(c, hwnd) } }
+    func set_second(Widget c) { _second = c; lastX = -1.0; if hwnd != null { pass_hwnd(c, hwnd) } }
+
+    func _bind_window(Ptr[u8] hwnd) {
+        self.hwnd = hwnd      // 形参遮蔽字段 ⇒ 必须显式 self.
+        var f = _first;  if f is Widget { pass_hwnd(f, hwnd) }
+        var s = _second; if s is Widget { pass_hwnd(s, hwnd) }
+    }
+    // ★ 新增：绑定窗口句柄和尺寸，并向下传递
+    func _bind_window_size(Ptr[u8] hwnd, int ww, int hh) {
+        self.hwnd = hwnd; winW = ww; winH = hh   // 同上：hwnd 形参遮蔽字段
+        var f = _first;  if f is Widget { pass_hwnd_size(f, hwnd, ww, hh) }
+        var s = _second; if s is Widget { pass_hwnd_size(s, hwnd, ww, hh) }
+    }
+    pri func pass_hwnd(Widget c, Ptr[u8] hwnd) {
+        lay.passWindowHandle(c, hwnd)
+    }
+    pri func pass_hwnd_size(Widget c, Ptr[u8] hwnd, int ww, int hh) {
+        switch c {
+            case is Edit { c.set_window(hwnd); c.set_window_size(ww, hh); return }
+            case is Splitter { c._bind_window_size(hwnd, ww, hh); return }
+            case is HBox, VBox, AnchorBox, Panel { c._bind_window(hwnd); return }
+            case is TreeView { c.set_window_handle(hwnd); c.set_window(ww, hh); return }
+            case is Table { c.set_window_handle(hwnd); c.set_window_size(ww, hh); return }
+            case is ListBox { c.set_window_handle(hwnd); c.set_window_size(ww, hh); return }
+        }
+        // ★ 未识别的容器类型（ScrollView/TabControl/SpinBox/GroupBox 等）通过统一函数传递窗口句柄
+        lay.passWindowHandle(c, hwnd)
+    }
+
+    // ==================== 尺寸接口 ====================
+    func get_w(): float { return w }
+    func get_h(): float { return h }
+    // ★ 2026-10-29 反哺：⚠ 语义 = 「**悬停在分割条上**」（拖拽高亮用的就是它），
+    //   不是"鼠标在控件矩形内" ✓
+    func is_hover(): bool { return hover }
+    func get_x(): float { return x }
+    func get_y(): float { return y }
+    func set_pos(float px, float py) { x = px; y = py }
+    // ⚠ 这里**不能 clamp**：布局系统会先用占位尺寸调一次 set_size，再改成真实尺寸；
+    //   早期 clamp 会把期望比例改写掉（见 set() 的注释）。夹取统一在 divider_pos() 做。
+    func set_size(float sw, float sh) { w = sw; h = sh }
+    func set_enabled(bool e) { enabled = e }
+    func set_visible(bool v) { visible = v }
+    func is_visible(): bool { return visible }
+
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + w and my >= y and my <= y + h
+    }
+
+    // ==================== 比例管理 ====================
+    pri func clamp_ratio() {
+        // ★ 2026-11-01：横竖两个分支原来是同一段 clamp 抄了两遍 ⇒ 用 maths.min/clamp 收成一份
+        float span = if orientation == HORIZONTAL then w else h
+        if span <= 0.0 { return }    // 占位尺寸（w:0），等布局系统下发实际尺寸后再 clamp
+        float lo = minFirst / span
+        float hi = 1.0 - minSecond / span
+        lo = maths.min(lo, hi)   // 空间太小 ⇒ 上下界合一（与原来的 `if lo > hi { lo = hi }` 等价 ✓）
+        ratio = maths.clamp(ratio, lo, hi)
+    }
+
+    // ★ 2026-12-06：运行时改比例要顺手作废 relayout 去重缓存并请求重绘，
+    //   否则调用方设了比例得等下一次鼠标事件才看见变化（设计器切页拉高面板时很明显）。
+    func set_ratio(float r) {
+        if ratio == r { return }
+        ratio = r
+        lastX = -1.0
+        core.markFrameRedraw()
+    }
+    func get_ratio(): float { return ratio }
+
+    // ==================== 面板显隐（2026-12-06）====================
+    // 只隐藏"这一侧的内容"：另一侧自动占满，分割条不画、不能拖；ratio 保留。
+    func set_first_visible(bool v) {
+        hideFirst = not v
+        lastX = -1.0            // 作废 relayout 去重缓存（几何没变但排谁变了）
+        core.markFrameRedraw()
+    }
+    func set_second_visible(bool v) {
+        hideSecond = not v
+        lastX = -1.0
+        core.markFrameRedraw()
+    }
+    func is_first_visible(): bool  { return not hideFirst }
+    func is_second_visible(): bool { return not hideSecond }
+
+    // 分割条位置（主轴坐标）
+    pri func divider_pos(): float {
+        // ★ 2026-12-05：按**当前**尺寸夹取（ratio 保存的是期望比例，不能被早期的占位尺寸改写）。
+        float span = w
+        float origin = x
+        if orientation != HORIZONTAL { span = h; origin = y }
+        if span <= 0.0 { return origin }
+        float lo = minFirst / span
+        float hi = 1.0 - minSecond / span
+        if lo > hi { lo = hi }
+        float r = maths.clamp(ratio, lo, hi)
+        return origin + span * r
+    }
+
+    // 命中检测：鼠标是否在分割条可拖拽区域
+    func _in_divider(float mx, float my): bool {
+        if hideFirst or hideSecond { return false }   // 单侧隐藏时没有分割条
+        float dp = divider_pos()
+        float half = dividerW / 2.0 + hitPad
+        if orientation == HORIZONTAL {
+            return mx >= dp - half and mx <= dp + half and my >= y and my <= y + h
+        }
+        return my >= dp - half and my <= dp + half and mx >= x and mx <= x + w
+    }
+
+    // ==================== 布局计算 ====================
+    pri func relayout() {
+        // ★ 2026-10-13：**只在几何真的变了时才重排** —— `process` 与 `render` 都会调到这里，
+        //   两次的 (x,y,w,h,ratio) 完全一样 ⇒ 第二次纯做无用功 ✗
+        //   判据安全：两个子控件的尺寸**只由这五个值决定**（按 ratio 切，与子控件自身自然尺寸无关 ✓）
+        //   2026-12-06：显隐也进判据（否则切显隐后不重排）。
+        if x == lastX and y == lastY and w == lastW and h == lastH and ratio == lastRatio
+           and hideFirst == lastHideF and hideSecond == lastHideS { return }
+        lastX = x; lastY = y; lastW = w; lastH = h; lastRatio = ratio
+        lastHideF = hideFirst; lastHideS = hideSecond
+        bool showF = not hideFirst
+        bool showS = not hideSecond
+        if not showF and not showS { return }
+
+        float dp = divider_pos()
+        var f = _first
+        var s = _second
+        if orientation == HORIZONTAL {
+            // 水平：first 在左，second 在右
+            if showF and showS {
+                float fw = dp - x - dividerW / 2.0
+                float sx = dp + dividerW / 2.0
+                float sw = (x + w) - sx
+                if fw < 0.0 { fw = 0.0 }
+                if sw < 0.0 { sw = 0.0 }
+                if f is Widget { f.set_pos(x, y); f.set_size(fw, h) }
+                if s is Widget { s.set_pos(sx, y); s.set_size(sw, h) }
+            } eif showF {
+                if f is Widget { f.set_pos(x, y); f.set_size(w, h) }
+            } else {
+                if s is Widget { s.set_pos(x, y); s.set_size(w, h) }
+            }
+        } else {
+            // 垂直：first 在上，second 在下
+            if showF and showS {
+                float fh = dp - y - dividerW / 2.0
+                float sy = dp + dividerW / 2.0
+                float sh = (y + h) - sy
+                if fh < 0.0 { fh = 0.0 }
+                if sh < 0.0 { sh = 0.0 }
+                if f is Widget { f.set_pos(x, y); f.set_size(w, fh) }
+                if s is Widget { s.set_pos(x, sy); s.set_size(w, sh) }
+            } eif showF {
+                if f is Widget { f.set_pos(x, y); f.set_size(w, h) }
+            } else {
+                if s is Widget { s.set_pos(x, y); s.set_size(w, h) }
+            }
+        }
+    }
+
+    // ==================== 交互 ====================
+    // ★ 2026-12-04（用户实测反哺）：**转发每帧推进**给两侧子控件。
+    //   缺了这一条，放在 Splitter 里的 Table / TreeView **滚轮完全不动** ——
+    //   滚轮的 tick 由窗口沿 Tickable 链推进，而 Splitter 当时只 impl Widget/Themeable
+    //   ⇒ 链条在这里断开，子控件的 ScrollPhys 永远不被积分（不报错、只是不滚）。
+    func tick(float dt): bool {
+        bool m = false
+        if not hideFirst {
+            var f = _first;  if f is Tickable => t { if t.tick(dt) { m = true } }
+        }
+        if not hideSecond {
+            var s = _second; if s is Tickable => t { if t.tick(dt) { m = true } }
+        }
+        return m
+    }
+
+    func process(Event ev) {
+        if not _loaded or not enabled or not visible { return }
+        // ⚠ 别在这里改 `hover`：它在本控件里的语义是「**悬停在分割条上**」（拖拽高亮靠它），
+        //   不是"鼠标在控件矩形内" ⇒ 直接暴露给 is_hover() 即可 ✓
+        relayout()
+
+        // 窗口失焦：拖拽/悬停状态归零（丢 up 事件时不留"粘手"状态）
+        if ev.isWindowFocusLost() {
+            _dragging = false
+            hover = false
+        }
+
+        var[float, float](mx, my) = ev.mousePos()
+        if ev.isMouseWheel() { mx = ev.wheelMouseX(); my = ev.wheelMouseY() }
+
+        // 拖拽中：优先处理（即使鼠标移出分割条区域也继续跟随）
+        if _dragging {
+            // ★ 2026-12-06：窗口外松开可能收不到 up ⇒ 用实时左键状态兜底，别让分割条"粘手"
+            if ev.isMouseMotion() and not core.mouseLeftDown() {
+                _dragging = false
+                core.markFrameRedraw()
+                return
+            }
+            if ev.isMouseButtonUp() {
+                _dragging = false
+                core.markFrameRedraw()
+                return
+            }
+            if ev.isMouseMotion() {
+                if orientation == HORIZONTAL {
+                    float delta = mx - dragStartMouse
+                    float newRatio = dragStartRatio + delta / w
+                    ratio = newRatio
+                } else {
+                    float delta = my - dragStartMouse
+                    float newRatio = dragStartRatio + delta / h
+                    ratio = newRatio
+                }
+                clamp_ratio()
+                core.markFrameRedraw()
+                return
+            }
+        }
+
+        // 弹层捕获：事件落在他人弹层范围内时，跳过自身交互（悬停/拖拽开始），
+        // 但仍转发给子控件——子控件可能拥有该弹层（如 Table 的右键菜单），需要接收事件。
+        // 各子控件在 process 内自行通过 inPopupCapture 守卫，与 TabControl/Panel 的处理方式一致。
+        bool inPopup = core.inPopupCapture(mx, my)
+        if not inPopup {
+            // 悬停检测
+            if ev.isMouseMotion() {
+                bool prevHover = hover
+                hover = _in_divider(mx, my)
+                if hover != prevHover { core.markFrameRedraw() }
+                else { core.markFrameMotion() }
+                if hover {
+                    if orientation == HORIZONTAL { core.requestCursor(SystemCursor.EW_RESIZE) }
+                    else { core.requestCursor(SystemCursor.NS_RESIZE) }
+                }
+            }
+
+            // 开始拖拽
+            if ev.isMouseButtonDown() and _in_divider(mx, my) {
+                _dragging = true
+                if orientation == HORIZONTAL { dragStartMouse = mx } else { dragStartMouse = my }
+                dragStartRatio = ratio
+                core.markFrameRedraw()
+                return   // 拖拽开始时不转发事件给子控件
+            }
+        } else {
+            // 弹层打开时清除悬停状态，避免分割条残留高亮
+            hover = false
+        }
+
+        // 转发事件给子控件（非拖拽时；隐藏的一侧不参与 ✓）
+        // ★ 2026-12-06：命中路由 + 指针捕获（按下即捕获；拖出控件/容器也收得到移动与松开）
+        var fa = _first
+        var fb = _second
+        if hideFirst { fa = null }
+        if hideSecond { fb = null }
+        route.fan_cap2(fa, fb, ev, cap)
+    }
+
+    // ==================== 渲染 ====================
+    func render(Renderer r) {
+        if not _loaded or not visible { return }
+        relayout()
+
+        // 渲染子控件（隐藏的一侧不画）
+        if not hideFirst {
+            var f = _first;  if f is Widget { f.render(r) }
+        }
+        if not hideSecond {
+            var s = _second; if s is Widget { s.render(r) }
+        }
+
+        // 渲染分割条（单侧隐藏时没有分割条）
+        if hideFirst or hideSecond { return }
+        float dp = divider_pos()
+        Color dc = divColor
+        float dw = dividerW
+        if hover or _dragging {
+            dc = hovColor
+            dw = dividerW + 1.0   // 悬停/拖拽时稍粗
+        }
+        r.setColor(dc)
+        if orientation == HORIZONTAL {
+            // 竖向分割条
+            r.fillRect(dp - dw / 2.0, y, dw, h)
+        } else {
+            // 横向分割条
+            r.fillRect(x, dp - dw / 2.0, w, dw)
+        }
+    }
+
+    func dispose() {
+        var f = _first;  if f is Widget { f.dispose() }
+        var s = _second; if s is Widget { s.dispose() }
+    }
+
+// ==================== 运行时主题切换 ====================
+func applyTheme(Theme t) {
+divColor = t.border
+hovColor = t.accent
+// 子控件的递归由 Window._applyThemeWidget 统一处理
+}
+}
+
+// 工厂
+export func createSplitter(Dict opts): Splitter {
+    Splitter sp = new Splitter(); sp.set(opts); return sp
+}
+
+

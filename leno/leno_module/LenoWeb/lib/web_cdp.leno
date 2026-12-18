@@ -1,0 +1,1277 @@
+// web_cdp.leno — 驱动真实浏览器（Chrome/Edge）的 CDP 客户端 + 进程管理
+//
+// 为什么是这条路（而不是 WebView2）：见 README「动态渲染」。一句话——
+//   Windows 上 Edge 系统自带（等于 100% 有）、且同样覆盖 macOS/Linux；
+//   Playwright/Puppeteer/Selenium 走的也是"外部浏览器 + CDP"这条同路。
+//
+// 本文件负责：
+//   1. 找浏览器（LENO_BROWSER 环境变量 → Edge → Chrome → 常见路径）
+//   2. 拉起（headless + 独立 `--user-data-dir` + 自选空闲端口）并等它就绪
+//   3. 走 `/json/*` HTTP 端点拿目标页/版本信息（自己用 sockets 拼 HTTP，不依赖 libcurl）
+//   4. 走 WebSocket（`web_ws`）发 CDP 命令、等事件
+//   5. 收尾：`Browser.close` + **按 `_spawn` 的句柄 `_kill` 收整棵树**（2026-10-07 起）
+//
+// ⚠ 两个必须知道的现实约束（2026-10-06 实测 / 官方变更）：
+//   · **Chrome/Edge 136+**：`--remote-debugging-port` 对**默认用户目录不再生效**，
+//     必须配 `--user-data-dir=<独立目录>`。本模块本来就建临时目录（不碰用户的浏览器）。
+//   · `--user-data-dir` 的路径会出现在进程命令行里 ⇒ 它同时是"这是我们的浏览器"的核对标记
+//     （见 `_verifyOwnership`）。**绝不能** `taskkill /IM msedge.exe`：那会杀掉用户自己的浏览器。
+//
+// ★ 生命周期（2026-10-07 重做，起因是一次真实事故）：拉起改用 `_spawn(exe, args)` —— 它
+//   **返回句柄**，收尾用 `_kill(handle)` 收掉整棵树。此前用 `_exec("cmd /c start …")` 是
+//   **丢掉句柄**：`start` 让浏览器脱离父子关系，事后只能从 `netstat` 文本里猜 PID、或按命令行
+//   扫全场去把它找回来（实测一轮漏下 45 个进程），而且父进程一崩就再也管不着。
+//   现在有两条硬保证：① 只杀自己 spawn 的那个；② Leno 进程退出（**含崩溃 / 被强杀**）时，
+//   内核会连它一起收掉（Job Object 的 KILL_ON_JOB_CLOSE，见 `_spawn` 文档）。
+
+import maths
+import strings
+import files
+import dirs
+import "FS" as fsx          // _removeDir 用 FS.rmtree（2026-11-10：不再 shell 出去 rmdir）
+import jsons
+import times
+import sockets
+import "web_ws.leno" as webws
+import "Containers" as ct      // events 用 ct.Deque（两端 O(1)，按 method 领取只搬一条）
+
+// 未领取事件（别人的响应）的保留上限。事件正常情况下 waitEvent/_drain 很快会领走，
+// 但调用方若只发命令不等事件（如只截图、只看返回值），这个数组会**无限增长** ⇒ 封顶丢最旧。
+// ★ 2026-11-24：原来没有上限（长跑的无头浏览器会话里是真的会涨）。
+const CDP_EVENTS_MAX = 256
+
+use webws.(WsClient)
+// ⚠ `Channel` / `Socket` 这类**原生类型**全局可见，不需要（也不能）`use`
+
+// ==================== 类型 ====================
+
+export struct BrowserConfig {
+    string exe = ""            // 浏览器可执行文件；"" ⇒ 自动发现（或 LENO_BROWSER）
+    bool headless = true
+    string startUrl = ""       // 启动时的首页（给 "" 用 about:blank）
+    string userDataDir = ""    // "" ⇒ 自动建临时目录；给了就持久化（可复用登录态）
+    int port = 0               // 0 ⇒ 自动挑空闲端口
+    int windowWidth = 1280
+    int windowHeight = 800
+    int readyTimeoutMs = 20000 // 等 DevTools 端口就绪的上限
+    string extraArgs = ""      // 追加参数（空格分隔）
+    string proxy = ""          // 例 "http://127.0.0.1:8080" ⇒ --proxy-server
+    // ---- 反检测（对强反爬站点建议开：默认关，因为注入脚本毕竟改了页面环境）----
+    bool stealth = false
+    string userAgent = ""      // "" ⇒ stealth 时按浏览器版本自动生成（抹掉 HeadlessChrome 字样）
+    string languages = "zh-CN,zh;q=0.9,en;q=0.8"
+    // 启动前**可用提交内存**下限（MB）：低于它就拒绝启动（0 = 不检查）
+    //   为什么要这道闸门：2026-10-07 的两次蓝屏 `0xEF` 都发生在"批量拉起浏览器"的瞬间，
+    //   而本机页面文件只有 2.9GB（提交上限 34.66GB）⇒ 多实例堆积时余量很小。
+    //   宁可拒绝渲染（上层会回退静态结果，见 crawler 的 render_mode），也不把用户机器拖崩。
+    int minFreeCommitMb = 1024
+}
+
+export struct Browser {
+    bool ok = false
+    string error = ""
+    string exe = ""
+    int port = 0
+    string userDataDir = ""
+    string version = ""        // 例："Edg/154.0.4258.53" / "Chrome/141.0.xxxx"
+    string wsUrl = ""          // 浏览器级 webSocketDebuggerUrl
+    bool headless = true
+    int pid = 0                // 尽量取（`SystemInfo.getProcessInfo`），取不到为 0
+    int handle = 0             // `_spawn` 返回的**进程句柄**（收整棵树全靠它；0 = 没有）
+    string pageTargetId = ""   // **我们自己创建的**页面 target（渲染操作都落在它上面）
+    // 临时 profile 目录是不是我们建的：是 ⇒ 关闭时连目录一起删
+    // （实测不删会堆积：一轮调试下来 TEMP 里躺了 99 个 leno-cdp-* 目录）
+    bool tempProfile = false
+    // 反检测配置（launch 时从 config 拷过来，渲染每个页面时按它准备环境）
+    bool stealth = false
+    string userAgent = ""
+    string languages = ""
+}
+
+export struct CdpClient {
+    WsClient ws
+    int nextId = 1
+    // 等响应期间收到的事件，按到达顺序留着（waitEvent 会来领）。
+    // ★ 2026-11-24：`Array[string]` → `ct.Deque[string]`。原来"领走某个事件"要重建整个数组
+    //   （O(n) 拷贝）、超上限也是 `remove(0)`；换成双端队列后入队/丢最旧都是 O(1)，
+    //   "按 method 领走"走 `remove_at(i)`（本来就 O(n)，但只搬这一条，不再重建）。
+    ct.Deque[string] events
+    bool ok = false
+    string error = ""
+    // 主文档 HTTP 状态码：从 `Network.responseReceived`（type == "Document"）里顺手记下。
+    // 存在的意义见 RenderResult.status —— 那个字段以前永远是 0（没人填）。
+    int docStatus = 0
+}
+
+export struct RenderResult {
+    bool ok = false
+    string html = ""
+    string title = ""
+    string url = ""
+    string error = ""
+    int ms = 0
+    int status = 0             // 主文档 HTTP 状态码（拿不到为 0）
+}
+
+// ==================== 浏览器发现 ====================
+
+func _envOr(string name, string def): string {
+    string v = _env(name)
+    if v == null or v == "" { return def }
+    return v
+}
+
+// 返回浏览器可执行文件路径；找不到返回 ""
+export func findBrowser(): string {
+    string envPath = _envOr("LENO_BROWSER", "")
+    if envPath != "" and files.exists(envPath) { return envPath }
+    string local = _envOr("LOCALAPPDATA", "")
+
+    Array[string] cands = []
+    // Windows：Edge 优先（系统自带，装机面最大），再 Chrome
+    string pf = _envOr("ProgramFiles", "C:\\Program Files")
+    string pf86 = _envOr("ProgramFiles(x86)", "C:\\Program Files (x86)")
+    cands.add(pf86 + "\\Microsoft\\Edge\\Application\\msedge.exe")
+    cands.add(pf + "\\Microsoft\\Edge\\Application\\msedge.exe")
+    cands.add(pf + "\\Google\\Chrome\\Application\\chrome.exe")
+    cands.add(pf86 + "\\Google\\Chrome\\Application\\chrome.exe")
+    if local != "" {
+        cands.add(local + "\\Google\\Chrome\\Application\\chrome.exe")
+    }
+    // macOS
+    cands.add("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    cands.add("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")
+    cands.add("/Applications/Chromium.app/Contents/MacOS/Chromium")
+    // Linux
+    cands.add("/usr/bin/google-chrome")
+    cands.add("/usr/bin/google-chrome-stable")
+    cands.add("/usr/bin/chromium")
+    cands.add("/usr/bin/chromium-browser")
+    cands.add("/usr/bin/microsoft-edge")
+    cands.add("/snap/bin/chromium")
+
+    for cands.len() to i {
+        if files.exists(cands[i]) { return cands[i] }
+    }
+    return ""
+}
+
+// ==================== 内部：进程 / 端口 / HTTP ====================
+
+// 唯一的临时目录标记：既是 profile 目录名，也是"我们的浏览器进程"的识别标记
+func _token(): string {
+    return "leno-cdp-" + times.ns()
+}
+
+// 从 lo 起找一个空闲端口（连得上说明被占用）
+// ⚠ 形参不能叫 `from` / `to`：`to` 是 `for a:b to i` 的关键字
+func _pickFreePort(int lo, int hi): int {
+    int p = lo
+    while p <= hi {
+        Socket s = sockets.connect("127.0.0.1", p)
+        if s == null { return p }
+        s.close()
+        p++
+    }
+    return 0
+}
+
+// 极简 HTTP/1.1 GET（只给本机 DevTools 端点用；不依赖 libcurl）
+//
+// 两个实测过的要点：
+//   ① Host 头**必须带端口**：Chromium 的 `/json/*` 会按 Host 头拼 `webSocketDebuggerUrl`，
+//      写成 `Host: 127.0.0.1` 会拿回 `ws://127.0.0.1/devtools/...`（端口丢了 ⇒ 后面去连 80）
+//   ② **必须按 Content-Length 收尾**：Chromium 无视我们的 `Connection: close`（HTTP/1.1
+//      默认长连接）⇒ 只靠"读到断开/超时"会**白等一个超时**（实测每次 3s，把抓一页拖到 3.5s）
+func _httpGet(int port, string path, int timeoutMs): string {
+    Socket s = sockets.connect("127.0.0.1", port)
+    if s == null { return "" }
+    int slice = timeoutMs
+    if slice > 1000 { slice = 1000 }        // 单次 recv 的超时；总预算另用 deadline 控
+    s.set_timeout(slice)
+    s.send("GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nConnection: close\r\n\r\n")
+
+    string buf = ""
+    int deadline = _int(times.ms()) + timeoutMs
+    int headEnd = -1
+    while headEnd < 0 {
+        if _int(times.ms()) > deadline { break }
+        string got = s.recv(65536)
+        // ⚠ recv 超时/关闭返回 **null**（不是空串）⇒ 必须显式判 null
+        if got == null or got.byte_len() == 0 { break }
+        buf = buf + got
+        headEnd = strings.byte_find(buf, "\r\n\r\n", 0)
+    }
+    if headEnd < 0 {
+        s.close()
+        return ""
+    }
+    int bodyStart = headEnd + 4
+    int want = _contentLength(buf, headEnd)
+    if want >= 0 {
+        while buf.byte_len() - bodyStart < want {
+            if _int(times.ms()) > deadline { break }
+            string more = s.recv(65536)
+            if more == null or more.byte_len() == 0 { break }
+            buf = buf + more
+        }
+        s.close()
+        int avail = buf.byte_len() - bodyStart
+        if avail < want { want = avail }
+        return strings.byte_slice(buf, bodyStart, (bodyStart + want) - 1)
+    }
+    // 没有 Content-Length（很少见）：退回"读到断开/超时"
+    while true {
+        if _int(times.ms()) > deadline { break }
+        string got2 = s.recv(65536)
+        if got2 == null or got2.byte_len() == 0 { break }
+        buf = buf + got2
+    }
+    s.close()
+    return strings.byte_slice(buf, bodyStart, buf.byte_len())
+}
+
+// 从响应头里取 Content-Length（找不到返回 -1）
+func _contentLength(string head, int headEnd): int {
+    string h = strings.byte_slice(head, 0, headEnd - 1)
+    string lower = strings.to_lower(h)
+    int idx = strings.byte_find(lower, "content-length:", 0)
+    if idx < 0 { return -1 }
+    int p = idx + 15
+    string digits = ""
+    while p < h.byte_len() {
+        int c = h.byte(p)
+        if c < 48 or c > 57 { break }
+        digits = digits + strings.char(c)
+        p++
+    }
+    if digits == "" { return -1 }
+    return _int(digits)
+}
+
+// 等 DevTools 端点就绪（返回 /json/version 的 JSON；超时返回 ""）
+func _waitReady(int port, int timeoutMs): string {
+    int t0 = _int(times.ms())
+    while _int(times.ms()) - t0 < timeoutMs {
+        string ver = _httpGet(port, "/json/version", 800)
+        if ver != "" and strings.has(ver, "webSocketDebuggerUrl") { return ver }
+        _sleepMs(50)
+    }
+    return ""
+}
+
+// 让当前线程睡一会儿（没有 sleep 内建 ⇒ 用 times 空转；50ms 级别的等待够用）
+func _sleepMs(int ms) {
+    int t0 = _int(times.ms())
+    while _int(times.ms()) - t0 < ms {
+        // 空转（每次循环都会调 native times.ms，代价很小）
+    }
+}
+
+// 拼命令行（headless 新式写法；Chrome/Edge 通用）
+func _buildArgs(BrowserConfig cfg, int port, string udd): string {
+    string a = ""
+    if cfg.headless { a = a + "--headless=new " }
+    a = a + "--remote-debugging-port=" + port + " "
+    a = a + "--user-data-dir=\"" + udd + "\" "
+    a = a + "--no-first-run --no-default-browser-check --disable-extensions --disable-gpu "
+    // 关掉这些"自带噪音"：Edge 首启会弹 edge://sync-confirmation-dialog/ 之类的内部页，
+    // 干扰"哪个 page target 才是我们的页面"的判断（有 targetId 精确匹配兜底，但仍少扰为妙）
+    a = a + "--disable-sync --disable-background-networking --no-service-autorun --disable-default-apps "
+    // ⚠ **后台标签的定时器节流**：Chrome 把隐藏标签里的 setTimeout 钳到 ≥1s。
+    //   批量渲染时只有第一个 tab 是活跃的，其余都在后台 ⇒ 页面里"60ms 后写内容"的脚本迟迟不执行，
+    //   取值就拿到半成品（**实测踩过**：同一条 URL 单独渲染正常、批量渲染缺内容）。
+    //   这几条是 Playwright/Puppeteer 的同款处理；另配 CDP 的 Emulation.setFocusEmulationEnabled。
+    a = a + "--disable-background-timer-throttling --disable-backgrounding-occluded-windows "
+    a = a + "--disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion "
+    a = a + "--window-size=" + cfg.windowWidth + "," + cfg.windowHeight + " "
+    if cfg.proxy != "" {
+        a = a + "--proxy-server=" + cfg.proxy + " "
+    }
+    if cfg.stealth {
+        // 这一条是"抹掉 navigator.webdriver"的**源头**做法（比在 JS 里覆盖它更干净）
+        a = a + "--disable-blink-features=AutomationControlled "
+        string lang = cfg.languages
+        int semi = strings.byte_find(lang, ";", 0)
+        int comma = strings.byte_find(lang, ",", 0)
+        int cut = -1
+        if comma >= 0 { cut = comma }
+        if semi >= 0 and (cut < 0 or semi < cut) { cut = semi }
+        if cut > 0 { lang = strings.byte_slice(lang, 0, cut - 1) }
+        if lang != "" { a = a + "--lang=" + lang + " " }
+    }
+    if cfg.extraArgs != "" { a = a + cfg.extraArgs + " " }
+    if cfg.startUrl != "" { a = a + "\"" + cfg.startUrl + "\" " }
+    return strings.trim(a)
+}
+
+// 拉起浏览器 —— 直接用**内建** `_spawn(exe, args)`（返回句柄；不等待，浏览器是常驻进程）
+//
+// ⚠ 这里原先是一个同名的局部函数：`_exec("cmd /c start \"\" \"exe\" args")`（POSIX 用 `sh -c … &`）。
+//   名字与内建 `_spawn` **撞了**（会遮蔽它），而且语义正是要修掉的那个：`start` 让浏览器脱离
+//   父子关系 ⇒ 拿不到句柄 ⇒ 收尾只能去系统里"猜"（见下面收尾段落的说明）。2026-10-07 删掉。
+
+func _isWindows(): bool {
+    // dirs.sep() 在 Windows 返回 "\"，POSIX 返回 "/"（见 dirs 模块）
+    return dirs.sep() == "\\"
+}
+
+// ==================== 反检测（stealth）====================
+
+func _platform(): string {
+    if _isWindows() { return "Win32" }
+    return "Linux x86_64"
+}
+
+// 按浏览器版本号拼一个**正常**的 UA。
+// 为什么要这一步：headless 默认 UA 里带 "HeadlessChrome/154.0.0.0" —— 白送一个特征。
+func _defaultUa(string version): string {
+    string v = version
+    bool isEdge = false
+    if strings.has(v, "Edg/") {
+        isEdge = true
+        v = strings.byte_slice(v, 4, v.byte_len())
+    } else if strings.has(v, "Chrome/") {
+        v = strings.byte_slice(v, 7, v.byte_len())
+    }
+    string base = ""
+    if _isWindows() {
+        base = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + v + " Safari/537.36"
+    } else {
+        base = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + v + " Safari/537.36"
+    }
+    if isEdge { base = base + " Edg/" + v }
+    return base
+}
+
+// 注入到**每个新文档**里的反检测脚本（在页面自身脚本之前执行）。
+// ⚠ 这是**手工拼的 JS 字符串**：括号计数极易错，而错了以后 `Runtime.evaluate` /
+//   注入都只会静默失效（`addScriptToEvaluateOnNewDocument` 甚至不报错）。
+//   所以测试里有一条 `stealthSelfTest` 断言（把脚本丢进 try/eval 里跑一遍）——
+//   实测就是靠它抓到"三个 defineProperty 各少一个 `}`"这个错。
+//
+// 只做"抹掉无头特征"这一类，不做指纹伪造的军备竞赛：
+//   navigator.webdriver / languages / plugins / mimeTypes / hardwareConcurrency /
+//   window.chrome / WebGL 的 UNMASKED_VENDOR|RENDERER / permissions.query('notifications')
+func _stealthJs(): string {
+    string js = "(function(){"
+    js = js + "try{Object.defineProperty(navigator,'webdriver',{get:function(){return undefined;}});}catch(e){}"
+    js = js + "try{Object.defineProperty(navigator,'languages',{get:function(){return ['zh-CN','zh','en'];}});}catch(e){}"
+    js = js + "try{Object.defineProperty(navigator,'plugins',{get:function(){return [{name:'Chrome PDF Plugin'},{name:'Chrome PDF Viewer'},{name:'Native Client'}];}});}catch(e){}"
+    js = js + "try{Object.defineProperty(navigator,'mimeTypes',{get:function(){return [{type:'application/pdf'}];}});}catch(e){}"
+    js = js + "try{Object.defineProperty(navigator,'hardwareConcurrency',{get:function(){return 8;}});}catch(e){}"
+    js = js + "try{Object.defineProperty(navigator,'deviceMemory',{get:function(){return 8;}});}catch(e){}"
+    js = js + "try{if(!window.chrome){window.chrome={runtime:{},app:{isInstalled:false},csi:function(){},loadTimes:function(){}};}}catch(e){}"
+    js = js + "try{var g=WebGLRenderingContext.prototype.getParameter;"
+    js = js + "WebGLRenderingContext.prototype.getParameter=function(p){"
+    js = js + "if(p===37445)return 'Intel Inc.';if(p===37446)return 'Intel Iris OpenGL Engine';return g.apply(this,arguments);};}catch(e){}"
+    js = js + "try{var g2=WebGL2RenderingContext.prototype.getParameter;"
+    js = js + "WebGL2RenderingContext.prototype.getParameter=function(p){"
+    js = js + "if(p===37445)return 'Intel Inc.';if(p===37446)return 'Intel Iris OpenGL Engine';return g2.apply(this,arguments);};}catch(e){}"
+    js = js + "try{var q=navigator.permissions.query.bind(navigator.permissions);"
+    js = js + "navigator.permissions.query=function(a){"
+    js = js + "if(a&&a.name==='notifications'){return Promise.resolve({state:'default',onchange:null});}return q(a);};}catch(e){}"
+    js = js + "})();"
+    return js
+}
+
+// 反检测脚本源码（导出给测试/诊断用：可以手动 evaluate 一次看它到底有没有效果）
+export func stealthSource(): string {
+    return _stealthJs()
+}
+
+// 自检：把脚本放进 try/eval 里跑一遍。返回 "ok" 或 "ERR:<原因>"。
+// 为什么需要它：`Runtime.evaluate` 遇到**语法错误**只是返回异常详情 —— 我们的 evaluate
+// 只看 value ⇒ 会静默返回空串，于是"注入没生效"完全没有线索（实测就这么卡了一轮）。
+export func stealthSelfTest(CdpClient c): string {
+    string js = "(function(){try{eval(" + jsons.encode(_stealthJs()) + ");return 'ok';}catch(e){return 'ERR:'+e.message;}})()"
+    string r = evaluate(c, js)
+    if r == "" { return "ERR:（evaluate 未返回，可能是语法错误）" }
+    return r
+}
+
+// 每个页面在**导航之前**的环境准备（聚焦仿真 / UA / 语言 / stealth 注入）
+// ⚠ 注入必须早于导航：`Page.addScriptToEvaluateOnNewDocument` 要求"之后创建的新文档"才生效
+// 返回 "" 表示都成功；否则是失败原因（**不要静默失败** —— 静默失败会让 stealth 看起来开着、
+// 实际什么都没注入，实测就踩过：WebGL 渲染器与对照组一模一样，才发现注入压根没生效）
+func _preparePage(CdpClient c, Browser b): string {
+    // ① 让页面始终"被聚焦"（Playwright 同款）：否则后台标签的定时器会被节流，
+    //    页面里延时渲染的内容会晚到 ⇒ 取值拿到半成品。**与 stealth 无关，始终生效**
+    cdpCall(c, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
+    if not b.stealth { return "" }
+    string ua = b.userAgent
+    if ua == "" { ua = _defaultUa(b.version) }
+    string lang = b.languages
+    if lang == "" { lang = "zh-CN,zh;q=0.9,en;q=0.8" }
+    string params = "{\"userAgent\":" + jsons.encode(ua) +
+                    ",\"acceptLanguage\":" + jsons.encode(lang) +
+                    ",\"platform\":" + jsons.encode(_platform()) + "}"
+    string r1 = cdpCall(c, "Emulation.setUserAgentOverride", params)
+    if r1 == "" { return "设置 UA 失败：" + c.error }
+    string r2 = cdpCall(c, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":" + jsons.encode(_stealthJs()) + "}")
+    if r2 == "" { return "注入反检测脚本失败：" + c.error }
+    return ""
+}
+
+// ==================== 收尾：按句柄收整棵树 ====================
+//
+// ⚠ 这里原先有两个"事后去系统里把自己的进程找回来"的函数，2026-10-07 **全删**：
+//   · `killByPort(port)`：`netstat -ano | findstr :端口` → 从**文本**里解析 PID → `taskkill /F /T /PID`
+//   · `killByProfile(udd)`：`wmic process where "commandline like '%标记%'" call terminate`，
+//     失败再上 PowerShell `Get-CimInstance … Stop-Process`
+//   删的三条理由：
+//     ① **猜**PID / 扫命令行 ⇒ 猜错就是误杀别人的进程树（本模块常以管理员运行，后果不可控）；
+//     ② `killByProfile` 的 PowerShell 变体**会匹配到它自己** —— 那条命令的命令行里就含标记
+//        ⇒ 先把自己（和父 cmd.exe）杀掉，后面的浏览器全漏。实测一轮跑完**漏下 45 个** msedge，
+//        这些孤儿反复累积，正是"批量拉起浏览器时把机器压崩"的燃料；
+//     ③ 现在有 `_spawn` 返回的**句柄**：`_kill(handle)` 只收自己拉起的那棵树，不猜也不扫。
+//   保留这条注释是因为：**"杀了就一定是我的"**这件事必须靠句柄，不能靠事后匹配 —— 后者在
+//   并发/崩溃/端口竞争下必然出错（上面 ② 就是实证）。
+
+// 核对这个 DevTools 端点是不是**我们刚启动的**那个浏览器。
+//
+// 为什么必须核对（**实测踩过**）：只看"端口能拿到 /json/version"是不够的 ——
+// 端口竞争窗口里可能连上**别的**浏览器（比如上一个用例刚关闭、端口还没完全释放的那个）。
+// 那样会：渲染"成功"但状态全错（拿到的页面/进程都不是自己的）。
+// 判据：`Browser.getBrowserCommandLine` 里有我们那个**唯一的 --user-data-dir**。
+// 拿不到命令行时**从宽**（方法不支持/被禁用时不至于把功能卡死）。
+func _verifyOwnership(string wsUrl, string udd): bool {
+    if wsUrl == "" { return false }
+    CdpClient c = cdpConnect(wsUrl, 3000)
+    if not c.ok { return false }
+    string cmdline = cdpCall(c, "Browser.getBrowserCommandLine", "")
+    cdpClose(c)
+    if cmdline == "" { return true }          // 拿不到 ⇒ 不据此否定
+    string token = udd
+    if udd != "" {
+        int at = strings.byte_find(udd, "leno-cdp-", 0)
+        if at >= 0 { token = strings.byte_slice(udd, at, udd.byte_len()) }
+    }
+    if token != "" and strings.has(cmdline, token) { return true }
+    return false
+}
+
+// ==================== CDP over WebSocket ====================
+
+// 连上浏览器级 WS（或某个 target 的 WS）
+export func cdpConnect(string wsUrl, int timeoutMs): CdpClient {
+    CdpClient c = new CdpClient()
+    c.events = new ct.Deque[string]()
+    c.nextId = 1
+    c.ok = false
+    c.error = ""
+    c.ws = webws.connect(wsUrl, timeoutMs)
+    if not c.ws.ok {
+        c.error = "WebSocket 连接失败：" + c.ws.error
+        return c
+    }
+    c.ok = true
+    return c
+}
+
+// 收一条消息；失败返回 ""
+func _recvJson(CdpClient c): string {
+    string raw = webws.recvText(c.ws)
+    if raw == "" {
+        c.ok = false
+        c.error = "读取 CDP 消息失败：" + webws.lastError()
+        return ""
+    }
+    return raw
+}
+
+// 发一条命令并等它的响应；返回 `result` 的 JSON 文本（失败返回 ""）
+export func cdpCall(CdpClient c, string method, string paramsJson): string {
+    if not c.ok { return "" }
+    int id = c.nextId
+    c.nextId = c.nextId + 1
+    string msg = ""
+    if paramsJson == "" or paramsJson == "{}" {
+        msg = "{\"id\":" + id + ",\"method\":\"" + method + "\"}"
+    } else {
+        msg = "{\"id\":" + id + ",\"method\":\"" + method + "\",\"params\":" + paramsJson + "}"
+    }
+    if not webws.sendText(c.ws, msg) {
+        c.ok = false
+        c.error = "发送 CDP 命令失败：" + method
+        return ""
+    }
+    while true {
+        string raw = _recvJson(c)
+        if raw == "" { return "" }
+        // 顺手记主文档状态码：**必须放在这条公共接收路径上**。
+        // 只挂在 `_drain` 里是不够的 —— 等选择器（selector 策略）走的是 evaluate→cdpCall，
+        // 全程不经过 _drain ⇒ status 依旧是 0（2026-10-07 实测踩过这个坑）。
+        int docSt = _docStatusOf(raw)
+        if docSt > 0 { c.docStatus = docSt }
+        var obj = jsons.decode(raw)
+        // 正向守卫即可：`if obj is Dict { … }` 会把 obj **收窄**成 Dict ⇒ 后面直接用它，
+        // 不需要 `as Dict[string, any]`（负向守卫 `not is` 反而**不会**收窄，必须补 cast）
+        if obj is Dict[string, any] {
+            int rid = jsons.get_int(obj, "id", -1)
+            if rid == id {
+                var errObj = jsons.get_obj(obj, "error")
+                if errObj is Dict[string, any] {
+                    c.error = "CDP 错误（" + method + "）：" + jsons.get_str(errObj, "message", "未知错误")
+                    return ""
+                }
+                var resObj = jsons.get_obj(obj, "result")
+                if resObj is Dict[string, any] {
+                    return jsons.encode(resObj)
+                }
+                return "{}"
+            }
+            // 别人的响应/事件 ⇒ 留着给 waitEvent 来领（封顶丢最旧，见 CDP_EVENTS_MAX）
+            if jsons.get_str(obj, "method", "") != "" {
+                c.events.push_back(raw)
+                if c.events.len() > CDP_EVENTS_MAX { c.events.pop_front() }
+            }
+        }
+    }
+}
+
+// 等一个事件（先翻已收到的事件队列，再继续收）；超时返回 ""
+export func waitEvent(CdpClient c, string method, int timeoutMs): string {
+    for c.events.len() to i {
+        var obj = jsons.decode(c.events.at(i))
+        if obj is Dict[string, any] and jsons.get_str(obj, "method", "") == method {
+            c.events.remove_at(i)      // 领取（从队列里摘掉这一条；不再重建整条数组）
+            return _eventParams(obj)
+        }
+    }
+    int t0 = _int(times.ms())
+    while _int(times.ms()) - t0 < timeoutMs and c.ok {
+        string raw = _recvJson(c)
+        if raw == "" { return "" }
+        var obj = jsons.decode(raw)
+        if obj is Dict[string, any] {
+            if jsons.get_str(obj, "method", "") == method {
+                return _eventParams(obj)
+            }
+            if jsons.get_str(obj, "method", "") != "" {
+                c.events.push_back(raw)
+            }
+        }
+    }
+    return ""
+}
+
+// 事件消息的 params（没有就返回 "{}"）
+func _eventParams(Dict[string, any] d): string {
+    var p = jsons.get_obj(d, "params")
+    if p is Dict[string, any] {
+        return jsons.encode(p)
+    }
+    return "{}"
+}
+
+// 在页面里求值（returnByValue + awaitPromise），返回字符串结果
+export func evaluate(CdpClient c, string js): string {
+    var expr = jsons.encode(js)
+    string params = "{\"expression\":" + expr + ",\"returnByValue\":true,\"awaitPromise\":true}"
+    string res = cdpCall(c, "Runtime.evaluate", params)
+    if res == "" { return "" }
+    var obj = jsons.decode(res)
+    if obj is Dict[string, any] {
+        // ⚠ 取值要**两层**：cdpCall 返回的已经是命令的 `result`，
+        //   `Runtime.evaluate` 的结果形如 {"result":{"type":"string","value":"…"}}
+        //   ⇒ 先取 "result" 再取 "value"。只取一层会永远拿到空串（实测踩过：
+        //   渲染阶段报"取值失败"但底层错误为空，因为 value 根本没被读到）。
+        var inner = jsons.get_obj(obj, "result")
+        if inner is Dict[string, any] {
+            return jsons.get_str(inner, "value", "")
+        }
+        // 有些命令（或异常情形）直接把 value 放在顶层 ⇒ 兜一层
+        return jsons.get_str(obj, "value", "")
+    }
+    return ""
+}
+
+export func cdpClose(CdpClient c) {
+    webws.close(c.ws)
+    c.ok = false
+}
+
+// 可用**提交内存**（MB）。查不到返回 -1 ⇒ 调用方据此**放行**（宁松勿误：查不到不是"内存不够"）。
+// 为什么用它当闸门：真正把机器压死的不是"浏览器多"，而是"提交内存见底"——
+//   提交一旦打满，任何进程（包括关键系统进程）申请内存都会失败，那是内核级故障的温床。
+// POSIX 侧用 `/proc/meminfo` 的 MemAvailable 近似（macOS 没有该文件 ⇒ 返回 -1 跳过检查）。
+func availableCommitMb(): int {
+    if _isWindows() {
+        // FreeVirtualMemory = 提交上限 − 已提交（KB）—— 正是我们要的那个余量
+        var r = _exec("powershell -NoProfile -Command \"[int]((Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory/1024)\"", 15000)
+        if r is ExecResult {
+            if r.code != 0 { return -1 }
+            int mb = _int(strings.trim(r.output))
+            if mb > 0 { return mb }
+        }
+        return -1
+    }
+    if not files.exists("/proc/meminfo") { return -1 }
+    string info = files.read("/proc/meminfo")
+    if info == null { return -1 }
+    int at = strings.byte_find(info, "MemAvailable:", 0)
+    if at < 0 { return -1 }
+    int p = at + 13
+    while p < info.byte_len() and (info.byte(p) == 32 or info.byte(p) == 9) { p = p + 1 }
+    string digits = ""
+    while p < info.byte_len() {
+        int c = info.byte(p)
+        if c < 48 or c > 57 { break }
+        digits = digits + strings.char(c)
+        p++
+    }
+    if digits == "" { return -1 }
+    return _int(digits) / 1024
+}
+
+// ==================== 启动 / 收尾 ====================
+
+export func launch(BrowserConfig cfg): Browser {
+    Browser b = new Browser()
+    b.ok = false
+    b.error = ""
+    b.headless = cfg.headless
+
+    string exe = cfg.exe
+    if exe == "" { exe = findBrowser() }
+    if exe == "" {
+        b.error = "没找到 Chrome / Edge（可用环境变量 LENO_BROWSER 指定可执行文件路径）"
+        return b
+    }
+    b.exe = exe
+    // 保险：可用提交内存太低就别起了（查不到 ⇒ 放行，宁松勿误）
+    if cfg.minFreeCommitMb > 0 {
+        int freeMb = availableCommitMb()
+        if freeMb >= 0 and freeMb < cfg.minFreeCommitMb {
+            b.error = "可用提交内存不足（" + freeMb + "MB < " + cfg.minFreeCommitMb + "MB），已拒绝启动浏览器"
+            return b
+        }
+    }
+    // 反检测配置跟着浏览器走（渲染每个页面时按它准备环境）
+    b.stealth = cfg.stealth
+    b.userAgent = cfg.userAgent
+    b.languages = cfg.languages
+
+    string udd = cfg.userDataDir
+    if udd == "" {
+        string base = _envOr("TEMP", _envOr("TMPDIR", "/tmp"))
+        udd = dirs.join(base, _token())
+    }
+    if not dirs.exists(udd) {
+        dirs.mkdir_p(udd)
+    }
+    b.userDataDir = udd
+    b.tempProfile = (cfg.userDataDir == "")   // 我们建的临时目录 ⇒ 关的时候要删掉
+
+    int port = cfg.port
+    if port <= 0 { port = _pickFreePort(9222, 9400) }
+    if port <= 0 {
+        b.error = "找不到空闲端口（9222-9400 都被占用）"
+        return b
+    }
+
+    string args = _buildArgs(cfg, port, udd)
+    // ★ 用内建 `_spawn`：它返回**句柄**，收尾时 `_kill(handle)` 收整棵树。
+    //   ⚠ 不能再用 `_exec("cmd /c start …")`：那条路拿不到句柄，只能事后去猜进程（见收尾段落）。
+    b.handle = _spawn(exe, args)
+    if b.handle <= 0 {
+        b.error = "拉起浏览器失败：" + exe
+        if cfg.userDataDir == "" { _removeDir(udd) }   // 失败也别留下刚建好的临时目录
+        return b
+    }
+
+    string verJson = _waitReady(port, cfg.readyTimeoutMs)
+    if verJson == "" {
+        b.error = "浏览器已拉起但 DevTools 端口未就绪（" + port + "，等了 " + cfg.readyTimeoutMs + "ms）"
+        // ⚠ 这里原先要"先等它把端口监听起来"（因为按端口杀会扑空：端口还没 bind ⇒ 实测漏 16 个）。
+        //   改成句柄式收尾后**不需要**了：`_kill` 与端口无关，进程照样收得掉，
+        //   失败路径因此从"白等 3~8 s"变成"立刻收干净"。
+        _kill(b.handle)
+        b.handle = 0
+        if cfg.userDataDir == "" { _removeDir(udd) }
+        return b
+    }
+    var ver = jsons.decode(verJson)
+    if ver is Dict[string, any] {
+        b.port = port
+        b.version = jsons.get_str(ver, "Browser", "")
+        b.wsUrl = jsons.get_str(ver, "webSocketDebuggerUrl", "")
+        b.ok = true
+        // ⚠ 端口上"有 DevTools"不等于"是我们的浏览器"（端口竞争：上一个浏览器还没退干净）
+        //   ⇒ 核对命令行里的唯一 profile 目录；不是我们的就**不碰**它（只报错，不杀）
+        if not _verifyOwnership(b.wsUrl, udd) {
+            b.ok = false
+            b.error = "端口 " + port + " 上应答的不是我们启动的浏览器（可能是别的实例未退干净），已放弃使用"
+            // ⚠ 端口上应答的那个**不是我们的** ⇒ 绝对不能碰它（杀错人更糟）。
+            //   但"我们刚拉起、却没能抢到端口"的那个进程，我们**手里有句柄** ⇒ 按句柄收掉它。
+            _kill(b.handle)
+            b.handle = 0
+            if cfg.userDataDir == "" { _removeDir(udd) }
+            return b
+        }
+    } else {
+        b.error = "无法解析 /json/version 响应"
+        _kill(b.handle)
+        b.handle = 0
+        if cfg.userDataDir == "" { _removeDir(udd) }
+        return b
+    }
+
+    // 顺便取一下浏览器进程号（收尾用得上；取不到不影响使用）+ **自己创建一个页面 target**
+    //   ⚠ 为什么显式创建：`/json/list` 里可能有浏览器自带的内部页
+    //   （实测 Edge 首启会冒出 `edge://sync-confirmation-dialog/`），
+    //   "取第一个 page" 会连到别人的页面上 ⇒ 用 targetId 精确锁定我们自己的那个
+    CdpClient probe = cdpConnect(b.wsUrl, 5000)
+    if probe.ok {
+        string created = cdpCall(probe, "Target.createTarget", "{\"url\":\"about:blank\"}")
+        if created != "" {
+            var cobj = jsons.decode(created)
+            if cobj is Dict[string, any] {
+                b.pageTargetId = jsons.get_str(cobj, "targetId", "")
+            }
+        }
+        string sysInfo = cdpCall(probe, "SystemInfo.getProcessInfo", "")
+        if sysInfo != "" {
+            var arr = jsons.decode(sysInfo)
+            // SystemInfo.getProcessInfo 的 result 形如 {"processInfo":[{"id":1234,"type":"browser"},…]}
+            var list = jsons.get_obj(arr, "processInfo")
+            if list is Array and list.len() > 0 {
+                var first = list[0]
+                if first is Dict[string, any] {
+                    b.pid = jsons.get_int(first, "id", 0)
+                }
+            }
+        }
+        cdpClose(probe)
+    }
+    return b
+}
+
+// 取页面级 target 的 WS 地址。
+// 优先级：① 我们**自己创建的** target（按 targetId 精确匹配）
+//        ② url 以 http 开头的 page ③ about:blank ④ 其它 page（排除浏览器内部页）
+// ⚠ 不能"取第一个 page"：实测 Edge 首启会自带 `edge://sync-confirmation-dialog/` 这类内部页，
+//   取第一个会连到它上面（然后 `#app` 之类当然找不到）
+export func pageWsUrl(Browser b): string {
+    return targetWsUrl(b, b.pageTargetId)
+}
+
+// 指定 targetId 的 WS 地址（并发时每个线程用**自己的** target ⇒ 各连各的，互不干扰）
+export func targetWsUrl(Browser b, string targetId): string {
+    string list = _httpGet(b.port, "/json/list", 3000)
+    if list == "" { return "" }
+    var arr = jsons.decode(list)
+    // ⚠ 必须用**正向**守卫包住循环：负向守卫（`not is` + 提前 return）**不会**收窄类型
+    //   ⇒ 里面 `arr.len()` / `arr[i]` 会被判"不能在 any 上访问"。同一做法见 web_crawler 的
+    //   `if seen is Array { … }`。
+    if arr is Array {
+        // ① targetId 精确匹配
+        if targetId != "" {
+            for arr.len() to i {
+                var it = arr[i]
+                if it is Dict[string, any] {
+                    if jsons.get_str(it, "id", "") == targetId {
+                        string u = jsons.get_str(it, "webSocketDebuggerUrl", "")
+                        if u != "" { return u }
+                    }
+                }
+            }
+        }
+        // ② http 页面
+        for arr.len() to i {
+            var it = arr[i]
+            if it is Dict[string, any] {
+                if jsons.get_str(it, "type", "") == "page" {
+                    string url = jsons.get_str(it, "url", "")
+                    if strings.has(url, "http") {
+                        string u = jsons.get_str(it, "webSocketDebuggerUrl", "")
+                        if u != "" { return u }
+                    }
+                }
+            }
+        }
+        // ③/④ about:blank 与其它非内部 scheme
+        for arr.len() to i {
+            var it = arr[i]
+            if it is Dict[string, any] {
+                if jsons.get_str(it, "type", "") == "page" {
+                    string url = jsons.get_str(it, "url", "")
+                    if not strings.has(url, "edge://") and not strings.has(url, "chrome://") and not strings.has(url, "devtools://") {
+                        string u = jsons.get_str(it, "webSocketDebuggerUrl", "")
+                        if u != "" { return u }
+                    }
+                }
+            }
+        }
+    }
+    return ""
+}
+
+// 关闭浏览器：先走协议（干净），再**按句柄收整棵树**（务实、且必做）
+export func close(Browser b): bool {
+    bool done = false
+    if b.ok and b.wsUrl != "" {
+        CdpClient c = cdpConnect(b.wsUrl, 3000)
+        if c.ok {
+            cdpCall(c, "Browser.close", "")
+            cdpClose(c)
+            // 等它自己退（最多 3s）
+            int t0 = _int(times.ms())
+            while _int(times.ms()) - t0 < 3000 {
+                Socket s = sockets.connect("127.0.0.1", b.port)
+                if s == null { done = true; break }
+                s.close()
+                _sleepMs(100)
+            }
+        }
+    }
+    // ★ 无论上面是否"干净退出"，都按**句柄**收一次：
+    //   · `Browser.close` 只保证浏览器主进程退出；renderer / GPU / crashpad 之类子进程可能还在
+    //     （crashpad handler 按设计就比浏览器活得久）——`_kill` 收的是**整棵树**，正好补上；
+    //   · 顺手把句柄槽位还回去（不还就是槽位泄漏，长跑的爬虫会慢慢用光 256 个）。
+    //   `_kill` 对已释放的句柄返回 false ⇒ 重复调用安全。
+    if b.handle > 0 {
+        _kill(b.handle)
+        b.handle = 0
+    }
+    if not done {
+        // 再确认端口真的空出来了（诊断用；"进程是否真没了"由 `_kill` 负责）
+        int t1 = _int(times.ms())
+        while _int(times.ms()) - t1 < 3000 {
+            Socket s2 = sockets.connect("127.0.0.1", b.port)
+            if s2 == null { done = true; break }
+            s2.close()
+            _sleepMs(100)
+        }
+    }
+    // 临时 profile 目录要一起删：一轮调试下来能堆出上百个（每个都可能几十 MB）
+    if b.tempProfile and b.userDataDir != "" {
+        _removeDir(b.userDataDir)
+    }
+    b.ok = false
+    return done
+}
+
+// 递归删目录（best-effort）
+//   ★ 2026-11-10：改走 `FS.rmtree`（纯 Leno 递归，跨平台一套代码）。
+//   以前的写法是 Windows `cmd /c rmdir /s /q`、POSIX `rm -rf`，三个毛病：
+//     ① 依赖 shell —— 每次删个临时 profile 都要起一个 cmd；
+//     ② 拼引号：路径里出现 `"` 或结尾带 `\` 就会把命令拼坏（临时目录是
+//        `<tmp>\leno-cdp-<随机>`，随机段可控，但 tmp 由系统给，不能假设安全）；
+//     ③ `_exec` 在这条路径上还可能在无控制台宿主里闪一下窗口。
+//   `FS.rmtree` 幂等（不存在也算成功）、不跟随符号链接、返回 Result 而不抛 ⇒ 失败也只是"没删掉"。
+func _removeDir(string path): bool {
+    if path == "" or not dirs.exists(path) { return false }
+    var _r = fsx.rmtree(path)          // 失败不抛异常（Result 带原因；这里只关心"删掉了没"）
+    return not dirs.exists(path)
+}
+
+// ==================== 等待策略 / 交互 / 截图 ====================
+
+// 渲染选项：把"怎么等、要不要交互"显式化
+// （取代"load 事件 + 固定 sleep"那种不可靠做法 —— 对慢接口会取早）
+export struct RenderOptions {
+    int timeoutMs = 20000        // 总预算
+    string waitUntil = "load"    // "load" | "networkidle" | "selector"
+    string waitSelector = ""     // waitUntil == "selector" 时等它出现
+    int networkIdleMs = 500      // 连续这么久没有在飞请求 ⇒ 算网络空闲
+    int settleMs = 500           // 等待结束后再静置一会儿（给前端渲染留时间）
+    string clickSelector = ""    // 打开后先点它（JS 点击，最快）
+    string realClickSelector = "" // **真事件**点击（isTrusted=true，过反脚本点击的站点）
+    string typeSelector = ""     // 先往这里输入文字（真事件 insertText）
+    string typeValue = ""
+    int scrollTimes = 0          // 打开后向下滚几次（每次滚**一屏**，见 scrollSettleMs）
+    int scrollSettleMs = 300     // 每次滚动后的静置：懒加载慢的站点要调大
+                                 //   （2026-10-07 实战：B 站排行榜"进入视口才渲染标题"，
+                                 //    固定 300ms 只填得完最后一屏 ⇒ 100 条里仅 35 条拿到标题）
+    string screenshotPath = ""   // 非空则把截图（PNG）写到这里
+}
+
+// 尽量多收几条消息（**不等满**整个 WS 超时）：事件攒进 c.events 交上层按需处理。
+// 实现上把 WS 超时临时压到 ≤200ms ⇒ 这是"轮询式等待"的基础。
+//
+// ⚠ `webws.setTimeout` 改的是 **WsClient 的持久字段 timeoutMs**，而 `_readExact` 的读超时
+//   也读它 ⇒ 用完**必须恢复**。否则第一次 _drain 之后，全场所有读取的预算都只剩 200ms，
+//   大帧（CDP 里 1~3MB 的 outerHTML 很常见）必然"读帧体超时"、整个渲染 ok=false。
+//   2026-10-07 实战发现：B 站排行榜时好时坏，就是 200ms 内收得完/收不完的差别。
+func _drain(CdpClient c, int budgetMs): int {
+    int t0 = _int(times.ms())
+    int count = 0
+    int savedTimeout = c.ws.timeoutMs
+    while true {
+        int remain = budgetMs - (_int(times.ms()) - t0)
+        if remain <= 0 { break }
+        remain = maths.mini(remain, 200)
+        webws.setTimeout(c.ws, remain)
+        string raw = webws.recvText(c.ws)
+        if raw == "" { break }
+        count++
+        // 主文档响应事件：只取状态码，**不进 events**（大页面几百条请求，全攒着没意义）
+        int docStatus = _docStatusOf(raw)
+        if docStatus > 0 {
+            c.docStatus = docStatus
+            continue
+        }
+        var obj = jsons.decode(raw)
+        if obj is Dict[string, any] {
+            if jsons.get_str(obj, "method", "") != "" {
+                c.events.push_back(raw)
+                if c.events.len() > CDP_EVENTS_MAX { c.events.pop_front() }
+            }
+        }
+    }
+    webws.setTimeout(c.ws, savedTimeout)
+    return count
+}
+
+// 从一条 CDP 消息里解出「主文档响应状态码」；不是主文档响应 ⇒ 返回 -1
+func _docStatusOf(string raw): int {
+    // 快速过滤：绝大多数消息不含这个子串，省掉一次 JSON 解析
+    if not strings.has(raw, "Network.responseReceived") { return -1 }
+    var obj = jsons.decode(raw)
+    if not (obj is Dict[string, any]) { return -1 }
+    if jsons.get_str(obj, "method", "") != "Network.responseReceived" { return -1 }
+    var params = jsons.get_obj(obj, "params")
+    if params == null { return -1 }
+    if jsons.get_str(params, "type", "") != "Document" { return -1 }
+    var resp = jsons.get_obj(params, "response")
+    if resp == null { return -1 }
+    return jsons.get_int(resp, "status", -1)
+}
+
+// 等"网络空闲"（≈ Playwright 的 wait_until="networkidle"）：
+// 用 Network.* 事件维护在飞请求数，连续 idleMs 没有在飞请求即算空闲。
+// 超时返回 false —— 调用方照常取值（宁可拿到半成品，也不要卡死）
+export func waitNetworkIdle(CdpClient c, int idleMs, int timeoutMs): bool {
+    if not c.ok { return false }
+    cdpCall(c, "Network.enable", "")
+    int t0 = _int(times.ms())
+    int inflight = 0
+    int lastActivity = t0
+    bool seenRequest = false
+    while _int(times.ms()) - t0 < timeoutMs {
+        _drain(c, 150)
+        // 消费掉 Network.* 那几条，其余原样留在队列里（交给后续 waitEvent 领）
+        Array[string] keep = []
+        for c.events.len() to i {
+            string raw = c.events.at(i)
+            var obj = jsons.decode(raw)
+            bool consumed = false
+            if obj is Dict[string, any] {
+                string m = jsons.get_str(obj, "method", "")
+                if m == "Network.requestWillBeSent" {
+                    inflight++
+                    seenRequest = true
+                    lastActivity = _int(times.ms())
+                    consumed = true
+                } else if m == "Network.loadingFinished" or m == "Network.loadingFailed" {
+                    inflight--
+                    inflight = maths.maxi(inflight, 0)
+                    lastActivity = _int(times.ms())
+                    consumed = true
+                }
+            }
+            if not consumed { keep.add(raw) }
+        }
+        c.events.clear()
+        for keep to it { c.events.push_back(_str(it)) }
+        int now = _int(times.ms())
+        // 除了"见过请求"之外再给 400ms 宽限：否则页面还没发出第一个请求就被判成空闲
+        if seenRequest or (now - t0) > 400 {
+            if inflight == 0 and (now - lastActivity) >= idleMs {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// 等选择器出现（轮询实现：简单，且对动态插入的节点立刻可见）
+export func waitForSelector(CdpClient c, string css, int timeoutMs): bool {
+    string js = "(document.querySelector(" + jsons.encode(css) + ") ? '1' : '')"
+    int t0 = _int(times.ms())
+    while _int(times.ms()) - t0 < timeoutMs {
+        if evaluate(c, js) == "1" { return true }
+        _sleepMs(100)
+    }
+    return false
+}
+
+// 用 JS 点击（省掉 Input.* 的坐标换算）。
+// ⚠ 派发的是**不可信事件**（isTrusted=false）：个别站点会据此拒绝。需要真事件时再走
+//   Input.dispatchMouseEvent（后续）
+export func clickSelector(CdpClient c, string css): bool {
+    string js = "(function(){var e=document.querySelector(" + jsons.encode(css) +
+                ");if(!e)return '';e.click();return '1';})()"
+    return evaluate(c, js) == "1"
+}
+
+// **真事件**点击：走 `Input.dispatchMouseEvent`，页面拿到的 `event.isTrusted === true`。
+// 有些站点用 isTrusted 挡脚本点击（只用 element.click() 会被识破）⇒ 这种场景用这个。
+export func clickReal(CdpClient c, string css): bool {
+    string js = "(function(){var e=document.querySelector(" + jsons.encode(css) +
+                ");if(!e)return '';var r=e.getBoundingClientRect();" +
+                "return Math.round(r.left+r.width/2)+','+Math.round(r.top+r.height/2);})()"
+    string pos = evaluate(c, js)
+    if pos == "" { return false }
+    int comma = strings.byte_find(pos, ",", 0)
+    if comma < 0 { return false }
+    int x = _int(strings.byte_slice(pos, 0, comma - 1))
+    int y = _int(strings.byte_slice(pos, comma + 1, pos.byte_len()))
+    // 坐标是**视口坐标**（getBoundingClientRect 与 CDP 的 x/y 同一坐标系）
+    string common = "\"x\":" + x + ",\"y\":" + y + ",\"button\":\"left\",\"clickCount\":1"
+    cdpCall(c, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\"," + common + "}")
+    cdpCall(c, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\"," + common + "}")
+    cdpCall(c, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\"," + common + "}")
+    return true
+}
+
+// **真事件**输入：先聚焦元素，再用 `Input.insertText` 送文字（会触发 input 事件）
+export func typeText(CdpClient c, string css, string text): bool {
+    string js = "(function(){var e=document.querySelector(" + jsons.encode(css) +
+                ");if(!e)return '';e.focus();return '1';})()"
+    if evaluate(c, js) != "1" { return false }
+    cdpCall(c, "Input.insertText", "{\"text\":" + jsons.encode(text) + "}")
+    return true
+}
+
+// 滚到页面底部（无限滚动 / 懒加载用），返回滚动前的文档高度
+export func scrollToBottom(CdpClient c): int {
+    string h = evaluate(c, "String(Math.max(document.body.scrollHeight, document.documentElement.scrollHeight))")
+    evaluate(c, "window.scrollTo(0, document.body.scrollHeight)")
+    return _int(h)
+}
+
+// 向下滚**一屏**（≈ 90% 视口高），返回滚动后的 scrollY。
+// 为什么要逐屏而不是一次到底：很多列表站用 IntersectionObserver "进入视口才渲染/填充"，
+// 一次到底只会填上最后一屏，中途掠过的条目全是空壳（B 站排行榜实测：100 条只填了 35 条）。
+// 配合 `RenderOptions.scrollSettleMs` 就能做到"每屏都停够时间再往下"。
+export func scrollByViewport(CdpClient c): int {
+    string js = "(function(){var h=window.innerHeight||800;" +
+                "window.scrollBy(0, Math.floor(h*0.9));" +
+                "return String(Math.round(window.scrollY));})()"
+    return _int(evaluate(c, js))
+}
+
+// 截图（PNG）写文件；成功返回 true
+export func captureScreenshot(CdpClient c, string savePath): bool {
+    string res = cdpCall(c, "Page.captureScreenshot", "{\"format\":\"png\"}")
+    if res == "" { return false }
+    var obj = jsons.decode(res)
+    if obj is Dict[string, any] {
+        string b64 = jsons.get_str(obj, "data", "")
+        if b64 == "" { return false }
+        Array[int] bs = webws.base64Decode(b64)
+        if bs.len() == 0 { return false }
+        files.write(savePath, strings.from_bytes(bs))
+        return true
+    }
+    return false
+}
+
+// ==================== 高层：渲染一个页面 ====================
+
+// 新建一个 tab（返回 targetId；失败返回 ""）。并发渲染时每个线程一个 tab
+export func createTarget(Browser b): string {
+    if not b.ok { return "" }
+    CdpClient c = cdpConnect(b.wsUrl, 5000)
+    if not c.ok { return "" }
+    string res = cdpCall(c, "Target.createTarget", "{\"url\":\"about:blank\"}")
+    cdpClose(c)
+    if res == "" { return "" }
+    var obj = jsons.decode(res)
+    if obj is Dict[string, any] {
+        return jsons.get_str(obj, "targetId", "")
+    }
+    return ""
+}
+
+// 关掉一个 tab
+export func closeTarget(Browser b, string targetId): bool {
+    if targetId == "" { return false }
+    CdpClient c = cdpConnect(b.wsUrl, 5000)
+    if not c.ok { return false }
+    bool ok = cdpCall(c, "Target.closeTarget", "{\"targetId\":" + jsons.encode(targetId) + "}") != ""
+    cdpClose(c)
+    return ok
+}
+
+export func createTargets(Browser b, int n): Array[string] {
+    Array[string] out = []
+    for 0:n-1 to i {
+        string t = createTarget(b)
+        if t != "" { out.add(t) }
+    }
+    return out
+}
+
+// 在**指定 tab** 上渲染（并发时每线程一个 tab，各连各的 WS ⇒ 互不干扰）
+export func renderOn(Browser b, string targetId, string url, RenderOptions opt): RenderResult {
+    RenderResult r = new RenderResult()
+    r.url = url
+    int t0 = _int(times.ms())
+    if not b.ok {
+        r.error = "浏览器未就绪：" + b.error
+        return r
+    }
+    string wsUrl = targetWsUrl(b, targetId)
+    if wsUrl == "" {
+        r.error = "/json/list 里没有 page 类型的 target"
+        return r
+    }
+    CdpClient c = cdpConnect(wsUrl, opt.timeoutMs)
+    if not c.ok {
+        r.error = c.error
+        return r
+    }
+    cdpCall(c, "Page.enable", "")
+    cdpCall(c, "Runtime.enable", "")
+    // ⚠ stealth 的 UA/注入必须在**导航之前**做：注入脚本只对"之后创建的文档"生效
+    string prepErr = _preparePage(c, b)
+    if prepErr != "" {
+        r.error = "stealth 准备失败：" + prepErr
+        cdpClose(c)
+        return r
+    }
+    // ⚠ Network 域必须在**导航之前**开：
+    //   ① networkidle 靠它数"在飞请求"（开晚了会漏掉最早那批请求 ⇒ 等不准）；
+    //   ② 主文档 HTTP 状态码从 `Network.responseReceived` 里取 —— 以前只在 networkidle
+    //      分支才 enable，于是 `RenderResult.status` 永远是 0（字段承诺了却没人填，
+    //      2026-10-07 实战发现：渲染成功但 status=0）。
+    cdpCall(c, "Network.enable", "")
+    cdpCall(c, "Page.navigate", "{\"url\":" + jsons.encode(url) + "}")
+
+    if opt.waitUntil == "networkidle" {
+        waitNetworkIdle(c, opt.networkIdleMs, opt.timeoutMs)
+    } else if opt.waitUntil == "selector" and opt.waitSelector != "" {
+        waitForSelector(c, opt.waitSelector, opt.timeoutMs)
+    } else {
+        waitEvent(c, "Page.loadEventFired", opt.timeoutMs)
+    }
+    if opt.settleMs > 0 { _sleepMs(opt.settleMs) }
+
+    // 交互顺序：填表 → 点击 → 滚动（都发生在取值之前，拿到的 HTML 反映交互后的状态）
+    if opt.typeSelector != "" and opt.typeValue != "" {
+        typeText(c, opt.typeSelector, opt.typeValue)
+        _sleepMs(200)
+    }
+    if opt.clickSelector != "" {
+        clickSelector(c, opt.clickSelector)
+        _sleepMs(300)
+    }
+    if opt.realClickSelector != "" {
+        clickReal(c, opt.realClickSelector)
+        _sleepMs(300)
+    }
+    // 逐屏滚动（不是一次到底）：让"进入视口才渲染"的懒加载列表每屏都有机会填充，
+    // 每次滚完按 scrollSettleMs 静置（旧实现写死 300ms，慢站点只能填上最后一屏）
+    for 0:opt.scrollTimes-1 to i {
+        scrollByViewport(c)
+        _sleepMs(opt.scrollSettleMs)
+    }
+    if opt.screenshotPath != "" {
+        captureScreenshot(c, opt.screenshotPath)
+    }
+
+    r.status = c.docStatus
+    r.title = evaluate(c, "document.title")
+    string html = evaluate(c, "document.documentElement.outerHTML")
+    if html == "" {
+        // 有些页面（或还没渲染）拿不到 outerHTML ⇒ 退回 documentElement.innerHTML
+        html = evaluate(c, "document.documentElement ? document.documentElement.innerHTML : ''")
+    }
+    if html == "" {
+        r.error = "取值失败（页面可能未完成渲染）：" + c.error
+    } else {
+        r.ok = true
+        r.html = html
+    }
+    cdpClose(c)
+    r.ms = _int(times.ms()) - t0
+    return r
+}
+
+// 完整版渲染（默认 tab）：等待策略 + 交互 + 截图，都在"取值之前"生效
+export func renderAdvanced(Browser b, string url, RenderOptions opt): RenderResult {
+    return renderOn(b, b.pageTargetId, url, opt)
+}
+
+// ==================== 批量渲染 ====================
+// ⚠ **本模块仍不自己起线程**（`renderMany` 是单线程 API，并发由调用方决定 —— 见下），
+//   但当年那条"库函数不能起线程"的**硬约束已经撤掉**：
+//
+//   ★ 2026-10-12（TH2）：模块函数**可以**直接作线程入口 ✓（根因是协程首帧漏设 `frame->module`，
+//     已修；见 `LenoDocsSrc/site/线程并发能力修复追踪.html` 的 TH2）。当年在本模块里 `threads.start(_库内函数)`
+//     的实测症状是"线程从未运行、主线程在 `channel.receive()` 上死等"（命令挂十几分钟无输出）✗
+//     —— 那正是那个 bug 的表现，现在不会了。
+//   ⇒ 要在本模块内并发**可以**，但请自己评估 CDP 的 tab 与 FFI 句柄的线程安全（本模块未做验证）。
+//   并发渲染的常规姿势仍然是"调用方起线程"：
+//
+//   ```leno
+//   // 在**你的文件**里（入口函数也在这里）：
+//   func worker(Browser b, Array[string] urls, RenderOptions opt, string tabId, int k, int n, Channel ch) {
+//       int i = k
+//       while i < urls.len() {
+//           RenderResult r = web.renderOn(b, tabId, urls[i], opt)   // 每个线程用自己的 tab
+//           ch.send(...)                                            // 结果经 channel 回传
+//           i = i + n
+//       }
+//   }
+//   ```
+//   本模块提供 tab 原语：`createTarget` / `renderOn` / `closeTarget`。
+// 顺序批量渲染：可轮转使用多个 tab（**单线程**；并发见上面的说明，要靠调用方起线程）。
+// 多 tab 的意义：URL 之间不共享页面状态（DOM/JS 变量），但仍共享 cookie/localStorage（同浏览器）。
+// 结果**按输入顺序**返回。
+export func renderMany(Browser b, Array[string] urls, RenderOptions opt, int tabs): Array[RenderResult] {
+    Array[RenderResult] out = []
+    if urls.len() == 0 { return out }
+    int n = tabs
+    n = maths.maxi(n, 1)
+    if n > urls.len() { n = urls.len() }
+
+    Array[string] targets = []
+    if n > 1 {
+        // 第一个用启动时那个默认 tab，其余新建（少开一个 tab）
+        targets = createTargets(b, n - 1)
+    }
+
+    for 0:urls.len()-1 to i {
+        string tabId = b.pageTargetId
+        if targets.len() > 0 {
+            tabId = targets[i % targets.len()]
+        }
+        out.add(renderOn(b, tabId, urls[i], opt))
+    }
+
+    for targets.len() to j {
+        closeTarget(b, targets[j])
+    }
+    return out
+}
+
+// 简版：等 load 事件 + 固定静置（签名保持不变，内部走 renderAdvanced）
+export func renderWith(Browser b, string url, int waitLoadMs, int settleMs): RenderResult {
+    RenderOptions opt = new RenderOptions()
+    opt.timeoutMs = waitLoadMs
+    opt.waitUntil = "load"
+    opt.settleMs = settleMs
+    return renderAdvanced(b, url, opt)
+}
+
+// 一次性：起浏览器 → 渲染 → 关掉。批量抓取请用 launch + renderWith 复用同一个浏览器
+export func render(string url, int timeoutMs): RenderResult {
+    BrowserConfig cfg = new BrowserConfig()
+    cfg.startUrl = "about:blank"
+    cfg.readyTimeoutMs = timeoutMs
+    Browser b = launch(cfg)
+    if not b.ok {
+        RenderResult r = new RenderResult()
+        r.url = url
+        r.error = b.error
+        return r
+    }
+    RenderResult r = renderWith(b, url, timeoutMs, 800)
+    close(b)
+    return r
+}

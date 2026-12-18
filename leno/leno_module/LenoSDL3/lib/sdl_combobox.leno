@@ -1,0 +1,906 @@
+// sdl_combobox.leno — 下拉框控件（点击展开列表选择，回调 on_change(int)）
+import "sdl_layer.leno" as lyr; use lyr.PopupLayer
+import maths
+import "sdl_opts.leno" as dochk    // 选项对账：不认识的键会报一行警告（见 sdl_opts.leno ✓）
+import "sdl_renderer.leno" as ren; use ren.Renderer
+import "sdl_font.leno" as fnt; use fnt.Font
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_core.leno" as core; use core.(SystemCursor, SDL_Rect, sdl3)
+import "sdl_widget.leno" as wgt; use wgt.(Widget, Tickable, HitTest, KeyNav, Visible)
+import "sdl_tooltip.leno" as tip
+import "sdl_theme.leno" as theme; use theme.(Theme, Themeable)
+use theme.Color
+import "sdl_image.leno" as img
+import "sdl_edit.leno" as edt; use edt.Edit
+import "Containers" as ct          // 图标纹理缓存用 ct.ClockLRU（O(1) 命中 + 容量封顶 + 淘汰即销毁）
+import "sdl_scrollphys.leno" as sph; use sph.ScrollPhys   // 物理滚动内核（下拉弹层用，与 ScrollView/Table 共用 ✓）
+import "sdl_animator.leno" as ani; use ani.Tween         // 弹层展开动画的缓动 ✓
+
+// 图标纹理淘汰回调（给 ct.ClockLRU 的 on_evict 用）—— 同 sdl_menu / sdl_popmenu 的做法
+func cbTexEvict(string path, Ptr[u8] t) {
+    if t != null { core.lib().SDL_DestroyTexture(t) }
+}
+
+
+export struct ComboBox impl Widget, HitTest, KeyNav, Themeable, Tickable, Visible, PopupLayer {
+    float x = 0.0, y = 0.0, w = 200.0, h = 30.0
+    Array[string] items = []
+    pri int sel = -1              // 选中索引（-1 无）
+    pri bool open = false
+    pri float itemH = 24.0
+    pri float scroll = 0.0
+    pri float wheelAcc = 0.0      // 滚轮小增量（触摸板）攒到一格再滚 ⇒ 始终整行对齐
+    // ⚠ 字段名用 `phys` 而不是 `ph`：本文件里 `ph` 已经是**弹层高度**的局部变量，
+    //   同名会让 `float px = pr[0], ..., ph = pr[3]` 那句被解析成字段 ⇒ 类型全乱 ✗（踩过）
+    pri ScrollPhys phys           // ★ 2026-11-27 下拉弹层的物理滚动（滚轮加速 + 撞界回弹）
+    // ★ 2026-11-27：弹层**展开动画**（0→1，高度从 0 长到目标）—— 以前是"啪"一下出现 ✗
+    //   只用 Tween 做"打开"；收起仍是瞬时（收起时焦点/命中状态已变，延迟绘制容易点穿 ✗）
+    pri Tween openA
+    pri Tween barA          // 弹层滚动条折叠/展开渐变
+    pri int hover = -1
+    pri float popupMax = 200.0    // 弹出列表最大高度
+    // ★ 2026-12-08：所属窗口逻辑尺寸（0 = 未知）。下拉弹层放不下时**翻到上方/压矮**，
+    //   否则贴着窗口底边的下拉框一展开，列表就被窗口裁掉 ⇒ "显示不完整"（用户实测 ✗）
+    pri int _winW = 0
+    pri int _winH = 0
+    float _fontSize = 15.0; pri string fontPath = ""; pri int fontStyle = 0; Font? _font
+    pri string placeholder = "请选择"
+    // 占位文字色（0 = 自动：向背景混合 55% —— 同 Edit 的说明，2026-10-30）
+    pri Color phColor = 0
+    pri Color bgColor = #262830FF
+    pri Color bdrColor = #5A5F6EFF
+    pri Color selColor = #343A46FF
+    pri Color hovColor = #464E5CFF
+    pri Color txtColor = #EBEBF5FF
+    pri Color sbColor = #787D8CFF
+    pri int cursor = SystemCursor.POINTER
+    bool enabled = true, visible = true, _loaded = false
+    string _tip = ""
+    pri bool draggingScroll = false
+    // 滚动条观感（与其它控件同名同义）；弹层小列表默认不折叠，可显式开 ✓
+    pri bool barAutoHide = false
+    pri bool barHover = false
+    pri Color barHoverColor = #00000000
+    pri float sbDragOffset = 0.0
+    pri func(int):void onChange
+    pri func(string):void onEnter     // 可编辑模式：回车回调
+    pri Ptr[u8]? winHnd            // 所属窗口句柄：下拉层按窗口隔离绘制；面板/Tab 嵌套未拿到句柄则为 null
+    // ===== 可编辑模式 =====
+    pri bool editable = false       // 是否可编辑（内嵌 Edit 控件）
+    // ★ 2026-10-27：外框圆角与内边距可配（原来写死 6 / 4）——
+    //   当"搜索框"用它时，要和旁边 18px 圆角的 Edit 长得一样，否则一个胶囊一个方角 ✗
+    pri float boxRadius = 6.0
+    pri float padX = 4.0
+    // 当作"搜索框/自动补全"用时不需要下拉箭头和外框（视觉上应该是一个普通输入框 ✓）
+    pri bool showArrow = true
+    pri bool showBorder = true
+    // 前置图标（搜索框那种「🔍 + 输入框」的形态）：icon 为图片路径，"" = 不显示 ✓
+    pri string iconPath = ""
+    pri float iconSize = 16.0
+    pri float iconGap = 6.0
+    // 哪些颜色是调用方**显式指定**的（切主题时不能把它们冲掉 ✓）
+    pri bool bgSet = false
+    pri bool bdrSet = false
+    pri bool selSet = false
+    pri bool hovSet = false
+    pri bool txtSet = false
+    pri Edit? edit                 // 内嵌编辑框（懒创建）
+
+    // ==================== 每项图标支持（对齐 Table._rowImages / TreeView image） ====================
+    pri Array[string] itemImages = []    // 每项图标路径（与 items 平行，空串=无图标）
+    pri float imgSize = 16.0             // 图标边长
+    pri float imgGap  = 6.0              // 图标与文字间距
+    // 纹理缓存（避免每帧重载 & 纹理泄漏）：Dict O(1) 查找替代旧双数组线性扫描
+    // ★ 2026-11-24：Dict → ct.ClockLRU。原来的 Dict **只增不减**（图标种类多起来就是泄漏），
+    //   换容器后仍是 O(1)，但多了容量封顶（cbTexMax）与"淘汰即销毁纹理"（on_evict）。
+    ct.ClockLRU[Ptr[u8]]? _imgCache = null
+    pri int cbTexMax = 64
+    pri float fontH = 0.0             // 字体行高缓存（避免每帧 measureString("Ag")）
+
+    pri func ensure_font() {
+        if _font == null or not _font.ok {
+            if _font != null and _font.ok { fnt.releaseFont(_font) }
+            // ★ 2026-12-10：样式在申请时给（字形进池键），不在共享 Font 上 setStyle（否则同字号控件一起变样）
+            if fontPath != "" { _font = fnt.acquireFont(fontPath, _fontSize, fontStyle) }
+            else { _font = fnt.acquireFontAuto(_fontSize, fontStyle) }
+            if _font.ok { var[float, float](_agw, _agh) = _font.measureString("Ag"); fontH = _agh }
+        }
+    }
+
+    func _ph(): float {
+        float need = _ph0()
+        if _winH > 0 {
+            float below = _float(_winH) - (y + h)
+            float avail = if popup_up() then y else below
+            if avail < need { need = avail }
+        }
+        // ★ 2026-12-08：**高度对齐整行** —— 以前 200 不是行高(24)的整数倍，
+        //   弹层底边永远露半行（用户："下面有时有有时没有，像被什么东西挡住"）
+        need = _float(_int(need / itemH)) * itemH
+        if need < itemH { need = itemH }
+        return need
+    }
+    // 弹层的**期望高度**（只按条目数/上限算，不含窗口约束）
+    pri func _ph0(): float {
+        float ph = items.len() * itemH
+        return if ph > popupMax then popupMax else ph
+    }
+    // 弹层是否**向上展开**：下方放不下、且上方比下方更宽裕（窗口底边的下拉框靠这条翻上去 ✓）
+    pri func popup_up(): bool {
+        if _winH <= 0 { return false }
+        float below = _float(_winH) - (y + h)
+        return _ph0() > below and y > below
+    }
+    pri func max_scroll(): float {
+        float m = items.len() * itemH - _ph()
+        return if m < 0.0 then 0.0 else m
+    }
+    pri func clamp_scroll() {
+        float m = max_scroll()
+        if scroll < 0.0 { scroll = 0.0 }
+        if scroll > m { scroll = m }
+    }
+    // 把弹层偏移对齐到整行（滚动条拖拽松手 / 点槽跳转后用 ✓）
+    pri func snap_rows() {
+        float m = max_scroll()
+        if m <= 0.0 { scroll = 0.0; return }
+        float sn = _float(_int(scroll / itemH + 0.5)) * itemH
+        if sn > m { sn = m }
+        if sn < 0.0 { sn = 0.0 }
+        if sn != scroll { scroll = sn; core.markFrameRedraw() }
+    }
+    // ---- 物理滚动（2026-11-27，与 ScrollView/Table/ListBox 共用 sdl_scrollphys）----
+    //   只作用于**下拉弹层**（`scroll` 是弹层内的行偏移）；收起弹层时会 `phys.kill()`
+    pri func dispY(): float { return scroll + phys.overY }
+    //   ⚠ 结尾必须 requestRedraw 续帧（弹层由第二遍绘制驱动），漏了就"滚了不动"✗
+    // ★ 2026-11-27：**每帧推进交给窗口**（Tickable）—— 弹层滚动 / 展开动画 / 滚动条渐变都在这里推
+    //   弹层收起时不必推进（open = false ⇒ 什么都不画）
+    func tick(float dt): bool {
+        if dt <= 0.0 or not open { return false }
+        bool m = false
+        var[float, float](_nx, ny) = phys.step(scroll, scroll, dt, 0.0, max_scroll())
+        if ny != scroll { scroll = ny; m = true }
+        // ★ 2026-12-08：停下瞬间**吸附到整行**（弹层高度是整行倍数 ⇒ 上下都不再露半行 ✓）
+        //   ⚠ 拖滚动条期间不吸：否则拽到一半就被拉走、手感打架 ✗
+        if not phys.is_moving() and not draggingScroll and max_scroll() > 0.0 {
+            float sn = _float(_int(scroll / itemH + 0.5)) * itemH
+            if sn > max_scroll() { sn = max_scroll() }
+            if sn != scroll { scroll = sn; m = true }
+        }
+        if openA.step(dt) { m = true }
+        if barA.step(dt) { m = true }
+        if m { core.markFrameRedraw() }
+        bool mv = phys.is_moving() or openA.is_moving() or barA.is_moving()
+        if mv { core.requestRedraw() }   // 双保险
+        return mv
+    }
+
+    // ==================== 布局接口 ====================
+    func get_w(): float          { return w }
+    // ★ 2026-10-29 反哺：⚠ 语义 = 「**有选项被悬停**」（hover 索引 >= 0），不是鼠标在矩形内 ✓
+    func is_hover(): bool        { return hover >= 0 }
+    func get_h(): float          { return h }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { w = sw; h = sh }
+
+
+    func set(Dict opts) {
+        Theme th = theme.getTheme()
+        bgColor = th.bg
+        bdrColor = th.border
+        selColor = th.bgSel
+        hovColor = th.bgHover
+        txtColor = th.txt
+        sbColor = th.sb
+        x         = opts.get("x", 0)
+        y         = opts.get("y", 0)
+        w         = opts.get("w", 200)
+        h         = opts.get("h", 30)
+        itemH    = opts.get("item_h", 24)
+        popupMax = opts.get("popup_h", 200)
+        _fontSize = opts.get("font_size", 15)
+        fontPath = opts.get("font_path", "")
+        fontStyle = opts.get("font_style", 0)
+        placeholder = opts.get("placeholder", "请选择")
+        if opts.get("placeholder_color") is Color => pc { phColor = pc }
+
+        var its = opts.get("items", [])
+        if its is Array[string] { items = its } else { items = [] }
+        sel = opts.get("selected", -1)
+        if sel >= items.len() { sel = -1 }
+
+        // 颜色：opts 未传则保持默认值；传了就记下来 —— 切主题时**不覆盖显式值** ✓
+        if opts.get("bg_color") is Color => t { bgColor = t; bgSet = true }
+        if opts.get("border_color") is Color => t { bdrColor = t; bdrSet = true }
+        if opts.get("sel_color") is Color => t { selColor = t; selSet = true }
+        if opts.get("hover_color") is Color => t { hovColor = t; hovSet = true }
+        if opts.get("text_color") is Color => t { txtColor = t; txtSet = true }
+        if opts.get("scroll_color") is Color => t { sbColor = t }
+        barAutoHide = opts.get("bar_auto_hide", false)
+        if opts.get("bar_hover_color") is Color => hc { barHoverColor = hc }
+
+        // 每项图标
+        var iis = opts.get("item_images")
+        if iis is Array[string] { itemImages = iis } else { itemImages = [] }
+        imgSize = opts.get("image_size", 16)
+        imgGap  = opts.get("image_gap", 6)
+
+        cursor = opts.get("cursor", SystemCursor.POINTER)
+        enabled = opts.get("enabled", true)
+        visible = opts.get("visible", true)
+        _tip = opts.get("tip", "")
+        open = false; scroll = 0.0; phys.kill(); hover = -1   // 重置：收起弹层、滚动归零、悬停行清除
+        editable = opts.get("editable", false)
+        boxRadius = opts.get("radius", 6.0)
+        padX = opts.get("pad_x", 4.0)
+        showArrow = opts.get("show_arrow", true)
+        showBorder = opts.get("border", true)
+        iconPath = opts.get("icon", "")
+        iconSize = opts.get("icon_size", 16.0)
+        iconGap = opts.get("icon_gap", 6.0)
+        if editable and edit == null {
+            // bg_color 必须一起传：Edit 的占位色是"文字色向背景混合"，它自己的默认背景是深色
+            //   ⇒ 浅色主题下会算反、占位又变黑（2026-10-30 ✓）
+            edit = edt.createEdit({x:x+padX, y:y+1, w:w-padX-20.0, h:h-2, font_size:_fontSize, border:false,
+                                   draw_bg:false, radius:0, pad_x:padX, placeholder:placeholder,
+                                   text_color:txtColor, bg_color:bgColor, placeholder_color:phColor})
+            edit.on_enter(func() { if onEnter != null { onEnter(edit.get_text()) } })
+            // ★ 同步初始选中项文本到 Edit（selected 在 set 前面已解析）
+            if sel >= 0 and sel < items.len() { edit.set_text(items[sel]) }
+        }
+        ensure_font()
+        _loaded = true
+    }
+
+    // ==================== 设置方法 ====================
+    func set_items(Array[string] its) { items = its; if sel >= items.len() { sel = -1 }; open = false; scroll = 0.0; phys.kill(); itemImages = [] }
+    func set_items_with_images(Array[string] its, Array[string] imgs) {
+        items = its; itemImages = imgs
+        if sel >= items.len() { sel = -1 }; open = false; scroll = 0.0; phys.kill()
+    }
+    func set_item_image(int idx, string path) {
+        while itemImages.len() <= idx { itemImages.add("") }
+        itemImages[idx] = path
+    }
+    // ★ 2026-11-27：物理状态只读窗口（弹层滚动；自测断言 / 应用做"滚动中"效果）
+    func get_scroll(): float { return scroll }
+    func get_scroll_velocity(): float { return phys.velY }
+    func get_overscroll_y(): float { return phys.overY }
+    func is_scrolling(): bool { return phys.is_moving() }
+    // 弹层展开进度（0 = 刚打开、1 = 完全展开）—— 自测断言 / 应用做自定义入场效果用
+    func get_open_anim(): float { return openA.value() }
+    func get_item_image(int idx): string {
+        if idx < 0 or idx >= itemImages.len() { return "" }
+        return itemImages[idx]
+    }
+    func set_image_size(float s) { imgSize = s }
+    func set_image_gap(float g)  { imgGap = g }
+    func add_item(string s)           { items.add(s) }
+    func clear()                      { items = []; itemImages = []; sel = -1; open = false; scroll = 0.0; phys.kill(); hover = -1 }
+    func set_enabled(bool e)          { enabled = e }
+    func set_visible(bool v)           { visible = v }
+    func is_visible(): bool           { return visible }
+    func set_font_size(float s)       { _fontSize = s; if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null }
+    func get_x(): float               { return x }
+    func get_y(): float               { return y }
+
+    func get_selected(): int          { return sel }
+    func get_selected_text(): string  { return if sel >= 0 and sel < items.len() then items[sel] else "" }
+    func set_selected(int idx) {
+        if idx < 0 or idx >= items.len() { return }
+        sel = idx
+        if editable and edit != null and not edit.is_focused() { edit.set_text(items[sel]) }
+        if onChange != null { onChange(sel) }
+    }
+    func close() { open = false; wheelAcc = 0.0 }
+    func isOpen(): bool { return open }
+    // 记录所属窗口句柄，供下拉层按窗口隔离绘制（渲染循环据 hwnd 只画本窗口下拉框）
+    func setWindowHandle(Ptr[u8] hwnd) { winHnd = hwnd }
+    func getWindowHandle(): Ptr[u8] { return winHnd }
+    // ★ 2026-12-08：窗口逻辑尺寸（窗口第二遍绘制时每帧下发）—— 弹层翻上/夹回窗口内要用
+    func setWindowSize(int ww, int hh) { _winW = ww; _winH = hh }
+    // ---- 统一弹层栈（sdl_layer）：下拉框是最底层弹层 ----
+    func layer_match(Ptr[u8] hwnd): bool { return winHnd == null or winHnd == hwnd }
+    func layer_frame(int ww, int wh) { setWindowSize(ww, wh) }
+    func layer_prio(): int { return 100 }
+    func layer_open(): bool { return open }
+    func layer_draw(Renderer r) { renderPopup(r) }
+    func layer_close() { if open { close() } }
+    func layer_rect(): Array[float] { if not open { return [] } return popup_rect() }
+    // ★ 容器下发窗口句柄：同时传递给内嵌 Edit，使其 IME 候选框能正确定位
+    func _bind_window(Ptr[u8] hwnd) {
+        winHnd = hwnd
+        edit?.set_window(hwnd)
+    }
+
+    pri func _texCache(): ct.ClockLRU[Ptr[u8]] {
+        var c = _imgCache
+        if c != null { return c }
+        var n = new ct.ClockLRU[Ptr[u8]](cap = cbTexMax, on_evict = cbTexEvict)
+        _imgCache = n
+        return n
+    }
+
+    // 纹理缓存：按 path 取/载纹理（O(1) 命中，替代旧双数组线性扫描）
+    pri func get_tex(Renderer r, string path): Ptr[u8] {
+        var cache = _texCache()
+        Ptr[u8] cached = cache.get(path, null)
+        if cached != null { return cached }
+        Ptr[u8] t = img.loadTexture(r.handle, path)
+        cache.put(path, t)       // 满了淘汰一个并当场销毁（on_evict）
+        return t
+    }
+    pri func free_img_cache() {
+        var c = _imgCache
+        if c != null { c.clear() }   // clear 逐条 on_evict ⇒ 纹理全部销毁
+    }
+
+    func on_change(func(int):void cb) { onChange = cb }
+
+    // ==================== 焦点与键盘（供窗口的"焦点链"调用 ✓ 2026-10-13 第五批）====================
+    //   语义：↓/↑ 移动选中（走 `set_selected` ⇒ 回调 + 滚入视野 + **内嵌 Edit 文本同步**一起 ✓）、
+    //     Home/End 首末、Enter/Space **开关下拉**（开着时按 = 选定并收起 ✓）、Esc 收起 ✓
+    bool focusable = true
+    bool focused = false
+    func set_focusable(bool b) { focusable = b; if not b { focused = false } }
+    func is_focusable(): bool { return focusable }
+    // ★ 2026-12-07：可编辑模式下 `focus()` 要把光标送进**内嵌 Edit**。
+    //   为什么：窗口的焦点链只认这个 ComboBox（内嵌 Edit 不在链里，也不该在 —— 否则 Tab 停两次），
+    //   而"能否打字"的判据是 `edit.is_focused()`（见 process 的可编辑分支）⇒
+    //   只设 `focused` 的话，键盘焦点给了它、字符却进不去，表现为"Tab 到搜索框还是打不了字" ✗
+    //   ⚠ 刻意**不**置 `focused`：那会让方向键同时走"移动光标"和"换选中项"两条路（双触发 ✓ 实测踩过同源问题）
+    func focus() {
+        if not focusable { return }
+        if editable and edit != null { edit.focus(); return }
+        if not focused { focused = true; core.markFrameRedraw() }
+    }
+    func blur() {
+        if focused { focused = false; core.markFrameRedraw() }
+        if edit != null and edit.is_focused() { edit.blur() }
+    }
+    func is_focused(): bool { return focused or (edit != null and edit.is_focused()) }
+
+    // ==================== 可输入模式（autocomplete 用）====================
+    // ★ 2026-10-27：`editable: true` 时输入的文字原来**取不出来** ⇒ 没法做"边输边给建议" ✗
+    //   · get_text：取输入框里的原文（非可编辑 ⇒ 回落选中项文本 ✓）
+    //   · set_text：程序化填入（不会触发 on_change，避免自我循环 ✓）
+    //   · on_text_change：输入变化回调（转发内嵌 Edit 的 on_change ✓）
+    func get_text(): string {
+        if editable and edit != null { return edit.get_text() }
+        return get_selected_text()
+    }
+    func set_text(string t) {
+        if editable and edit != null { edit.set_text(t) }
+    }
+    func on_text_change(func():void cb) {
+        if editable and edit != null { edit.on_change(cb) }
+    }
+    // 换建议后重新展开：`set_items` 会 `open = false`（避免旧列表残留），
+    //   建议列表需要"更新完再弹开" ⇒ 调它 ✓
+    func set_suggestions(Array[string] its) {
+        set_items(its)
+        if its.len() > 0 { open_list() } else { close() }
+        core.markFrameRedraw()
+    }
+    // ★ 打开下拉抽成**一个入口** ⇒ 键盘与鼠标点击共用 ✓
+    //   （原来这段逻辑**内联在点击路径里** ✗ —— 那份"滚到选中项"的代码要是抄第二遍，迟早漂 ✓）
+    func open_list() {
+        open = true
+        scroll = 0.0
+        wheelAcc = 0.0
+        phys.kill()      // 新开的弹层：旧速度不能让列表"一开就自己滑"✗
+        openA.snap(0.0); openA.set_target(1.0)   // 展开动画：从 0 长到完整高度
+        if sel >= 0 {
+            float iy = sel * itemH
+            if iy + itemH > _ph() { scroll = iy + itemH - _ph() }
+            clamp_scroll()
+        }
+    }
+    // 内嵌 Edit 的左边距 / 宽度（有前置图标时右移并变窄）——
+    //   绘制与命中测试**共用这两个函数**，避免两处各算一份而漂移 ✓
+    pri func edit_left(): float {
+        return x + padX + (if iconPath != "" then iconSize + iconGap else 0.0)
+    }
+    pri func edit_width(): float {
+        float iconExtra = if iconPath != "" then iconSize + iconGap else 0.0
+        float rightPad = if showArrow then 20.0 else padX
+        float ew = w - padX - iconExtra - rightPad
+        if ew < 40.0 { ew = 40.0 }
+        return ew
+    }
+
+    func toggle_list() { if open { close() } else { open_list() } }
+
+    // 选中第 idx 项（鼠标点击与程序化调用共用）——
+    //   ⚠ 必须把文本同步进内嵌 Edit：原来只改 `sel` 字段，输入框里还是旧词，
+    //     调用方拿 `get_text()` 去搜会搜到旧关键词 ✗
+    func pick_item(int idx) {
+        if idx < 0 or idx >= items.len() { return }
+        sel = idx
+        open = false
+        if editable and edit != null { edit.set_text(items[sel]) }
+        if onChange != null { onChange(sel) }
+        core.markFrameRedraw()
+    }
+    func activate() { toggle_list(); core.markFrameRedraw() }   // Enter/Space ≡ "点一下下拉框" ✓
+    // ★ 2026-12-06：下拉展开时 Enter/Space 归弹层（选中项），窗口焦点链别截胡去 toggle
+    func key_nav_enabled(): bool { return not open }
+    pri func nudge_sel(int sc) {
+        if items.len() == 0 { return }
+        int n = get_selected()
+        if sc == core.Scancode.DOWN {
+            if n < 0 { n = 0 } else { if n + 1 >= items.len() { n = items.len() - 1 } else { n = n + 1 } }
+        }
+        eif sc == core.Scancode.UP { n = if n <= 0 then 0 else n - 1 }
+        eif sc == core.Scancode.HOME { n = 0 }
+        eif sc == core.Scancode.END { n = items.len() - 1 }
+        else { return }
+        if n >= 0 { set_selected(n) }
+    }
+    func draw_focus_ring(Renderer r) {
+        if not focused { return }
+        Theme th = theme.getTheme()
+        r.setColor(th.accentFocus)
+        r.drawRect(x - 2.0, y - 2.0, w + 4.0, h + 4.0)
+    }
+    func on_enter(func(string):void cb) { onEnter = cb }
+    func set_editable(bool e) { editable = e }
+    func is_editing(): bool { return editable and edit != null and edit.is_focused() }
+
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + w and my >= y and my <= y + h
+    }
+    pri func popup_rect(): Array[float] {
+        float ph = _ph()
+        float px = x
+        float py = y + h
+        // ★ 2026-12-08：放不下就翻到控件上方；再夹回窗口内（否则被窗口底边/右边裁掉 ✗）
+        if popup_up() { py = y - ph }
+        if _winH > 0 {
+            if py + ph > _float(_winH) { py = _float(_winH) - ph }
+            if py < 0.0 { py = 0.0 }
+            if _winW > 0 and px + w > _float(_winW) { px = _float(_winW) - w }
+            if px < 0.0 { px = 0.0 }
+        }
+        return [px, py, w, ph]
+    }
+    pri func in_popup(float mx, float my): bool {
+        var pr = popup_rect()
+        return mx >= pr[0] and mx <= pr[0] + pr[2] and my >= pr[1] and my <= pr[1] + pr[3]
+    }
+    pri func index_at(float mx, float my): int {
+        if not in_popup(mx, my) { return -1 }
+        var pr = popup_rect()
+        int idx = _int((my - pr[1] + dispY()) / itemH)   // 与绘制同口径（含越界量）✓
+        if idx < 0 or idx >= items.len() { return -1 }
+        return idx
+    }
+
+    // 弹层竖向滚动条几何：返回 [sx, sw, ty0, ty1, thH, thy, maxs, px, py, ph]
+    pri func sb_geom_popup(): Array[float] {
+        var pr = popup_rect()
+        float px = pr[0], py = pr[1], pw = pr[2], ph = pr[3]
+        float maxs = max_scroll()
+        float sw = 8.0
+        float sx = px + pw - sw - 2.0
+        float ty0 = py + 2.0
+        float ty1 = py + ph - 2.0
+        float trk = ty1 - ty0
+        float thH = maths.max(20.0, maths.min(ph * ph / (items.len() * itemH), ph - 4.0))
+        float thy = ty0 + (scroll / maxs) * (trk - thH)
+        return [sx, sw, ty0, ty1, thH, thy, maxs, px, py, ph]
+    }
+    pri func in_vscroll_popup(float mx, float my): bool {
+        if not open or max_scroll() <= 0.0 { return false }
+        var g = sb_geom_popup()
+        return mx >= g[0] - 2.0 and mx <= g[0] + g[1] + 2.0 and my >= g[2] and my <= g[3]
+    }
+    pri func in_thumb_popup(float mx, float my): bool {
+        if not open or max_scroll() <= 0.0 { return false }
+        var g = sb_geom_popup()
+        return mx >= g[0] - 2.0 and mx <= g[0] + g[1] + 2.0 and my >= g[5] and my <= g[5] + g[4]
+    }
+
+    // ==================== 交互 ====================
+    func process(Event ev) {
+        if not _loaded { return }
+        if not enabled { open = false; hover = -1; draggingScroll = false; return }
+
+        // ★ 2026-10-13 修：**失焦即收起下拉** —— Alt+Tab / 切到别的应用时下拉层会一直挂在屏幕上 ✗
+        //   （`PopMenu` 早就是这个写法：`if ev.isWindowFocusLost() { hide(); return }` ✓，ComboBox 漏了这一步 ✓）
+        //   实测：注入 WINDOW_FOCUS_LOST 后 `isOpen()` 仍是 true ✗ ⇒ 现在应收起 ✓
+        //   自测钩子：`SDL3.testFocusLost(win.getID())`（2026-10-13 补 ✓）⇒ 探针 leno_gui/自测/test_combobox_focus.leno ✓
+        if ev.isWindowFocusLost() {
+            if open { close() }
+            hover = -1
+            draggingScroll = false
+            core.markFrameRedraw()
+            return
+        }
+
+        // ★ 2026-10-13：键盘（第五批）—— 只在**自己聚焦**时响应 ✓（键事件是广播的 ⇒ 自己过滤 ✓）
+        //   ⚠ 位置刻意放在**所有"弹层捕获"守卫之前** ✓：下拉开着时鼠标事件会被捕获区拦掉，
+        //     但**键盘必须照常工作**（否则"开着下拉就没法用键盘选"✗ 实测同类问题在 ListBox 上踩过 ✓）
+        //   ⚠⚠ 这里**只处理 Esc 与方向键** ✓：Enter/Space 归**窗口**（窗口会调 `activate()` ⇒ `toggle_list()` ✓）
+        //     两边都处理会互相抵消：实测 Enter 被处理两次 ⇒ 下拉"开了又关"、`isOpen()` 仍是 false ✗
+        if focused and ev.isKeyDown() {
+            int _sc = ev.scancode()
+            if ev.isDismissKey() {
+                if open { close(); core.markFrameRedraw(); ev.consumeDismiss() }
+            }
+            eif _sc == core.Scancode.DOWN or _sc == core.Scancode.UP or _sc == core.Scancode.HOME or _sc == core.Scancode.END { nudge_sel(_sc) }
+        }
+
+        var[float, float](mx, my) = ev.mousePos()
+        if ev.isMouseWheel() { mx = ev.wheelMouseX(); my = ev.wheelMouseY() }
+
+        // 滚动条自动隐藏：鼠标进出控件时只请求一次重绘（不是每帧 ✓）
+        bool inNow = mx >= x and mx <= x + w and my >= y and my <= y + h
+        if inNow != barHover {
+            barHover = inNow
+            core.markFrameRedraw()
+        }
+
+        // ★ 可编辑模式：Edit 聚焦时，键盘/文本事件路由给 Edit
+        if editable and edit != null and edit.is_focused() {
+            edit.set_pos(edit_left(), y + 1); edit.set_size(edit_width(), h - 2)
+            edit.process(ev)
+            // ★ 2026-10-27：这条分支原来直接 `return` ⇒ **输入框聚焦时下拉的 hover 永远不更新** ✗
+            //   （打字时输入框一直聚焦，鼠标划过列表没反应，必须先点一下让输入框失焦才行）
+            //   ⇒ 在这里补上 hover 计算，与下面的普通分支同一套逻辑 ✓
+            if open and ev.isMouseMotion() {
+                int prevHov = hover
+                hover = index_at(mx, my)
+                if hover != prevHov { core.markFrameRedraw() } else { core.markFrameMotion() }
+            }
+            // 点在下拉项上 ⇒ 直接选中（不然这条分支会把它当"点到外面"而 blur 掉 ✗）
+            if open and ev.isMouseButtonDown() {
+                int hitIdx = index_at(mx, my)
+                if hitIdx >= 0 {
+                    pick_item(hitIdx)
+                    return
+                }
+            }
+            // 点击箭头区域：展开/收起下拉（没箭头时整块都是输入区 ✓）
+            if showArrow and ev.isMouseButtonDown() and contains(mx, my) and mx >= x + w - 20.0 {
+                // ★ 2026-10-13：改走 `open_list()` / `close()` —— 与键盘**同一个入口** ✓（不抄第二份 ⇒ 不会漂 ✓）
+                if not open { open_list() } else { close() }
+                edit.blur()
+            } eif ev.isMouseButtonDown() and not edit.contains(mx, my) {
+                // 点在列表项上就交给列表处理（不能在这里 blur 掉，否则点击选中会失效）
+                if not (open and index_at(mx, my) >= 0) { edit.blur() }
+            }
+            return
+        }
+
+        // 弹层捕获：光标落在"他人的下拉弹层"范围内、且本框未展开时，忽略该事件
+        if core.inPopupCapture(mx, my) and not open { return }
+
+        // 拖拽结束：松手时把位置归到整行（拖拽过程不吸，免得跟手打架 ✓）
+        if ev.isMouseButtonUp() and draggingScroll {
+            draggingScroll = false
+            snap_rows()
+            return
+        }
+
+        // 弹层滚动条优先（仅展开时）
+        if open and ev.isMouseButtonDown() and in_vscroll_popup(mx, my) {
+            var g = sb_geom_popup()
+            float maxs = g[6], trk = g[3] - g[2], thH = g[4]
+            if in_thumb_popup(mx, my) {
+                draggingScroll = true
+                sbDragOffset = my - g[5]                  // 记录起点相对滑块顶偏移，避免跳动
+            } else {
+                draggingScroll = true
+                sbDragOffset = thH / 2.0
+                phys.kill()       // 点槽跳转：立即到位，别让惯性接着推 ✓
+                float rel = my - g[2] - thH / 2.0
+                if trk - thH > 0.0 { scroll = rel * maxs / (trk - thH) }
+                clamp_scroll()
+            }
+            return
+        }
+
+        // 拖拽中：跟随鼠标移动滑块（即使移出弹层也继续）
+        if draggingScroll {
+            if ev.isMouseMotion() {
+                var g = sb_geom_popup()
+                float maxs = g[6], trk = g[3] - g[2], thH = g[4]
+                phys.kill()       // 拖滚动条 1:1 跟手（否则"拽不住"✗）
+                float rel = my - g[2] - sbDragOffset
+                if trk - thH > 0.0 { scroll = rel * maxs / (trk - thH) }
+                clamp_scroll()
+                core.markFrameRedraw()
+            }
+            return
+        }
+
+        if ev.isMouseWheel() and open {
+            // 滚轮只作用于光标所在的弹层，避免同一事件被其它控件共享
+            if not in_popup(ev.wheelMouseX(), ev.wheelMouseY()) { return }
+            // ★ 2026-12-08：告诉外层 ScrollView「这条滚轮我用了」——
+            //   下拉展开时在列表上滚，属性页/页面会跟着一起滚（用户实测 ✗，与 Table 同一修法 ✓）
+            ev.consumeWheel()
+            // ★ 2026-12-08：**整行步进，不用惯性**（用户："停下来再吸附一下感觉很怪"）——
+            //   鼠标滚轮一格 = 一行、立即到位 ⇒ 永远是对齐的整行，不需要事后吸附 ✓
+            //   触摸板的小增量先攒在 wheelAcc，攒满一格再滚（否则分数位移会让边缘露半行 ✗）
+            float dy = ev.wheelY()
+            if dy != 0.0 {
+                wheelAcc = wheelAcc + dy
+                bool moved = false
+                while wheelAcc >= 1.0 { scroll = scroll - itemH; wheelAcc = wheelAcc - 1.0; moved = true }
+                while wheelAcc <= -1.0 { scroll = scroll + itemH; wheelAcc = wheelAcc + 1.0; moved = true }
+                if moved {
+                    clamp_scroll()
+                    core.markFrameRedraw()
+                    core.requestRedraw()      // 下一帧也得有人要（漏了就"滚了不动"✗）
+                }
+            }
+        }
+
+        if ev.isMouseMotion() {
+            int prevHover = hover
+            if open { hover = index_at(mx, my) } else { hover = -1 }
+            bool hv = open and hover >= 0
+            if not hv { hv = contains(mx, my) }
+            if hover != prevHover { core.markFrameRedraw() } else { core.markFrameMotion() }
+            if hv and cursor >= 0 { core.requestCursor(cursor) }
+            if hv and _tip != "" { tip.tipReport(_tip, mx, my) }
+            // 未命中不再强制设 DEFAULT，由 Window 帧末统一决定（避免覆盖上方弹层的手型）
+        }
+
+        if ev.isMouseButtonDown() {
+            if not open {
+                if contains(mx, my) {
+                    // ★ 可编辑模式：点击文本区域聚焦 Edit（不展开弹层）
+                    if editable and edit != null and mx < x + w - 20.0 {
+                        edit.set_pos(x + padX, y + 1); edit.set_size(w - padX - 20.0, h - 2)
+                        edit.focus(); return
+                    }
+                    open = true
+                    scroll = 0.0
+                    phys.kill()      // 同上：新开的弹层不继承旧速度
+                    openA.snap(0.0); openA.set_target(1.0)   // 同上：展开动画
+                    if sel >= 0 {
+                        float iy = sel * itemH
+                        if iy + itemH > _ph() { scroll = iy + itemH - _ph() }
+                        clamp_scroll()
+                    }
+                }
+            } else {
+                int idx = index_at(mx, my)
+                if idx >= 0 {
+                    pick_item(idx)
+                } else if not contains(mx, my) {
+                    open = false   // 点击弹出区域外关闭
+                } else {
+                    open = false   // 点击标题栏收起
+                }
+            }
+        }
+    }
+
+    // ==================== 渲染 ====================
+    func render(Renderer r) {
+        if not _loaded { return }
+        if not visible { return }
+        ensure_font()
+
+        Color bgC = bgColor
+        if not enabled { bgC = theme.darken(bgColor, 60) }
+        r.setColor(bgC)
+        r.fillRoundedRect(x, y, w, h, boxRadius)
+
+        // 当前文字 + 图标
+        float textX = x + 8.0
+        // ★ 可编辑模式：渲染 Edit 代替静态文字
+        if editable and edit != null {
+            edit.set_pos(edit_left(), y + 1); edit.set_size(edit_width(), h - 2)
+            // 前置图标（搜索框那种「🔍 + 输入框」）—— 落整像素，细线不被采样掉 ✓
+            if iconPath != "" {
+                Ptr[u8] itex = get_tex(r, iconPath)
+                if itex != null {
+                    float iy = y + (h - iconSize) / 2.0
+                    r.drawImageCrisp(itex, iconPath, x + padX, iy, iconSize, iconSize, 255, #FFFFFFFF)
+                }
+            }
+            edit.render(r)
+            if showArrow {
+                // 下拉箭头
+                //   ★ 颜色取**文字色**（2026-10-09 修）：原来用 `brighten(bdrColor, 60)`，浅色主题下
+                //     border=#C8CDD4 提亮 60 会**饱和成纯白** ⇒ 与浅底几乎同色、根本看不见 ✗
+                //     文字色按定义就"与底有对比"（深色主题下自动变成浅箭头 ✓）⇒ 必可见 ✓
+                //     （与 SpinBox 的 `btnColor = txtHeader` 同一口径 ✓）
+                float aw = 10.0, ax = x + w - aw - 8.0, ay = y + h / 2.0
+                Color arrowC = txtColor
+                if not enabled { arrowC = theme.darken(txtColor, 60) }   // 禁用与文字同步变暗 ✓
+                arrowC = theme.withAlpha(arrowC, 200)                    // 比文字略柔，不抢眼 ✓
+                r.setColor(arrowC)
+                r.drawTriangleC(ax + aw / 2.0, ay, aw / 2.0, 180.0, arrowC)
+            }
+            if showBorder {
+                r.setColor(bdrColor)
+                r.drawRoundedRect(x, y, w, h, boxRadius)
+            }
+            return
+        }
+        if _font.ok {
+            // 选中项图标
+            if sel >= 0 and sel < itemImages.len() and itemImages[sel] != "" {
+                Ptr[u8] tex = get_tex(r, itemImages[sel])
+                if tex != null {
+                    float isz = imgSize
+                    if isz > h - 8.0 { isz = h - 8.0 }
+                    float iy = y + (h - isz) / 2.0
+                    var[float, float](nw, nh) = r.getTextureSize(tex)
+                    if nw > 0.0 and nh > 0.0 {
+                        float s = isz / nw; if isz / nh < s { s = isz / nh }
+                        float dw = nw * s, dh = nh * s
+                        r.drawImageCrisp(tex, itemImages[sel], textX + (isz - dw) / 2.0,
+                                         iy + (isz - dh) / 2.0, dw, dh, 255, #FFFFFFFF)
+                    }
+                    textX = textX + isz + imgGap
+                }
+            }
+            string t = ""
+            bool isPh = true                                     // 画的是"占位提示"而不是选中项？
+            if sel >= 0 and sel < items.len() { t = items[sel]; isPh = false } else { t = placeholder }
+            float th = fontH
+            Color tcC = txtColor
+            // ★ 2026-10-30：占位提示要往背景退（原来用正文色 ⇒ 浅色主题下就是纯黑，像已经有内容 ✗）
+            if isPh { tcC = if phColor != 0 then phColor else theme.mixbg(txtColor, bgColor, 55) }
+            if not enabled { tcC = theme.darken(tcC, 60) }
+            float ty = r.snapY(y + (h - th) / 2.0)
+            r.drawText(_font, t, r.snapX(textX), ty, tcC)
+        }
+
+        // 下拉箭头（向下填充三角）—— 取色同上面那处：**跟文字色**，别跟边框色 ✓（见上方注释）
+        float aw = 10.0, ax = x + w - aw - 8.0, ay = y + h / 2.0
+        Color arrowC = txtColor
+        if not enabled { arrowC = theme.darken(txtColor, 60) }
+        arrowC = theme.withAlpha(arrowC, 200)
+        r.setColor(arrowC)
+        r.drawTriangleC(ax + aw / 2.0, ay, aw / 2.0, 180.0, arrowC)
+
+        // 边框
+        r.setColor(bdrColor)
+        r.drawRoundedRect(x, y, w, h, 6.0)
+    }
+
+    // 弹出列表（独立 overlay 通道：由 Window 在所有控件渲染完后第二遍调用，
+    // 保证下拉层永远盖在其它控件之上，不会被列表中靠后的 ComboBox 挡住）
+    func renderPopup(Renderer r) {
+        if not _loaded or not visible or not open or items.len() == 0 { return }
+        // 推进（弹层滚动/展开/滚动条）由窗口的 Tickable.tick() 负责 ✓
+        Color bgC = bgColor
+        if not enabled { bgC = theme.darken(bgColor, 60) }
+        var pr = popup_rect()
+        float px = pr[0], py = pr[1], pw = pr[2], ph = pr[3]
+
+        // 捕获区由统一弹层栈登记（见 layer_rect / sdl_layer.draw_layers）——不再在控件里手写
+        // ★ 2026-11-27：展开动画（绘制高度 ah 从 0 长到 ph）
+        float ah = ph * openA.value()   // 进度在 tick() 里推进 ✓
+
+        r.setColor(bgC)
+        r.fillRoundedRect(px, py, pw, ah, 6.0)
+
+        SDL_Rect clip = SDL_Rect.malloc()
+        clip.x = _int(px); clip.y = _int(py)
+        // ★ 2026-10-13：裁剪矩形要**正好等于面板**，别给 +1 —— 旧代码 `_int(ph) + 1` 本意是
+        //   "覆盖浮点截断的亚像素"，但它比面板真身还多 1px ⇒ 末行（常只露一半）的**文字下沿**
+        //   会漏到面板/边框**外面** 1px ✗（实测症状："字体下沿有一丢丢出框" ✓）
+        //   ⇒ 用 ceil 算出面板的真实覆盖（永不超出 ✓，也永不缺一角 ✓）
+        clip.w = _int(maths.ceil(px + pw)) - _int(px)
+        clip.h = _int(maths.ceil(py + ah)) - _int(py)
+        r.pushClipRect(clip.to_ptr())
+
+        float radius = 6.0
+        // 行高为常量，复用 _fontH 缓存避免每行重复测量
+        float textH = fontH
+        for items.len() to i {
+            float iy = r.snapY(py - dispY() + i * itemH)   // 含弹性越界（回弹时行跟手移出面板 ✓）
+            if iy + itemH < py or iy > py + ah { continue }
+            Color rowC = bgC
+            if i == sel { rowC = selColor }
+            else if i == hover { rowC = hovColor }
+            r.setColor(rowC)
+            // 行底色统一走渲染器的共用件：圆角**锚在面板的边**上（首行/末行/只露半行都对 ✓）
+            //   ⚠ 旧写法是"按行自己的矩形补圆角 + 补缺口"：末行只露 18px（200/26=7.69 行）时
+            //     圆角落到了面板底边**下方 8px** ⇒ 面板两个底角仍是方角、被这行铺满 ✗
+            //     （2026-10-13 实测：面板底行整行铺满到边框线上，左下/右下各一块方角底色 ✓）
+            r.fillRowInPanel(px, py, pw, ah, radius, px, iy, pw, itemH)
+
+            if textH > 0.0 {
+                Color tcC = txtColor
+                float ty = r.snapY(iy + (itemH - textH) / 2.0)
+                float tx = r.snapX(px + 8.0)
+                // 每项图标
+                if i < itemImages.len() and itemImages[i] != "" {
+                    Ptr[u8] tex = get_tex(r, itemImages[i])
+                    if tex != null {
+                        float isz = imgSize
+                        if isz > itemH - 4.0 { isz = itemH - 4.0 }
+                        float iy2 = iy + (itemH - isz) / 2.0
+                        var[float, float](nw, nh) = r.getTextureSize(tex)
+                        if nw > 0.0 and nh > 0.0 {
+                            float s = isz / nw; if isz / nh < s { s = isz / nh }
+                            float dw = nw * s, dh = nh * s
+                            r.drawImageCrisp(tex, itemImages[i], tx + (isz - dw) / 2.0,
+                                             iy2 + (isz - dh) / 2.0, dw, dh, 255, #FFFFFFFF)
+                        }
+                        tx = tx + isz + imgGap
+                    }
+                }
+                r.drawText(_font, items[i], tx, ty, tcC)
+            }
+        }
+        r.popClipRect()
+        clip.free()
+
+        r.setColor(bdrColor)
+        r.drawRoundedRect(px, py, pw, ah, 6.0)
+
+        // 弹出滚动条：悬停/拖动 ⇒ 展开并变深；否则（bar_auto_hide）折叠成 3px 提示条
+        float maxs = max_scroll()
+        if maxs > 0.0 {
+            bool hot = barHover or draggingScroll
+            // ★ 2026-11-27：折叠/展开渐变（与 ScrollView/Table 同一套）
+            barA.set_target(if hot then 1.0 else 0.0)   // 进度在 tick() 里推进 ✓
+            float ba = if barAutoHide then barA.value() else 1.0
+            Color track = sbColor
+            if hot {
+                track = if theme.colorA(barHoverColor) > 0 then barHoverColor
+                        else theme.darken(sbColor, 45)
+            }
+            float sw = 3.0 + 5.0 * ba
+            float sx = px + pw - sw - 2.0
+            r.setColor(theme.withAlpha(track, 90))
+            r.fillRoundedRect(sx, py + 2.0, sw, ah - 4.0, sw / 2.0)
+            if ba > 0.01 {
+                r.setColor(theme.withAlpha(track, _int(230.0 * ba)))
+                r.fillRoundedRect(sx, py + 2.0, sw, ah - 4.0, sw / 2.0)
+                if sw > 5.0 {
+                    float ratio = scroll / maxs
+                    float thH = maths.max(20.0, maths.min(ah * ah / (items.len() * itemH), ah - 4.0))
+                    float thy = py + 2.0 + ratio * (ah - 4.0 - thH)
+                    r.setColor(theme.withAlpha(theme.brighten(track, 60), _int(255.0 * ba)))
+                    r.fillRoundedRect(sx, thy, sw, thH, sw / 2.0)
+                }
+            }
+        }
+    }
+
+    func dispose() {
+        if _font != null and _font.ok { fnt.releaseFont(_font) }; _font = null
+        edit?.dispose()
+        free_img_cache()         // 释放图标纹理缓存
+        lyr.remove_layer(self)   // 从统一弹层栈摘除自身，避免窗口销毁后悬空引用累积
+    }
+
+// ==================== 运行时主题切换 ====================
+func applyTheme(Theme t) {
+    // 显式指定过的颜色**保持不动** —— 否则切主题时应用精心配的胶囊/下拉色会被冲成主题色 ✗
+    if not bgSet { bgColor = t.bg }
+    if not bdrSet { bdrColor = t.border }
+    if not selSet { selColor = t.bgSel }
+    if not hovSet { hovColor = t.bgHover }
+    if not txtSet { txtColor = t.txt }
+    sbColor = t.sb
+    // 同步内嵌 Edit 的颜色
+    edit?.applyTheme(t)
+}
+}
+
+// 工厂
+export func createComboBox(Dict opts): ComboBox {
+    ComboBox cb = new ComboBox()
+    // ★ 2026-10-27：**先套主题再 set(opts)** —— 原来只 set，主题一次都没应用过，
+    //   控件一直停在字段默认色（深色底/深灰边），浅色界面上很突兀 ✗
+    //   顺序保证"主题打底、显式参数覆盖" ✓
+    cb.applyTheme(theme.getTheme())
+    cb.set(opts)
+    lyr.add_layer(cb)   // 登记到统一弹层栈，确保经 panel/tab/布局添加时下拉层也能画到最上层
+    return cb
+}
+
+
