@@ -1,0 +1,185 @@
+// tools/sync_leno.leno —— 把 Leno 仓库最新工具链/模块同步到 LenoIDE
+//
+// 用法（在 LenoIDE 目录）：
+//   leno\leno.exe tools/sync_leno.leno               列出差异并复制
+//   leno\leno.exe tools/sync_leno.leno --dry-run     只列差异，不复制（-n 同义）
+//   leno\leno.exe tools/sync_leno.leno --leno=D:\CLeno\Leno   指定 Leno 仓库位置
+//
+// 同步内容（自包含 IDE 结构：leno.exe / VM / leno_module 同在 leno/ 根）：
+//   Leno/build/leno.exe, leno_vm.exe, leno_vm_gui.exe -> LenoIDE/leno/
+//   Leno/leno_lsp/build/leno_lsp.exe                  -> LenoIDE/lsp/win64/leno_lsp.exe
+//   Leno/build/leno_module（只取运行需要部分）         -> LenoIDE/leno/leno_module/
+//   LenoIDE/dist/leno 存在时，同时同步一份到 dist/
+//
+// 模块精简规则（与打包审计一致）：
+//   保留 lib/**/*.leno、leno.toml、原生库 *.dll/*.so、LICENSE*
+//   跳过 test/ examples/ docs/ bench/ src/、编译缓存、文档、示例音视频、run_all_tests.leno
+//
+// 注意：同步完 VM 后，发布版 dist/ide.exe 内嵌的还是旧 VM，需要重新打包：
+//   D:\CLeno\Leno\build\leno.exe -p ide.leno
+import dirs
+import files
+import strings
+
+Array[string] gSrc = []
+Array[string] gDst = []
+Array[string] gDistDst = []
+Array[string] gShow = []
+Array[string] gTag = []
+
+bool gDry = false
+string gIdeRoot = ""
+string gLenoRepo = ""
+string gDistRoot = ""
+bool gHasDist = false
+
+func print_usage() {
+    print("sync_leno.leno —— 把 Leno 最新工具链/模块同步到 LenoIDE\n")
+    print("  [--dry-run|-n]       只列差异，不复制\n")
+    print("  [--leno=<仓库目录>]  指定 Leno 仓库路径（默认：LenoIDE 的同级 Leno 目录）\n")
+}
+
+func module_keep(string rel): bool {
+    string low = rel.to_lower().replace("\\", "/")
+    if low == "run_all_tests.leno" { return false }
+    Array[string] parts = strings.split(low, "/")
+    if parts.len() > 1 {
+        string d = parts[1]
+        if d == "test" or d == "examples" or d == "docs" or d == "bench" or d == "src" { return false }
+    }
+    string base = dirs.basename(low)
+    if base.starts_with(".") { return false }
+    string ext = dirs.extname(low)
+    if ext == ".lenosymc" or ext == ".lenomc" or ext == ".lenb" or ext == ".deps" { return false }
+    if ext == ".md" or ext == ".java" or ext == ".py" or ext == ".js" or ext == ".css" { return false }
+    if ext == ".html" or ext == ".json" or ext == ".mp3" or ext == ".wav" or ext == ".xls" or ext == ".c" { return false }
+    if ext == ".txt" and not base.starts_with("license") { return false }
+    return true
+}
+
+func collect_files(string root, string rel, Array[string] rels) {
+    string d = if rel == "" then root else dirs.join(root, rel)
+    var names = dirs.listdir(d)
+    if names == null { return }
+    for names to n {
+        string nm = n
+        string r2 = if rel == "" then nm else rel + "/" + nm
+        if dirs.is_dir(dirs.join(d, nm)) { collect_files(root, r2, rels) }
+        else { rels.add(r2) }
+    }
+}
+
+func files_equal(string a, string b): bool {
+    if not files.exists(a) or not files.exists(b) { return false }
+    if files.size(a) != files.size(b) { return false }
+    string sa = files.read(a)
+    string sb = files.read(b)
+    return sa == sb
+}
+
+func queue_file(string src, string dst, string show, string distDst) {
+    if not files.exists(src) {
+        print("  [缺源文件] " + src + "\n")
+        return
+    }
+    bool isNew = not files.exists(dst)
+    if not isNew and files_equal(src, dst) { return }
+    gSrc.add(src)
+    gDst.add(dst)
+    gDistDst.add(distDst)
+    gShow.add(show)
+    gTag.add(if isNew then "新增" else "修改")
+}
+
+func copy_one(string src, string dst) {
+    dirs.mkdir_p(dirs.dirname(dst))
+    files.copy(src, dst)
+}
+
+main() {
+    var args = _args()
+    for args to a0 {
+        string a = _str(a0)
+        if a == "--dry-run" or a == "-n" { gDry = true }
+        eif a == "--help" or a == "-h" { print_usage(); return }
+        eif strings.starts_with(a, "--leno=") { gLenoRepo = a.slice(7, a.len() - 1) }
+        else { print("未知参数: " + a + "\n"); print_usage(); return }
+    }
+
+    gIdeRoot = dirs.dirname(dirs.dirname(dirs.abspath(_script())))
+    if gLenoRepo == "" { gLenoRepo = dirs.join(dirs.dirname(gIdeRoot), "Leno") }
+    if not dirs.is_dir(gLenoRepo) {
+        print("[错误] 找不到 Leno 仓库: " + gLenoRepo + "\n")
+        print("       用 --leno=<目录> 指定，例如 --leno=D:\\CLeno\\Leno\n")
+        return
+    }
+
+    string buildDir = dirs.join(gLenoRepo, "build")
+    string modSrc = dirs.join(buildDir, "leno_module")
+    if not dirs.is_dir(modSrc) {
+        print("[错误] 找不到模块目录: " + modSrc + "\n")
+        return
+    }
+    gDistRoot = dirs.join(gIdeRoot, "dist")
+    gHasDist = dirs.is_dir(dirs.join(gDistRoot, "leno"))
+
+    print("Leno → LenoIDE 同步\n")
+    print("  Leno:    " + gLenoRepo + "\n")
+    print("  LenoIDE: " + gIdeRoot + "\n")
+
+    // 1) 解释器与 VM：固定放 IDE 的 leno/ 根（与 leno_module 同级）
+    Array[string] exeNames = ["leno.exe", "leno_vm.exe", "leno_vm_gui.exe"]
+    for exeNames to nm {
+        string name = nm
+        queue_file(dirs.join(buildDir, name), dirs.join(gIdeRoot, "leno/" + name),
+                   "leno/" + name,
+                   if gHasDist then dirs.join(gDistRoot, "leno/" + name) else "")
+    }
+
+    // 2) LSP
+    //    ⚠ build_lsp.bat 在旧 leno_lsp.exe 被占用（如 IDE 正在跑）时会把新产物留在
+    //      build/leno_lsp_new.exe（改名失败但不报错）⇒ 优先取它，避免把旧版推回去 ✗
+    string lspSrc = dirs.join(gLenoRepo, "leno_lsp/build/leno_lsp_new.exe")
+    if not files.exists(lspSrc) { lspSrc = dirs.join(gLenoRepo, "leno_lsp/build/leno_lsp.exe") }
+    queue_file(lspSrc, dirs.join(gIdeRoot, "lsp/win64/leno_lsp.exe"),
+               "lsp/win64/leno_lsp.exe",
+               if gHasDist then dirs.join(gDistRoot, "lsp/win64/leno_lsp.exe") else "")
+
+    // 3) 模块：按精简规则取 Leno/build/leno_module 的最新文件
+    Array[string] modRels = []
+    collect_files(modSrc, "", modRels)
+    int skipped = 0
+    for modRels to r0 {
+        string r = r0
+        if not module_keep(r) { skipped = skipped + 1; continue }
+        queue_file(dirs.join(modSrc, r), dirs.join(gIdeRoot, "leno/leno_module/" + r),
+                   "leno/leno_module/" + r,
+                   if gHasDist then dirs.join(gDistRoot, "leno/leno_module/" + r) else "")
+    }
+
+    if gSrc.len() == 0 {
+        print("\n全部一致，无需同步（模块跳过 " + _str(skipped) + " 个非发布文件）✓\n")
+        return
+    }
+
+    print("\n发现 " + _str(gSrc.len()) + " 个差异文件" + (if gDry then "（--dry-run 只看不复制）" else "") + ":\n")
+    for gSrc.len() to i {
+        print("  [" + gTag[i] + "] " + gShow[i] + "\n")
+    }
+    if gDry {
+        print("\n--dry-run：未复制任何文件\n")
+        return
+    }
+
+    int copied = 0
+    for gSrc.len() to i {
+        copy_one(gSrc[i], gDst[i])
+        copied = copied + 1
+        if gDistDst[i] != "" {
+            copy_one(gSrc[i], gDistDst[i])
+        }
+    }
+    print("\n已复制 " + _str(copied) + " 个文件到 LenoIDE" + (if gHasDist then "，并同步到 dist/" else "") + "。\n")
+    print("提示：leno_vm_gui.exe / 模块 / LSP 有更新时，发布版请重新打包：\n")
+    print("      D:\\CLeno\\Leno\\build\\leno.exe -p ide.leno\n")
+}
