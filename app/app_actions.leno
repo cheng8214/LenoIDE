@@ -2699,6 +2699,11 @@ export func scm_show_diff(IdeApp app, string path, bool staged, bool untracked) 
     app.set_status((if staged then "暂存区 diff: " else "工作区 diff: ") + path)
 }
 
+// AI 编辑动作点击 ⇒ 打开"修改前 ↔ 修改后"并排对比（直接给 unified diff 文本，不走 git）
+export func ai_show_diff(IdeApp app, string path, string label, string diffText) {
+    diffview.open_edit_diff(app, path, label, diffText)
+}
+
 func _scm_done(IdeApp app, string okMsg, string failPrefix, GitResult r) {
     if r.ok {
         string tail = r.out.trim()
@@ -3229,7 +3234,7 @@ export func restore_after_theme(IdeApp app, Dict snap) {
                         string title = _str(td.get("title", ""))
                         if path == "" or not files.exists(path) { continue }
                         // diff 视图是临时视图，不随主题重建恢复（源文件标签会照常恢复）
-                        if title.ends_with("（diff）") or title.ends_with("（暂存 diff）") { continue }
+                        if title.ends_with("（diff）") or title.ends_with("（暂存 diff）") or title.ends_with("（AI 修改）") { continue }
                         bool istxt = _bool(td.get("text", true))
                         if istxt {
                             if path.to_lower().ends_with(".ui") { open_ui_code(app, path) }

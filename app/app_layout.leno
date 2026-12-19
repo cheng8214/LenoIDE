@@ -153,6 +153,8 @@ export func build(IdeApp app) {
     ai.on_open(func(IdeApp a, string path) { act.open_path(a, path) })
     // 框架模块源码根（查控件 API 用）与内置 CLI 路径（run_command 用）
     ai.on_sdk_root(func(IdeApp a): string { return act.ai_sdk_root() })
+    // AI 编辑动作点击路径 ⇒ 打开修改前/修改后对比
+    ai.on_diff(func(IdeApp a, string path, string label, string diff) { act.ai_show_diff(a, path, label, diff) })
     // 编辑器右键菜单里的自定义动作（LSP / 运行）
     editor.on_editor_ctx(func(IdeApp a, string id) {
         if id == "lsp_def" { act.goto_definition(a) }

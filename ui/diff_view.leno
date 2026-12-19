@@ -30,6 +30,9 @@ export struct DiffDoc {
     bool untracked = false      // 未跟踪文件：diff 是合成的全 '+' 内容
     bool crlf = false           // 原文件是 CRLF 行尾（diff 显示用 LF，重建内容时补回 \r）
     bool conflict = false       // 合并冲突文件（不解析 hunk、禁用逐行暂存，提示手动解决）
+    // ★ 2026-12-19：AI 修改对比（非 git，直接传 unified diff 文本，只读预览、不支持暂存）
+    bool synthetic = false
+    string syntheticDiff = ""
     Canvas canvas
     Label info
     Array[Dict] hunks = []      // {oldStart, oldCount, newStart, newCount, header, lines:[{kind,text,out,nl}]}
@@ -291,6 +294,15 @@ func _apply_doc_content(IdeApp app, DiffDoc doc, string diffText) {
         SDL3.markFrameRedraw()
         return
     }
+    if doc.synthetic {
+        if nchg == 0 {
+            doc.info.set_text(if text == "" then "（这次修改没有差异）" else "旧 修改前  ↔  新 修改后 · 无改动")
+        } else {
+            doc.info.set_text("旧 修改前  ↔  新 修改后 · " + _str(nchg) + " 处改动（AI 修改对比 · 只读预览）")
+        }
+        SDL3.markFrameRedraw()
+        return
+    }
     string leftSide = if doc.staged then "HEAD"
                     eif doc.untracked then "（空）"
                     else "暂存区"
@@ -311,6 +323,10 @@ func _apply_doc_content(IdeApp app, DiffDoc doc, string diffText) {
 
 // 重新取该文件的 diff 并刷新视图
 func refresh_doc(IdeApp app, DiffDoc doc) {
+    if doc.synthetic {
+        _apply_doc_content(app, doc, doc.syntheticDiff)
+        return
+    }
     string diffText = ""
     doc.conflict = git.is_conflict(doc.root, doc.path)
     if doc.conflict {
@@ -362,7 +378,9 @@ func _draw_diff(IdeApp app, DiffDoc doc, Renderer r, float ox, float oy, float c
     if n == 0 {
         // 空 diff：居中提示
         r.setColor(th.MUTED)
-        string msg = if doc.staged then "（该文件暂存区没有差异）" else "（该文件工作区没有差异）"
+        string msg = if doc.synthetic then "（这次修改没有差异）"
+                     eif doc.staged then "（该文件暂存区没有差异）"
+                     else "（该文件工作区没有差异）"
         var[float, float](tw, th2) = font.measureString(msg)
         r.drawText(font, msg, ox + (cw - tw) / 2.0, oy + (ch - th2) / 2.0, th.MUTED)
         return
@@ -533,6 +551,10 @@ func _diff_drag(DiffDoc doc, float cx, float cy) {
 }
 
 func _diff_click(IdeApp app, DiffDoc doc, float cx, float cy) {
+    if doc.synthetic {
+        app.set_status("AI 修改对比（只读预览）")
+        return
+    }
     float rowH = DIFF_ROW_H
     int ri = _int((cy + doc.scrollY) / rowH)
     if ri < 0 or ri >= doc.rows.len() { return }
@@ -655,6 +677,85 @@ export func open_diff(IdeApp app, string root, string relPath, bool staged, bool
     g_docs.add(doc)
     refresh_doc(app, doc)
     editor.add_view_page(app, title, dirs.join(root, relPath), page)
+    app.win.addTimerOnce(1, func() { app.win.focus_widget(canvas) })
+}
+
+// 打开 AI 修改对比（非 git）：直接给 unified diff 文本，标题 "<文件名>（AI 修改）"。
+// 复用同一套并排视图（左旧右新两栏），只读预览、不提供暂存。
+export func open_edit_diff(IdeApp app, string absPath, string relLabel, string diffText) {
+    string base = dirs.basename(absPath)
+    if base == "" { base = relLabel }
+    string title = base + "（AI 修改）"
+    for app.tabNames.len() to i {
+        if app.tabNames[i] == title {
+            app.tabs.set_active(i)
+            app.activeTab = i
+            app.activeFile = title
+            if i < app.editors.len() { app.editor = app.editors[i] }
+            var existing = _doc_by_title(title)
+            if existing is DiffDoc => d {
+                d.synthetic = true
+                d.syntheticDiff = diffText
+                d.absPath = absPath
+                d.path = relLabel
+                d.root = ""
+                refresh_doc(app, d)
+            }
+            return
+        }
+    }
+    var page = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var bar = SDL3.createHBox({h: 26, pad_x: 12, pad_y: 2, spacing: 8, bg_color: th.BG_PANEL})
+    var info = SDL3.createLabel({text: "", font_size: 11.5, text_color: th.MUTED, truncate: 1})
+    bar.add(info, {grow: 1, shrink: 1, align: 1})
+    page.add(bar, {basis: 26, shrink: 0, align: 3})
+
+    var doc = new DiffDoc()
+    doc.title = title
+    doc.root = ""
+    doc.path = relLabel
+    doc.absPath = absPath
+    doc.synthetic = true
+    doc.syntheticDiff = diffText
+    doc.info = info
+
+    var canvas = SDL3.createCanvas({bg_color: th.BG_CODE, border: false,
+                                    cursor: SystemCursor.DEFAULT})
+    doc.canvas = canvas
+    canvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+        _draw_diff(app, doc, r, ox, oy, cw, ch)
+    })
+    canvas.on_click(func(float cx, float cy, int btn) { _diff_click(app, doc, cx, cy) })
+    canvas.on_mouse_down(func(float cx, float cy, int btn) { _diff_mousedown(doc, cx, cy) })
+    canvas.on_drag(func(float cx, float cy, float dx, float dy) { _diff_drag(doc, cx, cy) })
+    canvas.on_mouse_up(func(float cx, float cy, int btn) { doc.sbDrag = false })
+    canvas.on_wheel(func(float cx, float cy, float dx, float dy) {
+        doc.scrollY = doc.scrollY - dy * 48.0
+        _clamp_scroll(doc)
+        SDL3.markFrameRedraw()
+    })
+    canvas.on_key(func(Event e): bool {
+        if not e.isKeyDown() { return false }
+        int sc = e.scancode()
+        float pageH = doc.viewH - DIFF_ROW_H * 2.0
+        if pageH < DIFF_ROW_H * 4.0 { pageH = DIFF_ROW_H * 8.0 }
+        switch sc {
+            case Scancode.PAGEDOWN { doc.scrollY = doc.scrollY + pageH }
+            case Scancode.PAGEUP { doc.scrollY = doc.scrollY - pageH }
+            case Scancode.HOME { doc.scrollY = 0.0 }
+            case Scancode.END { doc.scrollY = 999999.0 }
+            case Scancode.DOWN { doc.scrollY = doc.scrollY + DIFF_ROW_H }
+            case Scancode.UP { doc.scrollY = doc.scrollY - DIFF_ROW_H }
+            default { return false }
+        }
+        _clamp_scroll(doc)
+        SDL3.markFrameRedraw()
+        return true
+    })
+    page.add(canvas, {grow: 1, shrink: 1, align: 3})
+    g_docs.add(doc)
+    refresh_doc(app, doc)
+    editor.add_view_page(app, title, absPath, page)
     app.win.addTimerOnce(1, func() { app.win.focus_widget(canvas) })
 }
 

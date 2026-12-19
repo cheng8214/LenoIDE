@@ -54,6 +54,7 @@ var g_rootProvider = func(IdeApp app): string { return "" }
 var g_fileCb = func(IdeApp app, string path) { }
 var g_optionsCb = func(IdeApp app) { app.set_status("在 文件 → 选项 → AI 助手 里配置接口与模型") }
 var g_openCb = func(IdeApp app, string path) { app.set_status("打开文件：" + path) }
+var g_diffCb = func(IdeApp app, string path, string label, string diff) { app.set_status("查看修改对比：" + label) }
 var g_sdkProvider = func(IdeApp app): string { return "" }
 
 export func on_context(func(IdeApp): string cb) { g_ctxProvider = cb }
@@ -63,6 +64,7 @@ export func on_root(func(IdeApp): string cb) { g_rootProvider = cb }
 export func on_file_changed(func(IdeApp, string): void cb) { g_fileCb = cb }
 export func on_options(func(IdeApp): void cb) { g_optionsCb = cb }
 export func on_open(func(IdeApp, string): void cb) { g_openCb = cb }
+export func on_diff(func(IdeApp, string, string, string): void cb) { g_diffCb = cb }
 export func on_sdk_root(func(IdeApp): string cb) { g_sdkProvider = cb }
 
 // 主题切换会销毁旧窗口：清掉控件引用，聊天记录保留（新面板 build 时会重画）。
@@ -221,7 +223,7 @@ func _tool_defs(bool allowEdit): Array[Dict] {
         }},
         {"type": "function", "function": {
             "name": "search_files",
-            "description": "按子串搜索文件内容，返回 路径:行号: 内容。默认搜工程目录；查框架控件 API 时把 path 设为 \"LenoSDL3/lib\"（或 \"LenoSys/lib\" 等）。",
+            "description": "按子串搜索文件内容，返回 路径:行号: 内容。默认搜工程目录；查框架控件 API 时把 path 设为 \"LenoSDL3/lib\"（或 \"LenoSys/lib\" 等）；path 也可以直接传单个文件路径（只在那个文件里搜）。内置模块（times/strings/files 等）没有模块目录源码，不要拿它当路径找。",
             "parameters": {"type": "object", "properties": {
                 "query": {"type": "string"}, "path": {"type": "string"}
             }, "required": ["query"]}
@@ -267,7 +269,10 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
                  "\n规则：修改前先用 read_file 查看原文；edit_file 的 old_string 必须与原文完全一致；" +
                  "相对路径基于工程根；不要编造文件内容。" +
                  "\n验证：修改后用 run_command 运行 `{leno} --check 文件` 或运行程序确认；" +
-                 "不确定框架控件 API 是否存在时，用 read_file/search_files 查 LenoSDL3/lib 源码，不要猜。"
+                 "不确定框架控件 API 是否存在时，用 read_file/search_files 查 LenoSDL3/lib 源码，不要猜。" +
+                 "\n路径：查框架模块源码直接写模块内相对路径（如 LenoSDL3/lib/sdl_ring.leno）；" +
+                 "内置模块（times/strings/files 等）编译在解释器里、模块目录没有源码，不要反复去 list_dir 找，直接按已知用法写或搜工程内现有调用。" +
+                 "\n如果工具返回错误，先读错误信息并改对路径/参数，不要用同样的参数重复调用。"
         }
         Array[Dict] msgs = []
         if sp.trim() != "" { msgs.add({"role": "system", "content": sp}) }
@@ -281,12 +286,11 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
         msgs.add({"role": "user", "content": question})
 
         Array[Dict] tdefs = _tool_defs(allowEdit)
-        // ★ 2026-12-19：原上限 8 轮太紧 —— 多步骤任务（先读再逐处改）每轮往往只有一个
-        //   tool_call，8 轮只够改几处就被截断，界面只剩一句"[请求失败] 工具调用轮数过多" ✗。
-        //   放到 40 轮，足够完成一整轮"逐项修改"；仍保留上限防止模型死循环烧 token。
-        int maxRounds = 40
+        // ★ 2026-12-19：解除工具调用轮数上限（原来 8/40 轮都会把多步骤任务截断成
+        //   "[请求失败] 工具调用轮数过多"）—— 只要模型还在调工具就继续，直到它给出最终回复
+        //   或请求出错；由模型自己结束工具循环。
         int round = 0
-        while round < maxRounds {
+        while true {
             round = round + 1
             string payload = jsons.encode({
                 "model": model,
@@ -387,7 +391,6 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
                           "content": _str(res.get("output", ""))})
             }
         }
-        ch.send(["error", 0, "工具调用轮数过多（>" + _str(maxRounds) + "），已停止"])
     } catch e {
         ch.send(["error", 0, e.message])
     }
@@ -558,6 +561,7 @@ func _parts_of(Dict m): Array[Dict] {
                          "title": _str(d.get("title", "完成")),
                          "detail": _str(d.get("detail", "")),
                          "path": _str(d.get("path", "")),
+                         "diff": _str(d.get("diff", "")),
                          "status": _str(d.get("status", "done")),
                          "added": _int(d.get("added", 0)),
                          "removed": _int(d.get("removed", 0)),
@@ -628,18 +632,44 @@ func _action_row(Dict a, float w): HBox {
     string title = _str(a.get("title", "完成"))
     string detail = _str(a.get("detail", ""))
     string apath = _str(a.get("path", ""))
+    string adiff = _str(a.get("diff", ""))
     int add = _int(a.get("added", 0))
     int rem = _int(a.get("removed", 0))
 
+    bool clickable = ok and apath != ""
+    bool hasDiff = clickable and adiff != ""
+    string clkTip = if hasDiff then "点击查看修改对比（修改前 ↔ 修改后）"
+                   eif clickable then "点击打开：" + apath
+                   else detail
+    // 整行可点：编辑/写入有 diff 就打开"修改前 / 修改后"并排对比；其余（读取/列出/运行）打开文件或无动作
+    var doClick = func() {
+        if g_app is IdeApp => a2 {
+            if hasDiff { g_diffCb(a2, apath, detail, adiff) }
+            else { g_openCb(a2, apath) }
+        }
+    }
+
     var row = SDL3.createHBox({w: w, pad_x: 0, pad_y: 0, spacing: 4, h: 22})
-    row.add(SDL3.createImageView({
+    var ic = SDL3.createImageView({
         image_path: th.icon_path(_action_icon(a)), w: 14, h: 14
-    }), {basis: 14, shrink: 0, align: 1})
+    })
+    if clickable {
+        ic.set_tip(clkTip)
+        ic.set_cursor(SystemCursor.POINTER)
+        ic.on_click(doClick)
+    }
+    row.add(ic, {basis: 14, shrink: 0, align: 1})
     // 标题 / 增删数不写死宽度：Label 创建时已按字体量出自然宽（_natW），shrink:0 锁住不被压缩
-    row.add(SDL3.createLabel({
+    var tl = SDL3.createLabel({
         text: title, font_size: 11.0,
-        text_color: if not ok then th.RED else th.DIM
-    }), {shrink: 0, align: 1})
+        text_color: if not ok then th.RED else th.DIM,
+        cursor: if clickable then SystemCursor.POINTER else -1
+    })
+    if clickable {
+        tl.set_tip(clkTip)
+        tl.on_click(doClick)
+    }
+    row.add(tl, {shrink: 0, align: 1})
 
     var dl = SDL3.createLabel({
         text: detail, font_size: 11.0,
@@ -647,11 +677,9 @@ func _action_row(Dict a, float w): HBox {
         hover_color: if not ok then th.RED else th.TEXT,
         cursor: SystemCursor.POINTER, truncate: 1, tip: detail
     })
-    if ok and apath != "" {
-        dl.set_tip("点击打开：" + apath)
-        dl.on_click(func() {
-            if g_app is IdeApp => a2 { g_openCb(a2, apath) }
-        })
+    if clickable {
+        dl.set_tip(clkTip)
+        dl.on_click(doClick)
     }
     // 路径占剩余宽度：超长时压缩自己 + 省略号（不会像原来那样顶出面板边界）
     row.add(dl, {grow: 1, shrink: 1, align: 1})
@@ -868,6 +896,7 @@ func _load_history() {
                                "title": _str(pd.get("title", "完成")),
                                "detail": _str(pd.get("detail", "")),
                                "path": _str(pd.get("path", "")),
+                               "diff": _str(pd.get("diff", "")),
                                "status": _str(pd.get("status", "done")),
                                "added": _int(pd.get("added", 0)),
                                "removed": _int(pd.get("removed", 0)),
@@ -952,7 +981,10 @@ func _root_extra(string root): string {
            "\n规则：修改前先用 read_file 查看原文；edit_file 的 old_string 必须与原文完全一致；" +
            "相对路径基于工程根；不要编造文件内容。" +
            "\n验证：修改后用 run_command 运行 `{leno} --check 文件` 或运行程序确认；" +
-           "不确定框架控件 API 是否存在时，用 read_file/search_files 查 LenoSDL3/lib 源码，不要猜。"
+           "不确定框架控件 API 是否存在时，用 read_file/search_files 查 LenoSDL3/lib 源码，不要猜。" +
+           "\n路径：查框架模块源码直接写模块内相对路径（如 LenoSDL3/lib/sdl_ring.leno）；" +
+           "内置模块（times/strings/files 等）编译在解释器里、模块目录没有源码，不要反复去 list_dir 找，直接按已知用法写或搜工程内现有调用。" +
+           "\n如果工具返回错误，先读错误信息并改对路径/参数，不要用同样的参数重复调用。"
 }
 
 // 上下文用量 ≈ 本轮将发送的 system + 附加文件全文 + 历史对话 + 当前输入 + 工具定义开销。
@@ -1145,7 +1177,8 @@ func _poll(IdeApp app) {
                 Array parts = _parts_of(m)
                 if tag == "action" {
                     parts.add({"kind": "action", "name": tname, "title": "准备", "detail": apath,
-                               "path": apath, "status": "running", "added": 0, "removed": 0, "ok": true})
+                               "path": apath, "diff": "", "status": "running", "added": 0,
+                               "removed": 0, "ok": true})
                 } else {
                     Dict res = if a.len() >= 4 and a[3] is Dict then a[3] as Dict else {}
                     // worker 顺序执行工具：更新最近一个仍在 running 的动作段
@@ -1163,9 +1196,10 @@ func _poll(IdeApp app) {
                         cur["added"] = _int(res.get("added", 0))
                         cur["removed"] = _int(res.get("removed", 0))
                         cur["ok"] = _bool(res.get("ok", true))
-                        // 工具结果里带解析后的绝对路径 ⇒ 动作行点击打开文件用
+                        // 工具结果里带解析后的绝对路径 ⇒ 动作行点击打开文件/对比用
                         string rpath = _str(res.get("path", ""))
                         if rpath != "" { cur["path"] = rpath }
+                        cur["diff"] = _str(res.get("diff", ""))
                         cur["status"] = "done"
                         parts[ai] = cur
                     }

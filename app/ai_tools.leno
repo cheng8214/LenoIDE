@@ -31,23 +31,39 @@ func resolve(string root, string rel): string {
     return dirs.abspath(full)
 }
 
+func _between(string full, string base): bool {
+    if base == "" or full == "" { return false }
+    string rn = _norm(base)
+    while rn.ends_with("/") { rn = rn.slice(0, rn.len() - 2) }
+    string an = _norm(full)
+    return an == rn or an.starts_with(rn + "/")
+}
+
 // 只读解析：先按工程根；不在工程里再按内置框架模块根（LenoSDL3 / LenoSys 等源码，
 // 如 "LenoSDL3/lib/sdl_ring.leno"）—— AI 查「这个控件 API 存在吗」要有源码可看才行。
+// ★ 2026-12-19：兼容模型把路径写成 "leno/leno_module/LenoSDL3/lib/..." 或带反斜杠/
+//   "./" 前缀的写法（之前直接 join sdkRoot 会拼出不存在的路径 ⇒ 反复"目录不存在" ✗）。
 // 写操作（edit_file/write_file）仍然只认工程根，不会动框架模块源码。
 func resolve_read(string root, string sdkRoot, string rel): string {
-    string p = resolve(root, rel)
+    string t = rel.trim().replace("\\", "/")
+    while t.starts_with("./") { t = t.slice(2, t.len() - 1) }
+    if t == "" { return "" }
+    string p = resolve(root, t)
     if p != "" and (files.exists(p) or dirs.is_dir(p)) { return p }
     if sdkRoot == "" { return "" }
-    string rn = _norm(sdkRoot)
-    while rn.ends_with("/") { rn = rn.slice(0, rn.len() - 2) }
-    string t = rel.trim()
-    if t == "" { return "" }
-    bool absolute = t.starts_with("/") or t.starts_with("\\") or t.find(":") >= 0
-    string full = if absolute then t else dirs.join(sdkRoot, t)
-    if not files.exists(full) and not dirs.is_dir(full) { return "" }
-    string an = _norm(full)
-    if an != rn and not an.starts_with(rn + "/") { return "" }
-    return dirs.abspath(full)
+    bool absolute = t.starts_with("/") or t.find(":") >= 0
+    Array[string] cands = []
+    if absolute { cands.add(t) } else { cands.add(dirs.join(sdkRoot, t)) }
+    string tl = t.to_lower()
+    string pre = "leno/leno_module/"
+    if not absolute and tl.starts_with(pre) {
+        cands.add(dirs.join(sdkRoot, t.slice(pre.len(), t.len() - 1)))
+    }
+    for cands.len() to i {
+        string c = cands[i]
+        if _between(c, sdkRoot) and (files.exists(c) or dirs.is_dir(c)) { return dirs.abspath(c) }
+    }
+    return ""
 }
 
 func _ok(string path, string output, string title, string detail): Dict {
@@ -80,6 +96,22 @@ func _rel(string root, string abs): string {
     } catch e { return abs }
 }
 
+// 展示用路径：工程内→相对工程根；框架模块→模块内相对路径（如 LenoSDL3/lib/sdl_ring.leno）。
+// 以前 SDK 文件显示成 "../../CLeno/LenoIDE/leno/leno_module/..."，模型把它当相对工程根路径
+// 再传回来就会拼错 ⇒ 反复失败 ✗。
+func _rel_display(string root, string sdkRoot, string path): string {
+    if _between(path, root) { return _rel(root, path) }
+    if sdkRoot != "" and _between(path, sdkRoot) {
+        string sp = _norm(sdkRoot)
+        while sp.ends_with("/") { sp = sp.slice(0, sp.len() - 2) }
+        string pn = dirs.abspath(path).replace("\\", "/")
+        string low = pn.to_lower()
+        if low.starts_with(sp + "/") { return pn.slice(sp.len() + 1, pn.len() - 1) }
+        return pn
+    }
+    return path
+}
+
 // ── read_file(path, start?, end?) ──
 export func read_file(string root, string sdkRoot, Dict args): Dict {
     string path = resolve_read(root, sdkRoot, _str2(args.get("path", "")))
@@ -96,7 +128,7 @@ export func read_file(string root, string sdkRoot, Dict args): Dict {
     if end < start { end = start + 199 }
     if end > total { end = total }
     if start > total { return _ok(path, "(文件共 " + _str(total) + " 行，起始行超出范围)", "已读取",
-                                _rel(root, path) + " (空)") }
+                                _rel_display(root, sdkRoot, path) + " (空)") }
     int cap = 220
     int shownEnd = end
     if shownEnd - start + 1 > cap { shownEnd = start + cap - 1 }
@@ -107,7 +139,7 @@ export func read_file(string root, string sdkRoot, Dict args): Dict {
     if shownEnd < end {
         out = out + "... (还有 " + _str(end - shownEnd) + " 行，可继续用 start/end 读取)\n"
     }
-    string detail = _rel(root, path) + "  L" + _str(start) + "-" + _str(shownEnd)
+    string detail = _rel_display(root, sdkRoot, path) + "  L" + _str(start) + "-" + _str(shownEnd)
     return _ok(path, out, "已读取", detail)
 }
 
@@ -115,8 +147,16 @@ export func read_file(string root, string sdkRoot, Dict args): Dict {
 export func list_dir(string root, string sdkRoot, Dict args): Dict {
     string rel = _str2(args.get("path", "."))
     string path = resolve_read(root, sdkRoot, if rel == "" then "." else rel)
-    if path == "" { return _err("路径不在工程目录内") }
-    if not dirs.is_dir(path) { return _err("目录不存在: " + path) }
+    if path == "" {
+        return _err("目录不存在: " + rel + "（可传工程内相对路径，或框架模块路径如 LenoSDL3/lib）")
+    }
+    if not dirs.is_dir(path) {
+        if files.exists(path) {
+            return _err("目标是文件，不是目录: " + _rel_display(root, sdkRoot, path) +
+                        "（读文件用 read_file，搜文件内容用 search_files）")
+        }
+        return _err("目录不存在: " + _rel_display(root, sdkRoot, path))
+    }
     var names = dirs.listdir(path)
     if names == null { return _err("无法读取目录") }
     names.sort(func(string a, string b) {
@@ -133,11 +173,28 @@ export func list_dir(string root, string sdkRoot, Dict args): Dict {
         count = count + 1
         if count >= 200 { out = out + "... (已截断)\n"; break }
     }
-    return _ok(path, out, "已列出", _rel(root, path))
+    return _ok(path, out, "已列出", _rel_display(root, sdkRoot, path))
 }
 
 // ── search_files(query, path?) ──
-func _scan(string root, string dir, string qlow, Array[string] hits, int depth) {
+func _scan_file(string root, string sdkRoot, string full, string qlow, Array[string] hits) {
+    if hits.len() >= 120 { return }
+    int sz = 0
+    try { sz = files.size(full) } catch e { return }
+    if sz > 524288 { return }
+    string txt = ""
+    try { txt = files.read(full).replace("\r\n", "\n").replace("\r", "\n") } catch e { return }
+    Array[string] lines = txt.lines()
+    string disp = _rel_display(root, sdkRoot, full)
+    for lines.len() to i {
+        if strings.find(lines[i].to_lower(), qlow, 0, true) >= 0 {
+            hits.add(disp + ":" + _str(i + 1) + ": " + lines[i].trim())
+            if hits.len() >= 120 { return }
+        }
+    }
+}
+
+func _scan(string root, string sdkRoot, string dir, string qlow, Array[string] hits, int depth) {
     if depth > 7 or hits.len() >= 120 { return }
     var names = dirs.listdir(dir)
     if names == null { return }
@@ -150,22 +207,11 @@ func _scan(string root, string dir, string qlow, Array[string] hits, int depth) 
         string full = dirs.join(dir, n)
         if dirs.is_dir(full) {
             if _skip_dir(n) { continue }
-            _scan(root, full, qlow, hits, depth + 1)
+            _scan(root, sdkRoot, full, qlow, hits, depth + 1)
             if hits.len() >= 120 { return }
             continue
         }
-        int sz = 0
-        try { sz = files.size(full) } catch e { continue }
-        if sz > 524288 { continue }
-        string txt = ""
-        try { txt = files.read(full).replace("\r\n", "\n").replace("\r", "\n") } catch e { continue }
-        Array[string] lines = txt.lines()
-        for lines.len() to i {
-            if strings.find(lines[i].to_lower(), qlow, 0, true) >= 0 {
-                hits.add(_rel(root, full) + ":" + _str(i + 1) + ": " + lines[i].trim())
-                if hits.len() >= 120 { return }
-            }
-        }
+        _scan_file(root, sdkRoot, full, qlow, hits)
     }
 }
 
@@ -174,14 +220,159 @@ export func search_files(string root, string sdkRoot, Dict args): Dict {
     if q == "" { return _err("query 不能为空") }
     string rel = _str2(args.get("path", "."))
     string path = resolve_read(root, sdkRoot, if rel == "" then "." else rel)
-    if path == "" { return _err("路径不在工程目录内") }
-    if not dirs.is_dir(path) { return _err("目录不存在: " + path) }
+    if path == "" {
+        return _err("路径不存在: " + rel + "（可传工程内路径，或框架模块路径如 LenoSDL3/lib）")
+    }
     Array[string] hits = []
-    _scan(root, path, q.to_lower(), hits, 0)
+    // ★ 2026-12-19：支持 path 直接传一个**文件**（模型常把文件当目录传进来，以前会报
+    //   "目录不存在: <该文件>" 然后反复重试 ✗）—— 是文件就只搜这一个文件 ✓
+    if files.exists(path) and not dirs.is_dir(path) {
+        _scan_file(root, sdkRoot, path, q.to_lower(), hits)
+    } else {
+        _scan(root, sdkRoot, path, q.to_lower(), hits, 0)
+    }
     if hits.len() == 0 { return _ok(path, "(没有匹配项)", "已搜索", q) }
     string out = ""
     for hits.len() to h { out = out + hits[h] + "\n" }
     return _ok(path, out, "已搜索", q + " · " + _str(hits.len()) + " 处")
+}
+
+// ==================== 统一 diff 生成（AI 修改对比用，2026-12-19） ====================
+// 为什么要自己生成：AI 的 edit_file/write_file 改的是工作区文件，未必在 git 仓库里，也不该
+// 把"这次改动"和仓库里其它改动混在一起。改完立刻用改前/改后全文生成 unified diff 存进动作行，
+// 点动作行就能看"修改前 / 修改后"左右对比；持久化历史里也能带着 diff 回放。
+func _split_diff_lines(string s): Array[string] {
+    string t = s.replace("\r\n", "\n").replace("\r", "\n")
+    if t == "" { return [] }
+    if t.ends_with("\n") { t = if t.len() > 1 then t.slice(0, t.len() - 2) else "" }
+    if t == "" { return [] }
+    return strings.split(t, "\n")
+}
+
+// 行级编辑脚本：先掐掉公共前后缀，中间段用 LCS（太大就整段替换兜底，避免 DP 爆炸）
+func _diff_ops(Array[string] oldL, Array[string] newL): Array[Dict] {
+    Array[Dict] ops = []
+    int n = oldL.len()
+    int m = newL.len()
+    int pre = 0
+    while pre < n and pre < m and oldL[pre] == newL[pre] { pre = pre + 1 }
+    int suf = 0
+    while suf < (n - pre) and suf < (m - pre) and oldL[n - 1 - suf] == newL[m - 1 - suf] { suf = suf + 1 }
+    for pre to i { ops.add({"k": " ", "t": oldL[i]}) }
+    int a0 = pre
+    int an = n - suf - pre
+    int bn = m - suf - pre
+    if an > 0 or bn > 0 {
+        if an > 0 and bn > 0 and an * bn <= 40000 {
+            Array[Array[int]] dp = []
+            for an + 1 to i {
+                Array[int] row = []
+                for bn + 1 to j { row.add(0) }
+                dp.add(row)
+            }
+            int i = an
+            while i >= 1 {
+                int j = bn
+                while j >= 1 {
+                    if oldL[a0 + i - 1] == newL[a0 + j - 1] {
+                        dp[i][j] = dp[i - 1][j - 1] + 1
+                    } else {
+                        int x = dp[i - 1][j]
+                        int y = dp[i][j - 1]
+                        dp[i][j] = if x >= y then x else y
+                    }
+                    j = j - 1
+                }
+                i = i - 1
+            }
+            i = an
+            int j = bn
+            Array[Dict] mid = []
+            while i > 0 or j > 0 {
+                if i > 0 and j > 0 and oldL[a0 + i - 1] == newL[a0 + j - 1] {
+                    mid.add({"k": " ", "t": oldL[a0 + i - 1]})
+                    i = i - 1; j = j - 1
+                } eif j > 0 and (i == 0 or dp[i][j - 1] >= dp[i - 1][j]) {
+                    mid.add({"k": "+", "t": newL[a0 + j - 1]})
+                    j = j - 1
+                } else {
+                    mid.add({"k": "-", "t": oldL[a0 + i - 1]})
+                    i = i - 1
+                }
+            }
+            int k = mid.len() - 1
+            while k >= 0 { ops.add(mid[k]); k = k - 1 }
+        } else {
+            int i2 = 0
+            while i2 < an { ops.add({"k": "-", "t": oldL[a0 + i2]}); i2 = i2 + 1 }
+            int j2 = 0
+            while j2 < bn { ops.add({"k": "+", "t": newL[a0 + j2]}); j2 = j2 + 1 }
+        }
+    }
+    int s = 0
+    while s < suf { ops.add({"k": " ", "t": oldL[n - suf + s]}); s = s + 1 }
+    return ops
+}
+
+// 按 3 行上下文拼 unified diff（只有 hunk 文本，diff_view 直接解析 @@）
+func _unified_diff(string oldText, string newText): string {
+    Array[string] oldL = _split_diff_lines(oldText)
+    Array[string] newL = _split_diff_lines(newText)
+    Array[Dict] ops = _diff_ops(oldL, newL)
+    int n = ops.len()
+    Array[int] opOld = []
+    Array[int] opNew = []
+    int ol = 1
+    int nl = 1
+    for n to i {
+        string k = _str(ops[i].get("k", " "))
+        opOld.add(ol); opNew.add(nl)
+        if k == " " { ol = ol + 1; nl = nl + 1 }
+        eif k == "-" { ol = ol + 1 }
+        else { nl = nl + 1 }
+    }
+    Array[int] changes = []
+    for n to i {
+        if _str(ops[i].get("k", " ")) != " " { changes.add(i) }
+    }
+    if changes.len() == 0 { return "" }
+    int ctx = 3
+    Array[string] out = []
+    int ci = 0
+    while ci < changes.len() {
+        int start = changes[ci] - ctx
+        if start < 0 { start = 0 }
+        int end = changes[ci] + ctx
+        ci = ci + 1
+        while ci < changes.len() and changes[ci] - ctx <= end + 1 {
+            int e2 = changes[ci] + ctx
+            if e2 > end { end = e2 }
+            ci = ci + 1
+        }
+        if end >= n { end = n - 1 }
+        int oStart = opOld[start]
+        int nStart = opNew[start]
+        int oCnt = 0
+        int nCnt = 0
+        for start : end to k {
+            string kk = _str(ops[k].get("k", " "))
+            if kk != "+" { oCnt = oCnt + 1 }
+            if kk != "-" { nCnt = nCnt + 1 }
+        }
+        if oCnt == 0 { oStart = oStart - 1 }
+        if nCnt == 0 { nStart = nStart - 1 }
+        out.add("@@ -" + _str(oStart) + "," + _str(oCnt) + " +" + _str(nStart) + "," + _str(nCnt) + " @@")
+        for start : end to k {
+            string kk = _str(ops[k].get("k", " "))
+            out.add(kk + _str(ops[k].get("t", "")))
+        }
+    }
+    string res = ""
+    for out.len() to i {
+        if i > 0 { res = res + "\n" }
+        res = res + out[i]
+    }
+    return res
 }
 
 // ── edit_file(path, old_string, new_string, replace_all?) ──
@@ -211,13 +402,15 @@ export func edit_file(string root, Dict args): Dict {
     }
     if crlf { out = out.replace("\n", "\r\n") }
     try { files.write(path, out) } catch e { return _err(e.message) }
+    // 写盘后按改前/改后（LF 归一）生成对比，存进动作行；点动作行打开"修改前 ↔ 修改后"
+    string diffText = _unified_diff(text, if crlf then out.replace("\r\n", "\n") else out)
     int ol = oldS.lines().len()
     int nl = newS.lines().len()
     int added = if nl > ol then nl - ol else 0
     int removed = if ol > nl then ol - nl else 0
     return {"ok": true, "output": "已修改 " + _rel(root, path),
             "title": "编辑", "detail": _rel(root, path),
-            "added": added, "removed": removed, "path": path}
+            "added": added, "removed": removed, "path": path, "diff": diffText}
 }
 
 // ── write_file(path, content) ──
@@ -226,19 +419,25 @@ export func write_file(string root, Dict args): Dict {
     if path == "" { return _err("路径不在工程目录内") }
     if dirs.is_dir(path) { return _err("目标是目录，不是文件") }
     string content = _str2(args.get("content", ""))
+    string oldText = ""
     int oldLines = 0
     if files.exists(path) {
-        try { oldLines = files.read(path).replace("\r\n", "\n").replace("\r", "\n").lines().len() } catch e { oldLines = 0 }
+        try {
+            oldText = files.read(path).replace("\r\n", "\n").replace("\r", "\n")
+            oldLines = oldText.lines().len()
+        } catch e { oldLines = 0 }
     }
+    string newNorm = content.replace("\r\n", "\n").replace("\r", "\n")
     try {
         dirs.mkdir_p(dirs.dirname(path))
         files.write(path, content)
     } catch e { return _err(e.message) }
+    string diffText = _unified_diff(oldText, newNorm)
     int nl = content.lines().len()
     return {"ok": true, "output": "已写入 " + _rel(root, path),
             "title": if oldLines > 0 then "写入" else "新建",
             "detail": _rel(root, path),
-            "added": nl, "removed": oldLines, "path": path}
+            "added": nl, "removed": oldLines, "path": path, "diff": diffText}
 }
 
 // ── run_command(command, timeout_ms?) ──
