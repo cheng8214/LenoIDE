@@ -147,6 +147,10 @@ export func build(IdeApp app) {
     ai.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
     ai.on_root(func(IdeApp a): string { return act.ai_root(a) })
     ai.on_file_changed(func(IdeApp a, string path) { act.ai_file_changed(a, path) })
+    // 输入卡片工具栏的模型名点击 ⇒ 打开 AI 选项（同「文件 → 选项」）
+    ai.on_options(func(IdeApp a) { act.menu(a, "文件", "options") })
+    // 工具动作行点击路径 ⇒ 在主编辑区打开该文件
+    ai.on_open(func(IdeApp a, string path) { act.open_path(a, path) })
     // 编辑器右键菜单里的自定义动作（LSP / 运行）
     editor.on_editor_ctx(func(IdeApp a, string id) {
         if id == "lsp_def" { act.goto_definition(a) }
