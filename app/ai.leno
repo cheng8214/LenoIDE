@@ -825,10 +825,15 @@ func _ai_row(int idx, Dict m, float rowH): HBox {
     float dur = _float(m.get("duration", -1.0))
 
     var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6, h: rowH})
-    var avatar = SDL3.createVBox({w: 20, h: 20, pad_x: 0, pad_y: 0,
-                                  bg_color: th.ACCENT_SOLID, bg_radius: 10})
-    avatar.add(SDL3.createLabel({text: "AI", font_size: 8.0, text_color: #FFFFFFFF}),
-               {grow: 1, shrink: 1, align: 1})
+    // ★ 2026-12-20：AI 头像"AI"二字不居中 —— 原来用 VBox(bg_radius 画圆) + Label
+    //   {grow:1, align:1}：Label 默认 alignBox=false，x 是**文字中心锚点**（x - tw/2 起画），
+    //   布局又按自然宽把它摆到圆左缘 ⇒ 文字整体贴着圆左边，明显偏左；垂直靠 _h 居中也不准。
+    //   参考 Badge 的做法（sdl_badge.leno 头注释：按实测文字宽高显式算位置、只居中一次）：
+    //   Badge 本身就是"圆底 + 文字"（radius 自动取 h/2），这里 20×20 + radius:10 ⇒ 正圆 ✓
+    var avatar = SDL3.createBadge({
+        w: 20, h: 20, radius: 10, text: "AI", font_size: 9.0,
+        bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF, border: false
+    })
     var col = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 4, h: rowH})
 
     // ★ 2026-12-20：运行中被「停止」保留半截回复时，状态行明确标出「已停止」而不是「已完成」。
