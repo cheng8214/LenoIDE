@@ -9,7 +9,7 @@
 // 第一版边界：非流式（等整段回复回来再显示）、单会话（重启不保留聊天记录）、
 // 不解析 markdown 富文本（纯文本多行 Edit + 自动换行）。
 import "SDL3" as SDL3
-use SDL3.(VBox, HBox, Edit, Button, Label, Scancode, ScrollView, SystemCursor, ImageView, RingProgress)
+use SDL3.(VBox, HBox, Edit, Button, Label, Scancode, ScrollView, SystemCursor, ImageView, RingProgress, OverlayDialog)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "settings.leno" as settings
@@ -22,6 +22,7 @@ import threads
 import times
 import dirs
 import files
+import strings
 
 // 消息用 Dict 存：{"role": "user"/"assistant", "text": "..."}
 // 不用 OpenAI 的 content 字段名：渲染/复制/插入都只关心纯文本，协议转换留在 worker 里。
@@ -35,6 +36,11 @@ Label? g_statusLbl = null
 VBox? g_card = null        // 输入卡片（圆角 + 描边；聚焦时换边框色）
 Label? g_modelLbl = null   // 卡片工具栏里的模型名（可点击打开选项）
 RingProgress? g_ctxRing = null  // 卡片工具栏里的上下文进度环
+HBox? g_lastRow = null     // 对话列表最后一行控件（流式更新时只替换这一行）
+HBox? g_chips = null       // 输入卡片顶部 chips 行：变更文件提示 + 图片附件
+Array[string] g_images = []  // 待发送的图片附件（本地路径）
+string g_chipsSig = ""     // chips 内容签名：没变就不重建按钮
+OverlayDialog? g_changesDlg = null  // 「变更文件」列表浮层（单例复用）
 string g_modelShown = ""
 bool g_inputFocused = false
 int g_modelPoll = 0
@@ -78,6 +84,10 @@ export func reset_for_rebuild() {
     g_card = null
     g_modelLbl = null
     g_ctxRing = null
+    g_lastRow = null
+    g_chips = null
+    g_chipsSig = ""
+    g_changesDlg = null
     g_modelShown = ""
     g_inputFocused = false
     g_modelPoll = 0
@@ -259,9 +269,19 @@ func _tool_defs(bool allowEdit): Array[Dict] {
 // worker 线程：WebNet 是同步阻塞的，必须离开 UI 线程。
 // ★ 不用 c.postJson()/sessionPostJson()：web_net.leno:707 会把 Authorization 头整表换成
 //   只有 Content-Type 一张，OpenAI 兼容接口会 401。这里 addHeaders 一次给全 + c.post 发裸 body。
+// 图片扩展名 → data URL 的 MIME 类型
+func _img_mime(string path): string {
+    string low = path.to_lower()
+    if low.ends_with(".jpg") or low.ends_with(".jpeg") { return "image/jpeg" }
+    if low.ends_with(".webp") { return "image/webp" }
+    if low.ends_with(".gif") { return "image/gif" }
+    if low.ends_with(".bmp") { return "image/bmp" }
+    return "image/png"
+}
+
 func _ai_worker(string url, string apiKey, string model, string systemPrompt,
                 string context, string question, string root, string sdkRoot, bool allowEdit,
-                Array[Dict] history, Channel ch) {
+                Array[Dict] history, Array[string] images, Channel ch) {
     try {
         string sp = systemPrompt
         if root != "" {
@@ -283,7 +303,24 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
             Dict hm = history[hi]
             msgs.add({"role": _str(hm.get("role", "user")), "content": _str(hm.get("content", ""))})
         }
-        msgs.add({"role": "user", "content": question})
+        if images.len() == 0 {
+            msgs.add({"role": "user", "content": question})
+        } else {
+            // 多模态：OpenAI 兼容接口的 content 数组（text + image_url data:base64）
+            Array[Dict] cparts = []
+            if question.trim() != "" { cparts.add({"type": "text", "text": question}) }
+            for images.len() to ii {
+                string ip = images[ii]
+                string b64 = ""
+                try { b64 = strings.to_base64(files.read(ip)) } catch e { b64 = "" }
+                if b64 != "" {
+                    cparts.add({"type": "image_url",
+                                "image_url": {"url": "data:" + _img_mime(ip) + ";base64," + b64}})
+                }
+            }
+            if cparts.len() == 0 { cparts.add({"type": "text", "text": question}) }
+            msgs.add({"role": "user", "content": cparts})
+        }
 
         Array[Dict] tdefs = _tool_defs(allowEdit)
         // ★ 2026-12-19：解除工具调用轮数上限（原来 8/40 轮都会把多步骤任务截断成
@@ -441,8 +478,11 @@ func _text_h(string text, float w, float fontSize): float {
     //   文本 Label 溢出自己的 basis 把下面的按钮行压住 ✗。
     //   直接用 Label 自己的 measure_h()（就是 render 用的同一行高口径），逐像素对齐。
     float mh = probe.measure_h()
-    if mh > 0.0 { return mh }
     int lines = probe.get_lines()
+    // ★ 2026-12-19：探针 Label 用完立刻 dispose —— 以前漏了 dispose，每次测高都多占一份
+    //   字体/控件引用；长会话频繁重建时越积越多（AI 对话控件多时界面变慢的元凶之一）✗
+    probe.dispose()
+    if mh > 0.0 { return mh }
     if lines > 0 { return _float(lines) * fontSize * 1.36 }
     // 字体还没加载时的兜底（极少数首帧）；按显示单位粗估，不至于压字。
     int per = _int(inner / 5.5)
@@ -575,15 +615,32 @@ func _parts_of(Dict m): Array[Dict] {
 // 往 parts 末尾追加文本：最后一段也是正文就续写；动作之后的新输出另起一段正文。
 func _append_text_part(Array[Dict] parts, string add): Array[Dict] {
     if parts.len() > 0 {
-        Dict last = parts[parts.len() - 1]
+        Dict[string, any] last = parts[parts.len() - 1]
         if _str(last.get("kind", "")) == "text" {
             last["text"] = _str(last.get("text", "")) + add
+            last["hw"] = -1.0       // 文本变了 ⇒ 高度缓存失效
             parts[parts.len() - 1] = last
             return parts
         }
     }
     parts.add({"kind": "text", "text": add})
     return parts
+}
+
+// ★ 2026-12-19：正文段高度缓存（按当前面板宽 w 存在 part 上）——以前每次 _render 都要为
+//   每个正文段新建 Label 测折行（60 条历史消息 ≈ 每拍上百次字体排版），长会话很耗 CPU；
+//   现在只在文本/宽度变化时重算，旧消息直接命中缓存 ✓
+func _part_text_h(Dict p, float w): float {
+    string t = _clean_md(_str(p.get("text", "")))
+    if t == "" { return 0.0 }
+    Dict[string, any] pd = p
+    float hw = _float(pd.get("hw", -1.0))
+    float hh = _float(pd.get("hh", -1.0))
+    if hw == w and hh > 0.0 { return hh }
+    float nh = _text_h(t, w + 16.0, 12.5) + 4.0
+    pd["hw"] = w
+    pd["hh"] = nh
+    return nh
 }
 
 // 统计 parts 的渲染总高与可见分块数（空正文段跳过）。返回 [总高, 块数]。
@@ -593,9 +650,10 @@ func _parts_metrics(Array[Dict] parts, float w): Array[float] {
     for parts.len() to i {
         Dict p = parts[i]
         if _str(p.get("kind", "")) == "text" {
-            string t = _clean_md(_str(p.get("text", "")))
-            if t != "" {
-                h = h + _text_h(t, w + 16.0, 12.5) + 4.0
+            float ph = _part_text_h(p, w)
+            parts[i] = p
+            if ph > 0.0 {
+                h = h + ph
                 n = n + 1.0
             }
         } else {
@@ -741,7 +799,8 @@ func _ai_row(int idx, Dict m, float rowH): HBox {
         if _str(p.get("kind", "")) == "text" {
             string pt = _clean_md(_str(p.get("text", "")))
             if pt != "" {
-                float textH = _text_h(pt, w + 16.0, 12.5) + 4.0
+                float textH = _part_text_h(p, w)
+                parts[i] = p
                 var lr = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0, h: textH})
                 lr.add(SDL3.createLabel({text: pt, font_size: 12.5, text_color: th.TEXT, wrap: true}),
                        {basis: w, shrink: 0, align: 0})
@@ -778,10 +837,49 @@ func _ai_row(int idx, Dict m, float rowH): HBox {
     return row
 }
 
-func _render() {
+// 把所有消息的行高加起来（正文高度已按段缓存，纯历史消息这里只是累加）
+func _calc_total_h(): float {
     float totalH = 12.0
+    float uw = _bubble_width("user")
+    float aw = _bubble_width("assistant")
+    for g_history.len() to i {
+        Dict m = g_history[i]
+        if _str(m.get("role", "")) == "user" {
+            float rowH = _bubble_h(_str(m.get("text", "")), uw, 12.0)
+            totalH = totalH + rowH + 8.0
+        } else {
+            bool expanded = _bool(m.get("showReason", true))
+            float rowH = _ai_row_h(m, aw, expanded)
+            totalH = totalH + rowH + 8.0
+        }
+    }
+    return totalH
+}
+
+// ★ ScrollView 自动测高在长气泡上跟不上 ⇒ 直接把算好的内容高告诉它，
+//   否则最后几行被底部输入区盖住（实测）✗。
+func _finish_scroll(float totalH) {
+    if g_chatView is ScrollView => sv {
+        float cw = sv.get_content_w()
+        if cw < 50.0 { cw = sv.get_w() - 8.0 }
+        if cw < 50.0 { cw = 200.0 }
+        // 自动测高实测只算出 196（布局自然高没跟着 wrap Label 走）⇒ 必须手动给。
+        // 再留 60px 安全余量：折行数已精确，只补行高/边距的微小偏差。
+        sv.set_content_size(cw, totalH + 60.0)
+        g_scrollTarget = totalH - sv.get_h()
+        if g_scrollTarget < 0.0 { g_scrollTarget = 0.0 }
+        sv.set_scroll(0, g_scrollTarget)
+        g_scrollPending = 10
+    }
+}
+
+func _render() {
+    g_lastRow = null
+    float totalH = _calc_total_h()
     if g_chatBox is VBox => box {
-        box.clear()
+        // ★ 必须 reset()（dispose + clear）：原来只 clear() 会把每次重建的旧控件连同字体/纹理
+        //   引用一起丢掉不释放 ⇒ 长会话/流式频繁重建时内存只涨不降、界面越来越慢 ✗
+        box.reset()
         if g_history.len() == 0 {
             var empty = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0})
             empty.add(SDL3.createLabel({text: "", font_size: 1.0}), {grow: 1, shrink: 1, align: 3})
@@ -797,31 +895,46 @@ func _render() {
                 string text = _str(m.get("text", ""))
                 if role == "user" {
                     float rowH = _bubble_h(text, _bubble_width("user"), 12.0)
-                    box.add(_user_row(text, rowH), {basis: rowH, shrink: 0, align: 3})
-                    totalH = totalH + rowH + 8.0
+                    var rw = _user_row(text, rowH)
+                    box.add(rw, {basis: rowH, shrink: 0, align: 3})
+                    g_lastRow = rw
                 } else {
                     bool expanded = _bool(m.get("showReason", true))
                     float aw = _bubble_width("assistant")
                     float rowH = _ai_row_h(m, aw, expanded)
-                    box.add(_ai_row(i, m, rowH), {basis: rowH, shrink: 0, align: 3})
-                    totalH = totalH + rowH + 8.0
+                    var rw = _ai_row(i, m, rowH)
+                    box.add(rw, {basis: rowH, shrink: 0, align: 3})
+                    g_lastRow = rw
                 }
             }
         }
     }
-    // ★ ScrollView 自动测高在长气泡上跟不上 ⇒ 直接把算好的内容高告诉它，
-    //   否则最后几行被底部输入区盖住（实测）✗。
-    if g_chatView is ScrollView => sv {
-        float cw = sv.get_content_w()
-        if cw < 50.0 { cw = sv.get_w() - 8.0 }
-        if cw < 50.0 { cw = 200.0 }
-        // 自动测高实测只算出 196（布局自然高没跟着 wrap Label 走）⇒ 必须手动给。
-        // 再留 60px 安全余量：折行数已精确，只补行高/边距的微小偏差。
-        sv.set_content_size(cw, totalH + 60.0)
-        g_scrollTarget = totalH - sv.get_h()
-        if g_scrollTarget < 0.0 { g_scrollTarget = 0.0 }
-        sv.set_scroll(0, g_scrollTarget)
-        g_scrollPending = 10
+    _finish_scroll(totalH)
+    if g_app is IdeApp => app { _sync_chips(app) }
+}
+
+// 流式输出/工具动作更新时只替换**最后一条助手消息**的行控件（旧行 remove + dispose 后重建），
+// 不再每拍把几十条历史全部销毁重建 —— 历史越长，旧 _render() 全量重建越卡 ✗
+func _render_tail() {
+    if g_history.len() == 0 or not (g_lastRow is HBox) { _render(); return }
+    int last = g_history.len() - 1
+    Dict m = g_history[last]
+    if _str(m.get("role", "")) != "assistant" { _render(); return }
+    if g_chatBox is VBox => box {
+        float aw = _bubble_width("assistant")
+        bool expanded = _bool(m.get("showReason", true))
+        float rowH = _ai_row_h(m, aw, expanded)
+        if g_lastRow is HBox => oldRow {
+            box.remove(oldRow)
+            oldRow.dispose()
+        }
+        var rw = _ai_row(last, m, rowH)
+        box.add(rw, {basis: rowH, shrink: 0, align: 3})
+        g_lastRow = rw
+        _finish_scroll(_calc_total_h())
+        if g_app is IdeApp => app2 { _sync_chips(app2) }
+    } else {
+        _render()
     }
 }
 
@@ -1039,10 +1152,11 @@ func _send(IdeApp app) {
     if g_busy { return }
     if g_input is Edit => inp {
         string question = inp.get_text().trim()
-        if question == "" {
-            _set_status(app, "先输入问题（Ctrl+Enter 发送）")
+        if question == "" and g_images.len() == 0 {
+            _set_status(app, "先输入问题或添加图片（Ctrl+Enter 发送）")
             return
         }
+        if question == "" { question = "请查看这张图片" }
 
         var cfg = settings.get()
         string base = cfg.aiBaseUrl.trim()
@@ -1062,9 +1176,20 @@ func _send(IdeApp app) {
         if cfg.aiAttachContext { context = g_ctxProvider(app) }
         // 先取历史（不含本轮问题），再把本轮问题追加进对话并发给模型
         Array[Dict] hist = _history_msgs()
+        // 本轮要发的图片附件（送去 worker 转 base64 data URL）
+        Array[string] imgs = []
+        for g_images.len() to k { imgs.add(g_images[k]) }
+        string displayQ = question
+        if imgs.len() > 0 {
+            displayQ = displayQ + "\n"
+            for imgs.len() to k {
+                if k > 0 { displayQ = displayQ + "\n" }
+                displayQ = displayQ + "[图片] " + dirs.basename(imgs[k])
+            }
+        }
 
         inp.set_text("")
-        _push("user", question)
+        _push("user", displayQ)
         _save_history()
         // 先放一条空的助手消息，后面 delta 直接往它身上追加 ⇒ 视觉上就是"边生成边出字"。
         _push_assistant("", "")
@@ -1076,7 +1201,10 @@ func _send(IdeApp app) {
         string root = g_rootProvider(app)
         string sdkRoot = g_sdkProvider(app)
         threads.start(_ai_worker, url, key, model, cfg.aiSystemPrompt, context, question,
-                      root, sdkRoot, cfg.aiAllowFileEdit, hist, ch)
+                      root, sdkRoot, cfg.aiAllowFileEdit, hist, imgs, ch)
+        // 发送后清空待发图片附件
+        g_images = []
+        _sync_chips(app)
         _update_ctx_ring(app)
     }
 }
@@ -1274,7 +1402,7 @@ func _poll(IdeApp app) {
         _update_ctx_ring(app)
         _set_status(app, finalMsg)
     }
-    if changed { _render() }
+    if changed { _render_tail() }
 }
 
 func _copy_last(IdeApp app) {
@@ -1302,6 +1430,269 @@ func _clear_chat(IdeApp app) {
     _render()
     _update_ctx_ring(app)
     _set_status(app, "对话已清空")
+}
+
+// 本次对话里 AI 改过/写过的文件汇总（唯一路径 + 累计 +新增/-删除）→ 变更文件提示/列表
+func _changed_summary(): Array[Dict] {
+    Array[Dict] out = []
+    for g_history.len() to i {
+        Dict m = g_history[i]
+        if _str(m.get("role", "")) != "assistant" { continue }
+        Array[Dict] parts = _parts_of(m)
+        for parts.len() to k {
+            Dict p = parts[k]
+            if _str(p.get("kind", "")) != "action" { continue }
+            if not _bool(p.get("ok", true)) { continue }
+            string nm = _str(p.get("name", ""))
+            if nm != "edit_file" and nm != "write_file" { continue }
+            string pp = _str(p.get("path", ""))
+            if pp == "" { pp = _str(p.get("detail", "")) }
+            if pp == "" { continue }
+            int add = _int(p.get("added", 0))
+            int rem = _int(p.get("removed", 0))
+            string detail = _str(p.get("detail", ""))
+            int idx = -1
+            for out.len() to j {
+                if _str(out[j].get("path", "")) == pp { idx = j }
+            }
+            if idx < 0 {
+                out.add({"path": pp, "detail": detail, "add": add, "rem": rem})
+            } else {
+                Dict[string, any] e = out[idx]
+                e["add"] = _int(e.get("add", 0)) + add
+                e["rem"] = _int(e.get("rem", 0)) + rem
+                if detail != "" { e["detail"] = detail }
+                out[idx] = e
+            }
+        }
+    }
+    return out
+}
+
+// 打开某个变更文件的最近一次修改对比（没有 diff 就打开文件）
+func _open_file_change(IdeApp app, string path) {
+    int i = g_history.len() - 1
+    while i >= 0 {
+        Array[Dict] parts = _parts_of(g_history[i])
+        int k = parts.len() - 1
+        while k >= 0 {
+            Dict p = parts[k]
+            if _str(p.get("kind", "")) == "action" and _bool(p.get("ok", true)) {
+                string nm = _str(p.get("name", ""))
+                string pp = _str(p.get("path", ""))
+                if (nm == "edit_file" or nm == "write_file") and pp == path {
+                    string diff = _str(p.get("diff", ""))
+                    string dt = _str(p.get("detail", ""))
+                    if diff != "" { g_diffCb(app, path, dt, diff); return }
+                    g_openCb(app, path)
+                    return
+                }
+            }
+            k = k - 1
+        }
+        i = i - 1
+    }
+    g_openCb(app, path)
+}
+
+// 点「变更文件 N」→ 弹出变更文件列表（对齐 CodeBuddy 的变更面板）：
+// 头部汇总 文件数 + 总新增/删除；每行 文件图标 + 文件名 + +N -M + 「对比」按钮；
+// 点文件名或「对比」打开该文件的修改前↔修改后对比；「保留」/点外面关闭。
+func _show_changes_popup(IdeApp app) {
+    Array[Dict] chgFiles = _changed_summary()
+    if chgFiles.len() == 0 {
+        _set_status(app, "本次对话还没有变更文件")
+        return
+    }
+    int totalAdd = 0
+    int totalRem = 0
+    for chgFiles.len() to i {
+        totalAdd = totalAdd + _int(chgFiles[i].get("add", 0))
+        totalRem = totalRem + _int(chgFiles[i].get("rem", 0))
+    }
+    float pw = 380.0
+    int maxRows = 8
+    int visRows = if chgFiles.len() > maxRows then maxRows else chgFiles.len()
+    float rowsH = _float(visRows) * 28.0
+    float ph = 54.0 + rowsH
+    if not (g_changesDlg is OverlayDialog) {
+        var nd = SDL3.createOverlayDialog({
+            w: pw, h: ph, show_title: false,
+            radius: 10, bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, scrim: 0, dismiss_on_scrim: true,
+            draggable: false, pad: 8
+        })
+        app.win.addOverlayDialog(nd)
+        g_changesDlg = nd
+    }
+    if g_changesDlg is OverlayDialog => dlg {
+        var root = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 2})
+        var head = SDL3.createHBox({pad_x: 4, pad_y: 0, spacing: 6, h: 32})
+        head.add(SDL3.createImageView({image_path: th.icon_path("new_file"), w: 15, h: 15}),
+                 {basis: 15, shrink: 0, align: 1})
+        head.add(SDL3.createLabel({text: "变更文件 " + _str(chgFiles.len()), font_size: 12.5,
+                                    text_color: th.TEXT}), {shrink: 0, align: 1})
+        if totalAdd > 0 {
+            head.add(SDL3.createLabel({text: "+" + _str(totalAdd), font_size: 11.5,
+                                        text_color: th.GREEN}), {shrink: 0, align: 1})
+        }
+        if totalRem > 0 {
+            head.add(SDL3.createLabel({text: "-" + _str(totalRem), font_size: 11.5,
+                                        text_color: th.RED}), {shrink: 0, align: 1})
+        }
+        head.add(SDL3.createLabel({text: "", font_size: 1.0}), {grow: 1, shrink: 1, align: 3})
+        var bKeep = SDL3.createButton({text: "保留", w: 48, h: 22, font_size: 11.0,
+                                       bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                       border: false, radius: 5, tip: "关闭列表（保留当前修改）"})
+        bKeep.on_click(func() { dlg.hide() })
+        head.add(bKeep, {basis: 48, shrink: 0, align: 3})
+        root.add(head, {basis: 32, shrink: 0, align: 3})
+
+        var listBox = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+        for chgFiles.len() to i {
+            Dict f = chgFiles[i]
+            string pp = _str(f.get("path", ""))
+            string bn = dirs.basename(pp)
+            if bn == "" { bn = pp }
+            int fa = _int(f.get("add", 0))
+            int fr = _int(f.get("rem", 0))
+            var row = SDL3.createHBox({pad_x: 4, pad_y: 0, spacing: 6, h: 28})
+            row.add(SDL3.createImageView({image_path: th.icon_path("file"), w: 14, h: 14}),
+                    {basis: 14, shrink: 0, align: 1})
+            var fl = SDL3.createLabel({text: bn, font_size: 12.0, text_color: th.TEXT,
+                                        hover_color: th.ACCENT, cursor: SystemCursor.POINTER,
+                                        truncate: 1, tip: pp})
+            fl.on_click(func() { dlg.hide(); _open_file_change(app, pp) })
+            row.add(fl, {grow: 1, shrink: 1, align: 1})
+            if fa > 0 {
+                row.add(SDL3.createLabel({text: "+" + _str(fa), font_size: 11.5,
+                                           text_color: th.GREEN}), {shrink: 0, align: 1})
+            }
+            if fr > 0 {
+                row.add(SDL3.createLabel({text: "-" + _str(fr), font_size: 11.5,
+                                           text_color: th.RED}), {shrink: 0, align: 1})
+            }
+            var bd = SDL3.createButton({text: "对比", w: 40, h: 20, font_size: 10.5,
+                                         bg_color: th.BG_PANEL2, text_color: th.ACCENT,
+                                         border: false, radius: 4, tip: "查看修改前 ↔ 修改后对比"})
+            bd.on_click(func() { dlg.hide(); _open_file_change(app, pp) })
+            row.add(bd, {basis: 40, shrink: 0, align: 1})
+            listBox.add(row, {basis: 28, shrink: 0, align: 3})
+        }
+        if chgFiles.len() > maxRows {
+            var sv = SDL3.createScrollView({fit_w: true, bar_w: 6,
+                                            bg_color: th.BG_PANEL, border: false})
+            sv.set_content(listBox)
+            sv.set_content_size(pw - 24.0, _float(chgFiles.len()) * 28.0 + 4.0)
+            root.add(sv, {basis: rowsH, shrink: 0, align: 3})
+        } else {
+            root.add(listBox, {basis: rowsH, shrink: 0, align: 3})
+        }
+        dlg.set_card(pw, ph)
+        dlg.set_body(root, 8.0)
+        // 锚点：贴在输入卡片上方右侧（OverlayDialog 会自动夹在窗口内）
+        float ax = 100.0
+        float ay = 100.0
+        if g_card is VBox => card {
+            ax = card.get_x() + card.get_w() - pw
+            ay = card.get_y() - ph - 8.0
+        }
+        dlg.set_anchor(ax, ay)
+        dlg.show()
+    }
+}
+
+// chip 按钮宽度：按 Label 实测文字宽 + 图标(14)+间距(4)+按钮内边距 pad(2*6)+余量 2
+// （Button 的 pad 至少为 6；band=14+4+tw 必须 ≤ w-12 才会走"整块居中"路径，否则文字会压到图标上）
+func _chip_w(string text, float fs): float {
+    var probe = SDL3.createLabel({text: text, font_size: fs})
+    float tw = probe.get_w()
+    probe.dispose()
+    return tw + 30.0
+}
+
+// 纯文字 chip 宽度（图片附件 chip 不带图标，省宽度给文件名 + ×）
+func _chip_w_plain(string text, float fs): float {
+    var probe = SDL3.createLabel({text: text, font_size: fs})
+    float tw = probe.get_w()
+    probe.dispose()
+    return tw + 16.0
+}
+
+// 只有内容签名变化时才重建 chips 行（流式每拍都会调，避免无谓重建按钮）
+func _sync_chips(IdeApp app) {
+    if not (g_chips is HBox) { return }
+    Array[Dict] changed = _changed_summary()
+    string sig = _str(changed.len()) + "|"
+    for changed.len() to i { sig = sig + _str(changed[i].get("path", "")) + ";" }
+    for g_images.len() to i { sig = sig + "|" + g_images[i] }
+    if sig == g_chipsSig { return }
+    g_chipsSig = sig
+    if g_chips is HBox => row {
+        row.reset()
+        if changed.len() > 0 {
+            string ct = "变更文件 " + _str(changed.len())
+            string names = ""
+            int showN = if changed.len() > 5 then 5 else changed.len()
+            for showN to i {
+                if i > 0 { names = names + "、" }
+                names = names + dirs.basename(_str(changed[i].get("path", "")))
+            }
+            if changed.len() > 5 { names = names + " 等 " + _str(changed.len()) + " 个文件" }
+            var b = SDL3.createButton({
+                text: ct, w: _chip_w(ct, 11.5), h: 22, font_size: 11.5,
+                image_path: th.icon_path("new_file"), image_size: 14, image_gap: 4,
+                image_tint: th.ICON_FG,
+                bg_color: #00000000, hover_color: th.BG_PANEL2,
+                text_color: th.TEXT, border: false, shadow: false, radius: 6,
+                padding: 0, tip: "已修改：" + names + "\n点击查看变更文件列表"
+            })
+            b.on_click(func() { _show_changes_popup(app) })
+            row.add(b, {basis: _chip_w(ct, 11.5), shrink: 0, align: 1})
+        }
+        for g_images.len() to i {
+            string ip = g_images[i]
+            string at = dirs.basename(ip) + " ×"
+            var ib = SDL3.createButton({
+                text: at, w: _chip_w_plain(at, 11.5), h: 22, font_size: 11.5,
+                bg_color: #00000000, hover_color: th.BG_PANEL2,
+                text_color: th.ACCENT, border: false, shadow: false, radius: 6,
+                padding: 4, tip: ip + "\n点击移除该图片附件"
+            })
+            ib.on_click(func() { _remove_image(ip, app) })
+            row.add(ib, {basis: _chip_w_plain(at, 11.5), shrink: 0, align: 1})
+        }
+    }
+}
+
+func _remove_image(string path, IdeApp app) {
+    for g_images.len() to i {
+        if g_images[i] == path { g_images.remove(i); break }
+    }
+    _sync_chips(app)
+    _set_status(app, "已移除图片附件")
+}
+
+// 选择图片作为附件（可多选，最多 4 张）；发送时以 OpenAI 多模态 content 数组附带
+func _pick_images(IdeApp app) {
+    SDL3.showOpenFileDialog(app.win, func(Array[string] paths, int filter) {
+        for paths.len() to i {
+            string p = paths[i]
+            if g_images.len() >= 4 {
+                _set_status(app, "最多添加 4 张图片附件")
+                break
+            }
+            bool dup = false
+            for g_images.len() to k { if g_images[k] == p { dup = true } }
+            if not dup { g_images.add(p) }
+        }
+        _sync_chips(app)
+        if g_images.len() > 0 {
+            _set_status(app, "已添加 " + _str(g_images.len()) + " 张图片附件（Ctrl+Enter 发送）")
+        }
+    }, {allow_many: true,
+        filters: [{"name": "图片", "pattern": "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp"},
+                  {"name": "所有文件", "pattern": "*.*"}]})
 }
 
 // 模型名胶囊的文字：本地端点标一下"本地"，未配置时给占位，不显示空串。
@@ -1374,6 +1765,12 @@ export func build_panel(IdeApp app): VBox {
     g_card = card
     g_inputFocused = false
 
+    // 卡片顶部 chips 行（对齐参考图）：[变更文件 N] [图片附件 chip ×]；没有内容时留空占位
+    var chips = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4, h: 22, clip: true})
+    g_chips = chips
+    g_chipsSig = ""
+    card.add(chips, {basis: 22, shrink: 0, align: 3})
+
     var input = SDL3.createEdit({
         multiline: true, font_size: 12.5, bg_color: th.BG_INPUT,
         text_color: th.TEXT, draw_bg: false, border: false,
@@ -1390,6 +1787,15 @@ export func build_panel(IdeApp app): VBox {
     card.add(input, {basis: 52, shrink: 0, align: 3})
 
     var bar = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 2, h: 30})
+    // 添加图片附件（+）
+    var addImg = SDL3.createButton({
+        text: "+", w: 22, h: 22, font_size: 16,
+        bg_color: th.BG_INPUT, hover_color: th.BG_PANEL2, text_color: th.ICON_FG,
+        border: false, shadow: false, radius: 11,
+        tip: "添加图片（PNG/JPG/WebP/GIF/BMP，随消息一起发送给支持视觉的模型）"
+    })
+    addImg.on_click(func() { _pick_images(app) })
+    bar.add(addImg, {basis: 22, shrink: 0, align: 3})
     bar.add(_bar_btn("insert_window", "把最后一条助手回复插入当前编辑器",
                      func() { _insert_last(app) }), {basis: 22, shrink: 0, align: 3})
     bar.add(_bar_btn("copy", "复制最后一条助手回复",
@@ -1430,7 +1836,7 @@ export func build_panel(IdeApp app): VBox {
     bar.add(sendBtn, {basis: 30, shrink: 0, align: 3})
     card.add(bar, {basis: 30, shrink: 0, align: 3})
 
-    page.add(card, {basis: 102, shrink: 0, align: 3})
+    page.add(card, {basis: 128, shrink: 0, align: 3})
 
     // 卡片下方的提示行（同时承担状态消息：发送/配置提示等，沿用 g_statusLbl）
     var statusLbl = SDL3.createLabel({text: "内容由 AI 生成，仅供参考",
@@ -1443,4 +1849,3 @@ export func build_panel(IdeApp app): VBox {
     _render()
     return page
 }
-
