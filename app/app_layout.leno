@@ -151,6 +151,8 @@ export func build(IdeApp app) {
     ai.on_options(func(IdeApp a) { act.menu(a, "文件", "options") })
     // 工具动作行点击路径 ⇒ 在主编辑区打开该文件
     ai.on_open(func(IdeApp a, string path) { act.open_path(a, path) })
+    // 框架模块源码根（查控件 API 用）与内置 CLI 路径（run_command 用）
+    ai.on_sdk_root(func(IdeApp a): string { return act.ai_sdk_root() })
     // 编辑器右键菜单里的自定义动作（LSP / 运行）
     editor.on_editor_ctx(func(IdeApp a, string id) {
         if id == "lsp_def" { act.goto_definition(a) }

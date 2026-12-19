@@ -54,6 +54,7 @@ var g_rootProvider = func(IdeApp app): string { return "" }
 var g_fileCb = func(IdeApp app, string path) { }
 var g_optionsCb = func(IdeApp app) { app.set_status("在 文件 → 选项 → AI 助手 里配置接口与模型") }
 var g_openCb = func(IdeApp app, string path) { app.set_status("打开文件：" + path) }
+var g_sdkProvider = func(IdeApp app): string { return "" }
 
 export func on_context(func(IdeApp): string cb) { g_ctxProvider = cb }
 export func on_insert(func(IdeApp, string): void cb) { g_insertCb = cb }
@@ -62,6 +63,7 @@ export func on_root(func(IdeApp): string cb) { g_rootProvider = cb }
 export func on_file_changed(func(IdeApp, string): void cb) { g_fileCb = cb }
 export func on_options(func(IdeApp): void cb) { g_optionsCb = cb }
 export func on_open(func(IdeApp, string): void cb) { g_openCb = cb }
+export func on_sdk_root(func(IdeApp): string cb) { g_sdkProvider = cb }
 
 // 主题切换会销毁旧窗口：清掉控件引用，聊天记录保留（新面板 build 时会重画）。
 export func reset_for_rebuild() {
@@ -202,24 +204,24 @@ func _parse_fallback_message(Dict md, Channel ch, _AiStreamState st) {
     }
 }
 
-// OpenAI tools 定义。编辑/写入工具只在允许 AI 改文件时下发。
+// OpenAI tools 定义。编辑/写入/运行命令只在允许 AI 改文件时下发。
 func _tool_defs(bool allowEdit): Array[Dict] {
     Array[Dict] defs = [
         {"type": "function", "function": {
             "name": "read_file",
-            "description": "读取工程目录内文件；行号从 1 开始，可用 start/end 分段读取。",
+            "description": "读取文件（行号从 1 开始，可用 start/end 分段读取）。先按工程目录解析；也可读内置框架模块源码，如 path=\"LenoSDL3/lib/sdl_ring.leno\" 来确认控件 API 是否存在。",
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"}, "start": {"type": "integer"}, "end": {"type": "integer"}
             }, "required": ["path"]}
         }},
         {"type": "function", "function": {
             "name": "list_dir",
-            "description": "列出工程目录内某个目录的文件/子目录。",
+            "description": "列出目录文件/子目录（先按工程目录；也可列框架模块目录，如 path=\"LenoSDL3/lib\"）。",
             "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
         }},
         {"type": "function", "function": {
             "name": "search_files",
-            "description": "在工程目录内按子串搜索文件内容，返回 路径:行号: 内容。",
+            "description": "按子串搜索文件内容，返回 路径:行号: 内容。默认搜工程目录；查框架控件 API 时把 path 设为 \"LenoSDL3/lib\"（或 \"LenoSys/lib\" 等）。",
             "parameters": {"type": "object", "properties": {
                 "query": {"type": "string"}, "path": {"type": "string"}
             }, "required": ["query"]}
@@ -241,6 +243,13 @@ func _tool_defs(bool allowEdit): Array[Dict] {
                 "path": {"type": "string"}, "content": {"type": "string"}
             }, "required": ["path", "content"]}
         }})
+        defs.add({"type": "function", "function": {
+            "name": "run_command",
+            "description": "在工程根目录执行命令并返回退出码与输出（用于验证改动：编译检查/跑测试/运行程序）。命令里的 {leno} 会替换成 IDE 自带的 Leno CLI 路径，例如 `{leno} --check main.leno`；timeout_ms 默认 30000，最大 300000。",
+            "parameters": {"type": "object", "properties": {
+                "command": {"type": "string"}, "timeout_ms": {"type": "integer"}
+            }, "required": ["command"]}
+        }})
     }
     return defs
 }
@@ -249,14 +258,16 @@ func _tool_defs(bool allowEdit): Array[Dict] {
 // ★ 不用 c.postJson()/sessionPostJson()：web_net.leno:707 会把 Authorization 头整表换成
 //   只有 Content-Type 一张，OpenAI 兼容接口会 401。这里 addHeaders 一次给全 + c.post 发裸 body。
 func _ai_worker(string url, string apiKey, string model, string systemPrompt,
-                string context, string question, string root, bool allowEdit,
+                string context, string question, string root, string sdkRoot, bool allowEdit,
                 Array[Dict] history, Channel ch) {
     try {
         string sp = systemPrompt
         if root != "" {
             sp = sp + "\n\n你可以使用文件工具访问工程目录内的文件。工程根目录：" + root +
                  "\n规则：修改前先用 read_file 查看原文；edit_file 的 old_string 必须与原文完全一致；" +
-                 "相对路径基于工程根；不要编造文件内容。"
+                 "相对路径基于工程根；不要编造文件内容。" +
+                 "\n验证：修改后用 run_command 运行 `{leno} --check 文件` 或运行程序确认；" +
+                 "不确定框架控件 API 是否存在时，用 read_file/search_files 查 LenoSDL3/lib 源码，不要猜。"
         }
         Array[Dict] msgs = []
         if sp.trim() != "" { msgs.add({"role": "system", "content": sp}) }
@@ -367,7 +378,7 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
                 try { parsed = jsons.decode(targs) } catch e { parsed = {} }
                 Dict argsDict = if parsed is Dict then parsed as Dict else {}
                 ch.send(["action", tname, argsDict])
-                var res = tools.run(root, allowEdit, tname, argsDict)
+                var res = tools.run(root, sdkRoot, allowEdit, tname, argsDict)
                 ch.send(["action_done", tname, argsDict, res])
                 if isEdit and _bool(res.get("ok", false)) and _str(res.get("path", "")) != "" {
                     ch.send(["file_changed", _str(res.get("path", ""))])
@@ -606,6 +617,7 @@ func _action_icon(Dict a): string {
     if nm == "read_file" { return "file" }
     if nm == "list_dir" { return "new_folder" }
     if nm == "search_files" { return "search" }
+    if nm == "run_command" { return "terminal" }
     return "ai"
 }
 
@@ -938,7 +950,9 @@ func _root_extra(string root): string {
     if root == "" { return "" }
     return "\n\n你可以使用文件工具访问工程目录内的文件。工程根目录：" + root +
            "\n规则：修改前先用 read_file 查看原文；edit_file 的 old_string 必须与原文完全一致；" +
-           "相对路径基于工程根；不要编造文件内容。"
+           "相对路径基于工程根；不要编造文件内容。" +
+           "\n验证：修改后用 run_command 运行 `{leno} --check 文件` 或运行程序确认；" +
+           "不确定框架控件 API 是否存在时，用 read_file/search_files 查 LenoSDL3/lib 源码，不要猜。"
 }
 
 // 上下文用量 ≈ 本轮将发送的 system + 附加文件全文 + 历史对话 + 当前输入 + 工具定义开销。
@@ -1028,8 +1042,9 @@ func _send(IdeApp app) {
         var ch = threads.channel(640)
         g_ch = ch
         string root = g_rootProvider(app)
+        string sdkRoot = g_sdkProvider(app)
         threads.start(_ai_worker, url, key, model, cfg.aiSystemPrompt, context, question,
-                      root, cfg.aiAllowFileEdit, hist, ch)
+                      root, sdkRoot, cfg.aiAllowFileEdit, hist, ch)
         _update_ctx_ring(app)
     }
 }

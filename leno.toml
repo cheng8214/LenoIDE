@@ -15,3 +15,5 @@ LenoGit = ">=0.1.0"
 # AI 助手（WebNet：HTTPS POST /chat/completions；2026-12-19 接入）
 # 注意：LenoHTTP 是服务端模块，客户端请求必须走 LenoWeb 的 WebNet。
 LenoWeb = ">=1.0.0"
+# AI 工具 run_command 执行命令（跨平台 exec）
+LenoSys = ">=0.2.0"

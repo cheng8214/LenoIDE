@@ -1265,6 +1265,11 @@ func leno_exe(): string {
     return dirs.join(dirs.dirname(_script()), if is_win() then "leno/leno.exe" else "leno/leno")
 }
 
+// AI 助手查框架控件 API / 运行验证命令用：IDE 自带模块根（与 leno/leno.exe 同级的 leno_module）。
+export func ai_sdk_root(): string {
+    return dirs.join(dirs.dirname(leno_exe()), "leno_module")
+}
+
 // 真正拉起进程（run / run_project 共用）：path 是要运行的 .leno，不要求它开在标签里
 func start_run(IdeApp app, string path) {
     g_runName = dirs.basename(path)

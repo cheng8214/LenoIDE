@@ -7,6 +7,7 @@
 import dirs
 import files
 import strings
+import "Sys" as Sys
 
 func _norm(string p): string {
     return dirs.abspath(p).replace("\\", "/").to_lower()
@@ -25,6 +26,25 @@ func resolve(string root, string rel): string {
     if p == "" { return "" }
     bool absolute = p.starts_with("/") or p.starts_with("\\") or p.find(":") >= 0
     string full = if absolute then p else dirs.join(root, p)
+    string an = _norm(full)
+    if an != rn and not an.starts_with(rn + "/") { return "" }
+    return dirs.abspath(full)
+}
+
+// 只读解析：先按工程根；不在工程里再按内置框架模块根（LenoSDL3 / LenoSys 等源码，
+// 如 "LenoSDL3/lib/sdl_ring.leno"）—— AI 查「这个控件 API 存在吗」要有源码可看才行。
+// 写操作（edit_file/write_file）仍然只认工程根，不会动框架模块源码。
+func resolve_read(string root, string sdkRoot, string rel): string {
+    string p = resolve(root, rel)
+    if p != "" and (files.exists(p) or dirs.is_dir(p)) { return p }
+    if sdkRoot == "" { return "" }
+    string rn = _norm(sdkRoot)
+    while rn.ends_with("/") { rn = rn.slice(0, rn.len() - 2) }
+    string t = rel.trim()
+    if t == "" { return "" }
+    bool absolute = t.starts_with("/") or t.starts_with("\\") or t.find(":") >= 0
+    string full = if absolute then t else dirs.join(sdkRoot, t)
+    if not files.exists(full) and not dirs.is_dir(full) { return "" }
     string an = _norm(full)
     if an != rn and not an.starts_with(rn + "/") { return "" }
     return dirs.abspath(full)
@@ -61,9 +81,9 @@ func _rel(string root, string abs): string {
 }
 
 // ── read_file(path, start?, end?) ──
-export func read_file(string root, Dict args): Dict {
-    string path = resolve(root, _str2(args.get("path", "")))
-    if path == "" { return _err("路径不在工程目录内") }
+export func read_file(string root, string sdkRoot, Dict args): Dict {
+    string path = resolve_read(root, sdkRoot, _str2(args.get("path", "")))
+    if path == "" { return _err("路径不在工程目录或框架模块目录内，或文件不存在") }
     if dirs.is_dir(path) { return _err("目标是目录，不是文件") }
     if not files.exists(path) { return _err("文件不存在: " + path) }
     string text = ""
@@ -92,9 +112,9 @@ export func read_file(string root, Dict args): Dict {
 }
 
 // ── list_dir(path?) ──
-export func list_dir(string root, Dict args): Dict {
+export func list_dir(string root, string sdkRoot, Dict args): Dict {
     string rel = _str2(args.get("path", "."))
-    string path = resolve(root, if rel == "" then "." else rel)
+    string path = resolve_read(root, sdkRoot, if rel == "" then "." else rel)
     if path == "" { return _err("路径不在工程目录内") }
     if not dirs.is_dir(path) { return _err("目录不存在: " + path) }
     var names = dirs.listdir(path)
@@ -149,11 +169,11 @@ func _scan(string root, string dir, string qlow, Array[string] hits, int depth) 
     }
 }
 
-export func search_files(string root, Dict args): Dict {
+export func search_files(string root, string sdkRoot, Dict args): Dict {
     string q = _str2(args.get("query", "")).trim()
     if q == "" { return _err("query 不能为空") }
     string rel = _str2(args.get("path", "."))
-    string path = resolve(root, if rel == "" then "." else rel)
+    string path = resolve_read(root, sdkRoot, if rel == "" then "." else rel)
     if path == "" { return _err("路径不在工程目录内") }
     if not dirs.is_dir(path) { return _err("目录不存在: " + path) }
     Array[string] hits = []
@@ -221,14 +241,57 @@ export func write_file(string root, Dict args): Dict {
             "added": nl, "removed": oldLines, "path": path}
 }
 
+// ── run_command(command, timeout_ms?) ──
+// ★ 2026-12-19 补（用户反馈"AI 说它无法运行程序验证"）：原来只有读写文件的工具，
+//   不能跑 `leno --check` / 测试 / 程序 ⇒ 改完只能嘴上说"需要你实际跑一下确认" ✗。
+//   现在允许在工程根执行命令，`{leno}` 占位符自动替换成 IDE 自带的 Leno CLI。
+func _leno_exe(string sdkRoot): string {
+    string dir = ""
+    try { dir = dirs.dirname(sdkRoot) } catch e { dir = "" }
+    if dir != "" {
+        string exe = dirs.join(dir, if Sys.isWindows() then "leno.exe" else "leno")
+        if files.exists(exe) { return exe }
+    }
+    return if Sys.isWindows() then "leno.exe" else "leno"
+}
+
+export func run_command(string root, string sdkRoot, Dict args): Dict {
+    string cmd = _str2(args.get("command", "")).trim()
+    if cmd == "" { return _err("command 不能为空") }
+    int timeout = _int2(args.get("timeout_ms", 30000))
+    if timeout < 1000 { timeout = 1000 }
+    if timeout > 300000 { timeout = 300000 }
+    string exe = _leno_exe(sdkRoot)
+    cmd = cmd.replace("{leno}", "\"" + exe + "\"")
+    string full = cmd
+    if Sys.isWindows() { full = "cd /d \"" + root + "\" && " + cmd }
+    else { full = "cd \"" + root + "\" && " + cmd }
+    // ★ 用内置 `_exec` 而不是 Sys.exec：LenoSys.exec 在 Windows 上会在命令前再拼一层 `cmd /c `，
+    //   和这里的 `cd /d ... && ...` 叠成两层 cmd ⇒ `&&` 只剩外层执行、cd 没生效（实测跑的
+    //   仍是 IDE 目录，报「无法打开文件」✗）。内置 `_exec` 自己就是单层 cmd /c ( ... )（POSIX
+    //   走 system），工作目录切换才真正对后续命令生效 ✓
+    ExecResult? rr = _exec(full, timeout)
+    if rr == null { return _err("无法执行命令") }
+    int code = rr.code
+    bool ok = code == 0
+    string out = rr.output
+    if out.len() > 8000 { out = out.slice(out.len() - 6000, out.len() - 1) }
+    if out.trim() == "" { out = "(无输出)" }
+    string detail = cmd.replace("\n", " ").replace("\r", " ")
+    return {"ok": ok, "output": "exit=" + _str(code) + "\n" + out,
+            "title": if ok then "运行" else "运行失败",
+            "detail": detail, "added": 0, "removed": 0, "path": ""}
+}
+
 // ── 分发入口 ──
-export func run(string root, bool allowEdit, string name, Dict args): Dict {
-    if name == "read_file" { return read_file(root, args) }
-    if name == "list_dir" { return list_dir(root, args) }
-    if name == "search_files" { return search_files(root, args) }
+export func run(string root, string sdkRoot, bool allowEdit, string name, Dict args): Dict {
+    if name == "read_file" { return read_file(root, sdkRoot, args) }
+    if name == "list_dir" { return list_dir(root, sdkRoot, args) }
+    if name == "search_files" { return search_files(root, sdkRoot, args) }
     if not allowEdit { return _err("未开启「允许 AI 修改文件」，拒绝写操作") }
     if name == "edit_file" { return edit_file(root, args) }
     if name == "write_file" { return write_file(root, args) }
+    if name == "run_command" { return run_command(root, sdkRoot, args) }
     return _err("未知工具: " + name)
 }
 
