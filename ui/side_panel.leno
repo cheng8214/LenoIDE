@@ -9,6 +9,7 @@ use ctx.IdeApp
 import "../app/settings.leno" as settings
 import "../data/widget_tree.leno" as wt
 import "../data/index.leno" as idxmod
+import "../app/ai.leno" as ai
 import "theme.leno" as th
 import dirs
 import threads
@@ -47,6 +48,8 @@ export func reset_for_rebuild() {
     g_idxNeedRescan = false
     g_wtCacheText = ""
     g_wtCacheItems = []
+    // AI 面板的控件引用也指向旧窗口（聊天记录保留），一起清掉。
+    ai.reset_for_rebuild()
 }
 
 // 属性名 → 中文（没列到的直接显示原文，比如以后新增的键）
@@ -668,11 +671,9 @@ export func build_side(IdeApp app): TabControl {
     outlinePage.add(app.outlineTree, {grow: 1, shrink: 1, align: 3})
     tabs.setPageLayout(2, outlinePage)
 
-    // ==================== 页 3：AI 助手（占位）====================
-    var aiPage = SDL3.createVBox({pad_x: 12, pad_y: 10, spacing: 6})
-    aiPage.add(SDL3.createLabel({text: "（AI 助手后续接入）", font_size: 11.5,
-                                 text_color: th.DIM}), {basis: 22, shrink: 0, align: 0})
-    tabs.setPageLayout(3, aiPage)
+    // ==================== 页 3：AI 助手 ====================
+    //   业务回调（取上下文/插入/日志）由 app_layout 注入，避免 side_panel → app_actions 成环。
+    tabs.setPageLayout(3, ai.build_panel(app))
 
     app.sideTabs = tabs
     refresh_widget_tree(app)      // 初始空态（没有工程 / 没有标签）

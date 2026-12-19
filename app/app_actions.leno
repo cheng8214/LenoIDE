@@ -325,6 +325,32 @@ export func ui_file_saved(IdeApp app, string path) {
     }
 }
 
+// ★ 2026-12-19：AI 文件工具写盘后刷新 IDE。
+// 磁盘已被 AI 改掉 ⇒ 干净的已打开标签重新读盘；脏标签 reload_open_text 会跳过（保护用户输入）。
+// AI 文件工具的工作区根：优先工程根；没有打开工程时退到当前文件所在目录。
+export func ai_root(IdeApp app): string {
+    string root = project_root()
+    if root != "" { return root }
+    string active = editor.active_path(app)
+    if active != "" { return dirs.dirname(active) }
+    return ""
+}
+
+export func ai_file_changed(IdeApp app, string path) {
+    string low = path.to_lower()
+    int n = editor.reload_open_text(path)
+    if low.ends_with(".ui") {
+        designer.reload_if_current(path)
+        lsp.refresh_ui_bind(app, path)
+    } eif low.ends_with(".leno") and n > 0 {
+        lsp.check(app, path, true)
+    }
+    explorer_refresh(app)
+    side.refresh_outline(app, project_root(), editor.active_path(app))
+    scm.refresh(app)
+    app.set_status("AI 已修改 " + dirs.basename(path))
+}
+
 export func open_ui_design(IdeApp app, string path) {
     if not files.exists(path) or dirs.is_dir(path) { return }
     string title = dirs.basename(path) + "（设计）"
@@ -2613,6 +2639,14 @@ export func reset_layout(IdeApp app) {
     app.inner.set_second_visible(app.showInspector)
     sync_menu_checks(app)
     app.set_status("布局已重置")
+}
+
+// 打开右侧 AI 助手页（活动栏 AI 图标 / Ctrl+Shift+I 都走这里）。
+// 2026-12-19：右侧面板此前可能处于隐藏状态，只 set_active 会"切了但看不见"，要显式展开。
+export func show_ai(IdeApp app) {
+    app.sideTabs.set_active(3)
+    app.inner.set_second_visible(true)
+    app.set_status("AI 助手（Ctrl+Enter 发送；配置在 文件 → 选项 → AI 助手）")
 }
 
 // ==================== 源代码管理动作（2026-12-15）====================

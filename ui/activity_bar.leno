@@ -39,7 +39,7 @@ export func build_activity(IdeApp app): VBox {
         ["git",       "源代码管理"],
         ["debug",     "运行和调试 (F5)"],
         ["ext",       "扩展"],
-        ["ai",        "AI 助手（预留）"]
+        ["ai",        "AI 助手 (Ctrl+Shift+I)"]
     ]
     app.activity = []
     for defs.len() to i {
@@ -59,6 +59,7 @@ export func build_activity(IdeApp app): VBox {
                 app.outer.set_first_visible(true)
                 scm.refresh(app)
             }
+            eif idx == 5 { act.show_ai(app) }          // AI 助手：切到右栏第 4 页
             else { app.set_status(tip) }
         })
         app.activity.add(b)

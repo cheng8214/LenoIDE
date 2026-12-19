@@ -20,6 +20,7 @@ import "../ui/toolbox.leno" as toolbox
 import "../ui/editor.leno" as editor
 import "../ui/console.leno" as console
 import "../ui/side_panel.leno" as side
+import "ai.leno" as ai
 import "../ui/scm_panel.leno" as scm
 import "../ui/diff_view.leno" as diffview
 import "../lsp/client.leno" as lsp
@@ -121,6 +122,31 @@ export func build(IdeApp app) {
     scm.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
     scm.on_count(func(IdeApp a, int n) { activity.set_scm_count(n) })
     diffview.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
+    // AI 助手：只把"业务能力"注进去，AI 模块自己不 import editor / app_actions。
+    // 上下文优先取选区（用户选中一段代码问 AI 是最常见场景），没有选区再给全文；
+    // 全文上限 12000 字符，避免大文件把请求撑爆/烧掉太多 token。
+    ai.on_context(func(IdeApp a): string {
+        if not editor.is_text_tab(a) { return "" }
+        string path = editor.active_path(a)
+        string sel = a.editor.get_selected_text()
+        string body = if sel != "" then sel else a.editor.get_text()
+        if body.len() > 12000 { body = body.slice(0, 11999) + "\n…（已截断）" }
+        string s = "当前文件：" + path + "\n"
+        if sel != "" { s = s + "用户选中的代码：\n" }
+        else { s = s + "当前文件全文：\n" }
+        return s + "```leno\n" + body + "\n```"
+    })
+    ai.on_insert(func(IdeApp a, string text) {
+        if not editor.is_text_tab(a) {
+            a.set_status("当前不是文本标签，无法插入 AI 回复")
+            return
+        }
+        a.editor.insert_text(text)     // 有选区时先替换选区（sdl_edit.leno:917）
+        a.win.focus_widget(a.editor)
+    })
+    ai.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
+    ai.on_root(func(IdeApp a): string { return act.ai_root(a) })
+    ai.on_file_changed(func(IdeApp a, string path) { act.ai_file_changed(a, path) })
     // 编辑器右键菜单里的自定义动作（LSP / 运行）
     editor.on_editor_ctx(func(IdeApp a, string id) {
         if id == "lsp_def" { act.goto_definition(a) }

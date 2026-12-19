@@ -1,0 +1,247 @@
+// app/ai_tools.leno —— AI 助手的文件工具（2026-12-19）
+//
+// 只在工程根目录内操作；所有路径统一走 abspath + 小写比较，拒绝 `..` 逃出工程。
+// 返回 Dict：{ok, output(给模型), title, detail(给界面), added, removed, path}
+//   · output 给模型读；title/detail/added/removed 只用于 UI 动作行展示。
+// 注意：files.read/write 是字节安全读写；文本编辑按 `\n` 处理，写回保留原 CRLF。
+import dirs
+import files
+import strings
+
+func _norm(string p): string {
+    return dirs.abspath(p).replace("\\", "/").to_lower()
+}
+
+func _display(string path): string {
+    try { return dirs.basename(path) } catch e { return path }
+}
+
+// 相对路径按 root 解析；绝对路径也必须落在 root 内。非法返回 ""。
+func resolve(string root, string rel): string {
+    if root == "" or rel == "" { return "" }
+    string rn = _norm(root)
+    while rn.ends_with("/") { rn = rn.slice(0, rn.len() - 2) }
+    string p = rel.trim()
+    if p == "" { return "" }
+    bool absolute = p.starts_with("/") or p.starts_with("\\") or p.find(":") >= 0
+    string full = if absolute then p else dirs.join(root, p)
+    string an = _norm(full)
+    if an != rn and not an.starts_with(rn + "/") { return "" }
+    return dirs.abspath(full)
+}
+
+func _ok(string path, string output, string title, string detail): Dict {
+    return {"ok": true, "output": output, "title": title, "detail": detail,
+            "added": 0, "removed": 0, "path": path}
+}
+
+func _err(string msg): Dict {
+    return {"ok": false, "output": "ERROR: " + msg, "title": "失败",
+            "detail": msg, "added": 0, "removed": 0, "path": ""}
+}
+
+func _skip_dir(string name): bool {
+    string n = name.to_lower()
+    if n.starts_with(".") { return true }
+    return n == "node_modules" or n == "dist" or n == "build" or n == "out"
+        or n == "__pycache__" or n == "target" or n == ".lenocache"
+}
+
+func _is_abs(string p): bool {
+    return p.starts_with("/") or p.starts_with("\\") or p.find(":") >= 0
+}
+
+// 相对工程根展示路径（失败就原样返回）。
+func _rel(string root, string abs): string {
+    try {
+        string r = dirs.relpath(abs, root).replace("\\", "/")
+        if r.starts_with("./") { r = r.slice(2, r.len() - 1) }
+        return r
+    } catch e { return abs }
+}
+
+// ── read_file(path, start?, end?) ──
+export func read_file(string root, Dict args): Dict {
+    string path = resolve(root, _str2(args.get("path", "")))
+    if path == "" { return _err("路径不在工程目录内") }
+    if dirs.is_dir(path) { return _err("目标是目录，不是文件") }
+    if not files.exists(path) { return _err("文件不存在: " + path) }
+    string text = ""
+    try { text = files.read(path).replace("\r\n", "\n").replace("\r", "\n") } catch e { return _err(e.message) }
+    Array[string] lines = text.lines()
+    int total = lines.len()
+    int start = _int2(args.get("start", 1))
+    if start < 1 { start = 1 }
+    int end = _int2(args.get("end", start + 199))
+    if end < start { end = start + 199 }
+    if end > total { end = total }
+    if start > total { return _ok(path, "(文件共 " + _str(total) + " 行，起始行超出范围)", "已读取",
+                                _rel(root, path) + " (空)") }
+    int cap = 220
+    int shownEnd = end
+    if shownEnd - start + 1 > cap { shownEnd = start + cap - 1 }
+    string out = ""
+    for start : shownEnd to ln {
+        out = out + _str(ln) + ": " + lines[ln - 1] + "\n"
+    }
+    if shownEnd < end {
+        out = out + "... (还有 " + _str(end - shownEnd) + " 行，可继续用 start/end 读取)\n"
+    }
+    string detail = _rel(root, path) + "  L" + _str(start) + "-" + _str(shownEnd)
+    return _ok(path, out, "已读取", detail)
+}
+
+// ── list_dir(path?) ──
+export func list_dir(string root, Dict args): Dict {
+    string rel = _str2(args.get("path", "."))
+    string path = resolve(root, if rel == "" then "." else rel)
+    if path == "" { return _err("路径不在工程目录内") }
+    if not dirs.is_dir(path) { return _err("目录不存在: " + path) }
+    var names = dirs.listdir(path)
+    if names == null { return _err("无法读取目录") }
+    names.sort(func(string a, string b) {
+        string x = a.to_lower(), y = b.to_lower()
+        return if x < y then -1 else (if x > y then 1 else 0)
+    })
+    string out = ""
+    int count = 0
+    for names to n {
+        if n.starts_with(".") { continue }
+        string full = dirs.join(path, n)
+        string tag = if dirs.is_dir(full) then "/" else ""
+        out = out + n + tag + "\n"
+        count = count + 1
+        if count >= 200 { out = out + "... (已截断)\n"; break }
+    }
+    return _ok(path, out, "已列出", _rel(root, path))
+}
+
+// ── search_files(query, path?) ──
+func _scan(string root, string dir, string qlow, Array[string] hits, int depth) {
+    if depth > 7 or hits.len() >= 120 { return }
+    var names = dirs.listdir(dir)
+    if names == null { return }
+    names.sort(func(string a, string b) {
+        string x = a.to_lower(), y = b.to_lower()
+        return if x < y then -1 else (if x > y then 1 else 0)
+    })
+    for names to n {
+        if n.starts_with(".") { continue }
+        string full = dirs.join(dir, n)
+        if dirs.is_dir(full) {
+            if _skip_dir(n) { continue }
+            _scan(root, full, qlow, hits, depth + 1)
+            if hits.len() >= 120 { return }
+            continue
+        }
+        int sz = 0
+        try { sz = files.size(full) } catch e { continue }
+        if sz > 524288 { continue }
+        string txt = ""
+        try { txt = files.read(full).replace("\r\n", "\n").replace("\r", "\n") } catch e { continue }
+        Array[string] lines = txt.lines()
+        for lines.len() to i {
+            if strings.find(lines[i].to_lower(), qlow, 0, true) >= 0 {
+                hits.add(_rel(root, full) + ":" + _str(i + 1) + ": " + lines[i].trim())
+                if hits.len() >= 120 { return }
+            }
+        }
+    }
+}
+
+export func search_files(string root, Dict args): Dict {
+    string q = _str2(args.get("query", "")).trim()
+    if q == "" { return _err("query 不能为空") }
+    string rel = _str2(args.get("path", "."))
+    string path = resolve(root, if rel == "" then "." else rel)
+    if path == "" { return _err("路径不在工程目录内") }
+    if not dirs.is_dir(path) { return _err("目录不存在: " + path) }
+    Array[string] hits = []
+    _scan(root, path, q.to_lower(), hits, 0)
+    if hits.len() == 0 { return _ok(path, "(没有匹配项)", "已搜索", q) }
+    string out = ""
+    for hits.len() to h { out = out + hits[h] + "\n" }
+    return _ok(path, out, "已搜索", q + " · " + _str(hits.len()) + " 处")
+}
+
+// ── edit_file(path, old_string, new_string, replace_all?) ──
+export func edit_file(string root, Dict args): Dict {
+    string path = resolve(root, _str2(args.get("path", "")))
+    if path == "" { return _err("路径不在工程目录内") }
+    if not files.exists(path) { return _err("文件不存在: " + path) }
+    string oldS = _str2(args.get("old_string", ""))
+    string newS = _str2(args.get("new_string", ""))
+    if oldS == "" { return _err("old_string 不能为空") }
+    string raw = ""
+    try { raw = files.read(path) } catch e { return _err(e.message) }
+    bool crlf = strings.has(raw, "\r\n")
+    string text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if oldS != "" and strings.find(text, oldS, 0, true) < 0 {
+        return _err("找不到 old_string（请先 read_file 确认原文，含缩进/换行）")
+    }
+    bool all = _bool2(args.get("replace_all", false))
+    string out = ""
+    if all {
+        out = text.replace(oldS, newS)
+    } else {
+        int pos = text.find(oldS)
+        string before = if pos > 0 then text.slice(0, pos - 1) else ""
+        string after = if pos + oldS.len() < text.len() then text.slice(pos + oldS.len(), text.len() - 1) else ""
+        out = before + newS + after
+    }
+    if crlf { out = out.replace("\n", "\r\n") }
+    try { files.write(path, out) } catch e { return _err(e.message) }
+    int ol = oldS.lines().len()
+    int nl = newS.lines().len()
+    int added = if nl > ol then nl - ol else 0
+    int removed = if ol > nl then ol - nl else 0
+    return {"ok": true, "output": "已修改 " + _rel(root, path),
+            "title": "编辑", "detail": _rel(root, path),
+            "added": added, "removed": removed, "path": path}
+}
+
+// ── write_file(path, content) ──
+export func write_file(string root, Dict args): Dict {
+    string path = resolve(root, _str2(args.get("path", "")))
+    if path == "" { return _err("路径不在工程目录内") }
+    if dirs.is_dir(path) { return _err("目标是目录，不是文件") }
+    string content = _str2(args.get("content", ""))
+    int oldLines = 0
+    if files.exists(path) {
+        try { oldLines = files.read(path).replace("\r\n", "\n").replace("\r", "\n").lines().len() } catch e { oldLines = 0 }
+    }
+    try {
+        dirs.mkdir_p(dirs.dirname(path))
+        files.write(path, content)
+    } catch e { return _err(e.message) }
+    int nl = content.lines().len()
+    return {"ok": true, "output": "已写入 " + _rel(root, path),
+            "title": if oldLines > 0 then "写入" else "新建",
+            "detail": _rel(root, path),
+            "added": nl, "removed": oldLines, "path": path}
+}
+
+// ── 分发入口 ──
+export func run(string root, bool allowEdit, string name, Dict args): Dict {
+    if name == "read_file" { return read_file(root, args) }
+    if name == "list_dir" { return list_dir(root, args) }
+    if name == "search_files" { return search_files(root, args) }
+    if not allowEdit { return _err("未开启「允许 AI 修改文件」，拒绝写操作") }
+    if name == "edit_file" { return edit_file(root, args) }
+    if name == "write_file" { return write_file(root, args) }
+    return _err("未知工具: " + name)
+}
+
+// 小工具：Dict.get 返回 any，显式转换避免类型推断漂移。
+func _str2(any v): string {
+    if v == null { return "" }
+    return _str(v)
+}
+func _int2(any v): int {
+    if v == null { return 0 }
+    return _int(v)
+}
+func _bool2(any v): bool {
+    if v == null { return false }
+    return _bool(v)
+}

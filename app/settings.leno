@@ -41,6 +41,14 @@ export struct Settings {
     int winW = 1440
     int winH = 880
     bool darkTheme = false       // ★ 2026-12-15：深色主题（视图 → 深色主题）
+    // ★ 2026-12-19：AI 助手（OpenAI 兼容接口）。API Key 明文存在本机 settings.json，
+    //   所以选项页明确提示"不要放进共享工程目录"；配置跟着机器走，不跟工程走。
+    string aiBaseUrl = "https://api.openai.com/v1"
+    string aiApiKey = ""
+    string aiModel = "gpt-4o-mini"
+    string aiSystemPrompt = "你是 LenoIDE 的编程助手。回答简洁，优先给出可直接使用的 Leno 代码。"
+    bool aiAttachContext = true
+    bool aiAllowFileEdit = true  // 允许 AI 调用 edit_file/write_file 直接改工程内文件
     Array[string] recent = []    // 最近打开的工程根目录（最新在前）
     // 会话：退出时记下工程根 + 打开的标签 + 活动文件，下次启动一起恢复
     Array[string] sessionFiles = []
@@ -61,6 +69,27 @@ export func set_font_size(float size) {
     if size < 9.0 or size > 32.0 { return }
     if g_s.fontSize == size { return }
     g_s.fontSize = size
+    write()
+}
+
+// 选项页「AI 助手」应用时调用：空值回退到默认值，避免用户清空后请求到空 URL。
+export func set_ai(string base, string key, string model, string prompt, bool attach) {
+    g_s.aiBaseUrl = base.trim()
+    g_s.aiApiKey = key.trim()
+    g_s.aiModel = model.trim()
+    g_s.aiSystemPrompt = prompt.trim()
+    g_s.aiAttachContext = attach
+    if g_s.aiBaseUrl == "" { g_s.aiBaseUrl = "https://api.openai.com/v1" }
+    if g_s.aiModel == "" { g_s.aiModel = "gpt-4o-mini" }
+    if g_s.aiSystemPrompt == "" {
+        g_s.aiSystemPrompt = "你是 LenoIDE 的编程助手。回答简洁，优先给出可直接使用的 Leno 代码。"
+    }
+    write()
+}
+
+// AI 改文件权限单独写，避免改动 set_ai 现有调用签名。
+export func set_ai_file_edit(bool allow) {
+    g_s.aiAllowFileEdit = allow
     write()
 }
 
@@ -116,6 +145,18 @@ export func load() {
         Dict q3 = ui as Dict
         g_s.bottomTab = _int(q3.get("bottomTab", g_s.bottomTab))
         g_s.darkTheme = _bool(q3.get("darkTheme", g_s.darkTheme))
+    }
+    var ai = d.get("ai", null)
+    if ai is Dict {
+        Dict qa = ai as Dict
+        g_s.aiBaseUrl = _str(qa.get("baseUrl", g_s.aiBaseUrl))
+        g_s.aiApiKey = _str(qa.get("apiKey", g_s.aiApiKey))
+        g_s.aiModel = _str(qa.get("model", g_s.aiModel))
+        g_s.aiSystemPrompt = _str(qa.get("systemPrompt", g_s.aiSystemPrompt))
+        g_s.aiAttachContext = _bool(qa.get("attachContext", g_s.aiAttachContext))
+        g_s.aiAllowFileEdit = _bool(qa.get("allowFileEdit", g_s.aiAllowFileEdit))
+        if g_s.aiBaseUrl == "" { g_s.aiBaseUrl = "https://api.openai.com/v1" }
+        if g_s.aiModel == "" { g_s.aiModel = "gpt-4o-mini" }
     }
     var rc = d.get("recent", null)
     if rc is Array {
@@ -255,6 +296,10 @@ export func write() {
                        "autosave": g_s.autoSave, "paramhint": g_s.paramHint,
                        "fontsize": g_s.fontSize},
             "ui": {"bottomTab": g_s.bottomTab, "darkTheme": g_s.darkTheme},
+            "ai": {"baseUrl": g_s.aiBaseUrl, "apiKey": g_s.aiApiKey,
+                   "model": g_s.aiModel, "systemPrompt": g_s.aiSystemPrompt,
+                   "attachContext": g_s.aiAttachContext,
+                   "allowFileEdit": g_s.aiAllowFileEdit},
             "window": {"w": g_s.winW, "h": g_s.winH},
             "recent": g_s.recent,
             "session": {"root": g_s.sessionRoot, "files": g_s.sessionFiles,
@@ -278,9 +323,22 @@ export func set_dark_theme(bool d) {
 
 // 恢复出厂（重置布局用）：默认值直接落到 g_s 与 app
 export func reset(IdeApp app) {
+    // 「重置布局」只恢复布局/开关，不把用户填的 API Key 和模型一起清掉。
     bool keepDark = g_s.darkTheme
+    string aiBase = g_s.aiBaseUrl
+    string aiKey = g_s.aiApiKey
+    string aiModel = g_s.aiModel
+    string aiPrompt = g_s.aiSystemPrompt
+    bool aiCtx = g_s.aiAttachContext
+    bool aiEdit = g_s.aiAllowFileEdit
     g_s = new Settings()
     g_s.darkTheme = keepDark
+    g_s.aiBaseUrl = aiBase
+    g_s.aiApiKey = aiKey
+    g_s.aiModel = aiModel
+    g_s.aiSystemPrompt = aiPrompt
+    g_s.aiAttachContext = aiCtx
+    g_s.aiAllowFileEdit = aiEdit
     apply_to_app(app)
     write()
 }

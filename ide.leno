@@ -67,6 +67,8 @@ func setup_bindings(IdeApp app) {
     app.win.addShortcut("Ctrl+1", func() { act.editor_goto_group(app, 0) })
     app.win.addShortcut("Ctrl+2", func() { act.editor_goto_group(app, 1) })
     app.win.addShortcut("Ctrl+Shift+Backslash", func() { act.toggle_split(app) })
+    // ★ 2026-12-19：AI 助手（活动栏 AI 图标同一入口）
+    app.win.addShortcut("Ctrl+Shift+I", func() { act.show_ai(app) })
 }
 
 main() {

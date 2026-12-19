@@ -1,0 +1,979 @@
+// app/ai.leno —— AI 助手面板（2026-12-19）
+//
+// 走 OpenAI 兼容的 /chat/completions（OpenAI / DeepSeek / 通义兼容模式等）。
+// 为什么要新模块而不是塞进 side_panel：
+//   · 请求要跑 worker 线程（WebNet 是同步阻塞的），主线程只收 Channel 消息刷 UI；
+//   · 业务动作（取当前文件/选区、插入回复、写日志）由 app_layout 注入回调，避免和 app_actions 成环；
+//   · 配置走 settings 的 "ai" 分组，和编辑器/窗口偏好一起落在 ~/.lenoide/settings.json。
+//
+// 第一版边界：非流式（等整段回复回来再显示）、单会话（重启不保留聊天记录）、
+// 不解析 markdown 富文本（纯文本多行 Edit + 自动换行）。
+import "SDL3" as SDL3
+use SDL3.(VBox, HBox, Edit, Button, Label, Scancode, ScrollView)
+import "app_ctx.leno" as ctx
+use ctx.IdeApp
+import "settings.leno" as settings
+import "../ui/theme.leno" as th
+import "WebNet" as web
+use web.HttpClient
+import "ai_tools.leno" as tools
+import jsons
+import threads
+import times
+
+// 消息用 Dict 存：{"role": "user"/"assistant", "text": "..."}
+// 不用 OpenAI 的 content 字段名：渲染/复制/插入都只关心纯文本，协议转换留在 worker 里。
+Array[Dict] g_history = []
+ScrollView? g_chatView = null
+VBox? g_chatBox = null
+IdeApp? g_app = null
+Edit? g_input = null
+Button? g_sendBtn = null
+Label? g_statusLbl = null
+Channel? g_ch = null
+bool g_busy = false
+string g_lastReply = ""
+float g_chatW = 0.0   // 上次用于排版的滚动区宽度；拖分隔条变化后要重绘气泡
+int g_scrollPending = 0  // 重绘后连滚几拍：ScrollView 内容高要下一帧才测出来
+float g_scrollTarget = 0.0  // 真实内容底部对应的 scrollY（不含安全余量）
+
+// 业务回调（app_layout 注入；本模块不 import editor / app_actions）
+var g_ctxProvider = func(IdeApp app): string { return "" }
+var g_insertCb = func(IdeApp app, string text) { }
+var g_logCb = func(IdeApp app, string msg) { }
+var g_rootProvider = func(IdeApp app): string { return "" }
+var g_fileCb = func(IdeApp app, string path) { }
+
+export func on_context(func(IdeApp): string cb) { g_ctxProvider = cb }
+export func on_insert(func(IdeApp, string): void cb) { g_insertCb = cb }
+export func on_log(func(IdeApp, string): void cb) { g_logCb = cb }
+export func on_root(func(IdeApp): string cb) { g_rootProvider = cb }
+export func on_file_changed(func(IdeApp, string): void cb) { g_fileCb = cb }
+
+// 主题切换会销毁旧窗口：清掉控件引用，聊天记录保留（新面板 build 时会重画）。
+export func reset_for_rebuild() {
+    g_chatView = null
+    g_chatBox = null
+    g_app = null
+    g_input = null
+    g_sendBtn = null
+    g_statusLbl = null
+    g_ch = null
+    g_busy = false
+    g_chatW = 0.0
+}
+
+func _set_status(IdeApp app, string msg) {
+    if g_statusLbl is Label => l {
+        l.set_text(msg)
+        l.set_tip(msg)
+    }
+    app.set_status(msg)
+}
+
+// 完整 URL：Base URL 既允许填 "https://api.openai.com/v1"，也允许直接填到 /chat/completions。
+func _endpoint(string base): string {
+    string b = base.trim()
+    while b.len() > 1 and b.ends_with("/") { b = b.slice(0, b.len() - 2) }
+    if b.to_lower().ends_with("/chat/completions") { return b }
+    return b + "/chat/completions"
+}
+
+// SSE 流式状态：写回调是闭包，必须捕获一个非空容器才能跨多次回调保留 pending。
+// 同时累积 content / reasoning / tool_calls（工具名与参数可能被拆成多帧）。
+struct _AiStreamState {
+    string pending = ""
+    bool sawDelta = false
+    string content = ""
+    string reasoning = ""
+    Array[Dict] toolCalls = []
+}
+
+func _accum_tool_call(Array[Dict] arr, Dict td) {
+    int idx = _int(td.get("index", arr.len()))
+    while arr.len() <= idx { arr.add({"id": "", "name": "", "args": ""}) }
+    Dict cur = arr[idx]
+    string id = _str(td.get("id", ""))
+    if id != "" { cur["id"] = id }
+    var fn = td.get("function", null)
+    if fn is Dict {
+        Dict fd = fn as Dict
+        string nm = _str(fd.get("name", ""))
+        if nm != "" { cur["name"] = nm }
+        string ar = _str(fd.get("arguments", ""))
+        if ar != "" { cur["args"] = _str(cur.get("args", "")) + ar }
+    }
+    arr[idx] = cur
+}
+
+// 解析一条 SSE 事件的 data 行，把增量推给主线程，并累积 tool_calls。
+func _handle_sse_frame(string frame, Channel ch, _AiStreamState st) {
+    string data = ""
+    for frame.lines() to ln {
+        if ln.len() >= 6 and ln.slice(0, 4) == "data:" {
+            data = ln.slice(5, ln.len() - 1).trim()
+        }
+    }
+    if data == "" or data == "[DONE]" { return }
+    var jv = null
+    try { jv = jsons.decode(data) } catch e { return }
+    if not (jv is Dict) { return }
+    var choices = (jv as Dict).get("choices", null)
+    if not (choices is Array) { return }
+    Array arr = choices as Array
+    if arr.len() == 0 { return }
+    var first = arr[0]
+    if first is Dict {
+        var delta = (first as Dict).get("delta", null)
+        if delta is Dict {
+            Dict dd = delta as Dict
+            string r = _str(dd.get("reasoning_content", ""))
+            if r == "" { r = _str(dd.get("reasoning", "")) }
+            string c = _str(dd.get("content", ""))
+            if r != "" {
+                st.reasoning = st.reasoning + r
+                ch.send(["delta", "reason", r])
+            }
+            if c != "" {
+                st.content = st.content + c
+                ch.send(["delta", "content", c])
+            }
+            var tcs = dd.get("tool_calls", null)
+            if tcs is Array {
+                Array ta = tcs as Array
+                for ta.len() to k {
+                    var v = ta[k]
+                    if v is Dict { _accum_tool_call(st.toolCalls, v as Dict) }
+                }
+            }
+        }
+    }
+}
+
+// 非流式兜底：解析 choices[0].message（含 tool_calls）。
+func _parse_fallback_message(Dict md, Channel ch, _AiStreamState st) {
+    string c = _str(md.get("content", ""))
+    string r = _str(md.get("reasoning_content", ""))
+    if r == "" { r = _str(md.get("reasoning", "")) }
+    if r != "" {
+        st.reasoning = st.reasoning + r
+        ch.send(["delta", "reason", r])
+    }
+    if c != "" {
+        st.content = st.content + c
+        ch.send(["delta", "content", c])
+    }
+    var tcs = md.get("tool_calls", null)
+    if tcs is Array {
+        Array ta = tcs as Array
+        for ta.len() to k {
+            var v = ta[k]
+            if v is Dict {
+                Dict td = v as Dict
+                Dict cur = {"id": _str(td.get("id", "")), "name": "", "args": ""}
+                var fn = td.get("function", null)
+                if fn is Dict {
+                    Dict fd = fn as Dict
+                    cur["name"] = _str(fd.get("name", ""))
+                    cur["args"] = _str(fd.get("arguments", ""))
+                }
+                st.toolCalls.add(cur)
+            }
+        }
+    }
+}
+
+// OpenAI tools 定义。编辑/写入工具只在允许 AI 改文件时下发。
+func _tool_defs(bool allowEdit): Array[Dict] {
+    Array[Dict] defs = [
+        {"type": "function", "function": {
+            "name": "read_file",
+            "description": "读取工程目录内文件；行号从 1 开始，可用 start/end 分段读取。",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}, "start": {"type": "integer"}, "end": {"type": "integer"}
+            }, "required": ["path"]}
+        }},
+        {"type": "function", "function": {
+            "name": "list_dir",
+            "description": "列出工程目录内某个目录的文件/子目录。",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+        }},
+        {"type": "function", "function": {
+            "name": "search_files",
+            "description": "在工程目录内按子串搜索文件内容，返回 路径:行号: 内容。",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string"}, "path": {"type": "string"}
+            }, "required": ["query"]}
+        }}
+    ]
+    if allowEdit {
+        defs.add({"type": "function", "function": {
+            "name": "edit_file",
+            "description": "修改工程内文件：把 old_string 替换成 new_string（默认只替换第一处；replace_all=true 替换全部）。修改前请先 read_file。",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}, "old_string": {"type": "string"},
+                "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}
+            }, "required": ["path", "old_string", "new_string"]}
+        }})
+        defs.add({"type": "function", "function": {
+            "name": "write_file",
+            "description": "覆盖写入/新建工程内文件（整个文件内容）。优先用 edit_file 做局部修改。",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}, "content": {"type": "string"}
+            }, "required": ["path", "content"]}
+        }})
+    }
+    return defs
+}
+
+// worker 线程：WebNet 是同步阻塞的，必须离开 UI 线程。
+// ★ 不用 c.postJson()/sessionPostJson()：web_net.leno:707 会把 Authorization 头整表换成
+//   只有 Content-Type 一张，OpenAI 兼容接口会 401。这里 addHeaders 一次给全 + c.post 发裸 body。
+func _ai_worker(string url, string apiKey, string model, string systemPrompt,
+                string context, string question, string root, bool allowEdit, Channel ch) {
+    try {
+        string sp = systemPrompt
+        if root != "" {
+            sp = sp + "\n\n你可以使用文件工具访问工程目录内的文件。工程根目录：" + root +
+                 "\n规则：修改前先用 read_file 查看原文；edit_file 的 old_string 必须与原文完全一致；" +
+                 "相对路径基于工程根；不要编造文件内容。"
+        }
+        Array[Dict] msgs = []
+        if sp.trim() != "" { msgs.add({"role": "system", "content": sp}) }
+        if context != "" { msgs.add({"role": "system", "content": context}) }
+        msgs.add({"role": "user", "content": question})
+
+        Array[Dict] tdefs = _tool_defs(allowEdit)
+        int round = 0
+        while round < 8 {
+            round = round + 1
+            string payload = jsons.encode({
+                "model": model,
+                "messages": msgs,
+                "stream": true,
+                "temperature": 0.2,
+                "tools": tdefs,
+                "tool_choice": "auto"
+            })
+
+            var c = web.createClient()
+            c.addHeaders(["Authorization: Bearer " + apiKey, "Content-Type: application/json",
+                          "Accept: text/event-stream"])
+            c.setTimeout(180000)     // 多轮工具调用时每轮都可能较慢
+
+            // WebNet.onData：libcurl 每收到一片字节就回调（worker 线程），只做拆帧 + ch.send。
+            var state = new _AiStreamState()
+            c.onData(func(string chunk) {
+                state.pending = state.pending + chunk
+                state.pending = state.pending.replace("\r\n", "\n")
+                while state.pending.find("\n\n") >= 0 {
+                    int p = state.pending.find("\n\n")
+                    string frame = if p > 0 then state.pending.slice(0, p - 1) else ""
+                    state.pending = state.pending.slice(p + 2, state.pending.len() - 1)
+                    if frame.trim() != "" {
+                        _handle_sse_frame(frame, ch, state)
+                        state.sawDelta = true
+                    }
+                }
+            })
+
+            var r = c.post(url, payload)
+            bool ok = r.ok()
+            int status = r.statusCode
+            string err = r.error
+            string body = r.body
+            c.close()
+
+            if not ok {
+                ch.send(["error", status, if err == "" then "HTTP " + _str(status) else err])
+                return
+            }
+            if state.pending.trim() != "" {
+                _handle_sse_frame(state.pending, ch, state)
+                state.sawDelta = true
+            }
+            if not state.sawDelta {
+                // 兜底：服务端不认 stream、返回整段 JSON。
+                var j = jsons.decode(body)
+                if not (j is Dict) { ch.send(["error", 0, "响应不是 JSON 对象"]); return }
+                var choices = (j as Dict).get("choices", null)
+                if not (choices is Array) {
+                    ch.send(["error", 0, "响应缺少 choices（" + body.slice(0, 200) + "）"]); return
+                }
+                Array arr = choices as Array
+                if arr.len() == 0 { ch.send(["error", 0, "响应 choices 为空"]); return }
+                var first = arr[0]
+                if first is Dict {
+                    var msg = (first as Dict).get("message", null)
+                    if msg is Dict { _parse_fallback_message(msg as Dict, ch, state) }
+                }
+            }
+
+            if state.toolCalls.len() == 0 {
+                if state.content == "" and state.reasoning == "" {
+                    ch.send(["error", 0, "响应没有 content 或 tool_calls"])
+                    return
+                }
+                ch.send(["done"])
+                return
+            }
+
+            // 把 assistant 的 tool_calls 加回对话，再逐个执行、追加 tool 结果，继续下一轮。
+            Array tcs = []
+            for state.toolCalls.len() to i {
+                Dict tc = state.toolCalls[i]
+                tcs.add({"id": _str(tc.get("id", "call_" + _str(i))), "type": "function",
+                         "function": {"name": _str(tc.get("name", "")),
+                                      "arguments": _str(tc.get("args", "{}"))}})
+            }
+            msgs.add({"role": "assistant", "content": state.content, "tool_calls": tcs})
+
+            for state.toolCalls.len() to i {
+                Dict tc = state.toolCalls[i]
+                string tname = _str(tc.get("name", ""))
+                string targs = _str(tc.get("args", "{}"))
+                bool isEdit = tname == "edit_file" or tname == "write_file"
+                var parsed = null
+                try { parsed = jsons.decode(targs) } catch e { parsed = {} }
+                Dict argsDict = if parsed is Dict then parsed as Dict else {}
+                ch.send(["action", tname, argsDict])
+                var res = tools.run(root, allowEdit, tname, argsDict)
+                ch.send(["action_done", tname, argsDict, res])
+                if isEdit and _bool(res.get("ok", false)) and _str(res.get("path", "")) != "" {
+                    ch.send(["file_changed", _str(res.get("path", ""))])
+                }
+                msgs.add({"role": "tool", "tool_call_id": _str(tc.get("id", "call_" + _str(i))),
+                          "content": _str(res.get("output", ""))})
+            }
+        }
+        ch.send(["error", 0, "工具调用轮数过多（>8），已停止"])
+    } catch e {
+        ch.send(["error", 0, e.message])
+    }
+}
+
+// 气泡宽度按滚动区**视口宽**（get_w）自适应，不是 get_content_w：
+// 后者首帧测到的是内容宽（会被气泡自己撑大），导致文字越界 ✗。
+// 用户没有头像可以宽一点；助手要留 26px 头像 + 6px 间距。
+func _bubble_width(string role): float {
+    float panelW = 220.0
+    if g_chatView is ScrollView => sv {
+        float w = sv.get_w()
+        if w > 120.0 { panelW = w }
+    }
+    float w = if role == "user" then panelW - 40.0 else panelW - 76.0
+    if w < 120.0 { w = 120.0 }
+    return w
+}
+
+// 去掉常见 markdown 标记，气泡里直接显示干净文本（不渲染富文本）。
+func _clean_md(string s): string {
+    string t = s.replace("**", "").replace("`", "")
+    t = t.replace("### ", "").replace("## ", "").replace("# ", "")
+    return t
+}
+
+// 显示宽度估算：中文/全角按 2 单位，ASCII 按 1 单位。
+// ★ 原来一律用 bytes/2，英文推理会被当成中文的两倍宽，思考框空一大截 ✗。
+func _text_units(string s): int {
+    int u = 0
+    for s to c {
+        if c.len() >= 3 { u = u + 2 } else { u = u + 1 }
+    }
+    return u
+}
+
+// ★ 2026-12-19 最终修：不再用字数估行（中英文/标点/换行总会算错，按钮压字 ✗）。
+// 框架 Label 早就有 measure_h() + wrap_w：按真实字体和真实折行算内容高，直接拿来用。
+func _text_h(string text, float w, float fontSize): float {
+    float inner = w - 16.0
+    if inner < 40.0 { inner = 40.0 }
+    var probe = SDL3.createLabel({
+        text: text, font_size: fontSize, wrap: true, wrap_w: inner
+    })
+    // measure_h 用字体 "Ag" 的行高，实际绘制行距更紧 ⇒ 会高估一大截、气泡里空一块 ✗。
+    // get_lines() 是真实折行数，乘固定行高（字号 × 1.5）更贴实际渲染。
+    int lines = probe.get_lines()
+    if lines > 0 { return _float(lines) * fontSize * 1.3 }
+    // 字体还没加载时的兜底（极少数首帧）；按显示单位粗估，不至于压字。
+    int per = _int(inner / 5.5)
+    if per < 14 { per = 14 }
+    int lines2 = 0
+    for text.lines() to ln {
+        int n = _text_units(ln) / per + 1
+        if n < 1 { n = 1 }
+        lines2 = lines2 + n
+    }
+    if lines2 < 1 { lines2 = 1 }
+    return _float(lines2) * (fontSize * 1.3)
+}
+
+// 气泡高 = 文字内容高 + 上下 padding（各 7px）。
+func _bubble_h(string text, float w, float fontSize): float {
+    return _text_h(text, w, fontSize) + 14.0
+}
+
+// 深度思考区高度：标题 22 + 展开后的限高滚动区（最高 130）。
+// 参考图：思考很长时只在框内滚动，不把整条回复顶到屏幕外。
+func _reason_h(string reasoning, bool expanded, float w): float {
+    if reasoning.trim() == "" { return 0.0 }
+    if not expanded { return 30.0 }
+    float textH = _text_h(_clean_md(reasoning), w - 22.0, 11.0)
+    float vh = if textH > 130.0 then 130.0 else textH
+    return 8.0 + 22.0 + 4.0 + vh
+}
+
+// 用户消息：右对齐气泡（参考 CodeBuddy 的聊天样式）。
+// ★ rowH 必须显式给 row/bubble 并作为 basis 加到 VBox：否则 VBox 按默认 150 排，
+//   后面的消息会叠到上一条气泡上（2026-12-19 实测多条消息重叠 ✗）。
+func _user_row(string text, float rowH): HBox {
+    float w = _bubble_width("user")
+    var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4, h: rowH})
+    var bubble = SDL3.createVBox({
+        w: w, h: rowH, pad_x: 8, pad_y: 7, spacing: 0,
+        bg_color: th.ACCENT_SOFT, bg_radius: 10
+    })
+    // ★ Label 的 `w` 不生效（框架明确提示：尺寸由父容器决定），
+    //   用 HBox 的 basis 约束换行宽度，气泡才不会把整列撑宽。
+    var lr = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0, h: rowH - 14.0})
+    lr.add(SDL3.createLabel({
+        text: text, font_size: 12.0, text_color: th.TEXT, wrap: true
+    }), {basis: w - 16, shrink: 0, align: 3})
+    bubble.add(lr, {basis: rowH - 14.0, shrink: 0, align: 3})
+    row.add(SDL3.createLabel({text: "", font_size: 1.0}), {grow: 1, shrink: 1, align: 3})
+    row.add(bubble, {basis: w, shrink: 0, align: 1})
+    return row
+}
+
+// 可折叠的「深度思考」区：参考图样式 —— 标题行 + 限高滚动区 + 左侧竖线。
+func _reasoning_box(int idx, string reasoning, bool expanded, float w): VBox? {
+    if reasoning.trim() == "" { return null }
+    string t = _clean_md(reasoning)
+    float boxH = _reason_h(reasoning, expanded, w)
+    var box = SDL3.createVBox({
+        w: w, h: boxH, pad_x: 6, pad_y: 4, spacing: 4,
+        bg_color: th.BG_PANEL2, bg_radius: 8
+    })
+    var btn = SDL3.createButton({
+        text: if expanded then "深度思考  ▾" else "深度思考  ▸",
+        w: 108, h: 22, font_size: 10.5,
+        bg_color: th.BG_PANEL2, text_color: th.MUTED,
+        border: false, radius: 3, tip: "展开 / 收起模型推理过程"
+    })
+    btn.on_click(func() {
+        if idx >= 0 and idx < g_history.len() {
+            g_history[idx]["showReason"] = not expanded
+            _render()
+        }
+    })
+    box.add(btn, {basis: 22, shrink: 0, align: 0})
+    if expanded {
+        float textH = _text_h(t, w - 22.0, 11.0)
+        float vh = if textH > 130.0 then 130.0 else textH
+        var rv = SDL3.createScrollView({
+            h: vh, fit_w: true, bar_w: 6, bg_color: th.BG_PANEL2, border: false
+        })
+        var contentVb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+        var inner = SDL3.createHBox({pad_x: 6, pad_y: 2, spacing: 6, h: textH + 4.0})
+        var bar = SDL3.createVBox({w: 2, h: textH, bg_color: th.LINE})
+        inner.add(bar, {basis: 2, shrink: 0, align: 3})
+        inner.add(SDL3.createLabel({
+            text: t, font_size: 11.0, text_color: th.MUTED, wrap: true
+        }), {basis: w - 38.0, shrink: 0, align: 0})
+        contentVb.add(inner, {basis: textH + 4.0, shrink: 0, align: 0})
+        rv.set_content(contentVb)
+        float rcw = w - 12.0
+        if rcw < 60.0 { rcw = 60.0 }
+        rv.set_content_size(rcw, textH + 8.0)
+        box.add(rv, {basis: vh, shrink: 0, align: 0})
+    }
+    return box
+}
+
+// 动作行（VS Code 风格）：读取/搜索/编辑/写入，编辑带 +新增/-删除。
+func _actions_of(Dict m): Array[Dict] {
+    var av = m.get("actions", null)
+    if av is Array { return av as Array }
+    return []
+}
+
+func _actions_h(Array[Dict] acts): float {
+    int n = acts.len()
+    if n == 0 { return 0.0 }
+    return _float(n) * 22.0 + _float(n - 1) * 2.0
+}
+
+func _fmt_dur(float d): string {
+    if d < 0.0 { return "" }
+    int s = _int(d)
+    if s < 1 { return "<1s" }
+    return _str(s) + "s"
+}
+
+func _actions_view(Array[Dict] acts, float w): VBox? {
+    if acts.len() == 0 { return null }
+    float ah = _actions_h(acts)
+    var vb = SDL3.createVBox({h: ah, pad_x: 0, pad_y: 0, spacing: 2})
+    for acts.len() to i {
+        Dict a = acts[i]
+        bool ok = _bool(a.get("ok", true))
+        string icon = if not ok then "✗" else "✓"
+        string line = icon + " " + _str(a.get("title", "完成")) + "  " + _str(a.get("detail", ""))
+        int add = _int(a.get("added", 0))
+        int rem = _int(a.get("removed", 0))
+        if add > 0 or rem > 0 { line = line + "  +" + _str(add) + " -" + _str(rem) }
+        vb.add(SDL3.createLabel({text: line, font_size: 11.0,
+                                  text_color: if not ok then th.RED else th.MUTED,
+                                  max_w: w - 6.0}),
+               {basis: 22, shrink: 0, align: 0})
+    }
+    return vb
+}
+
+func _ai_row_h(Dict m, float aw, bool expanded): float {
+    float w = aw - 16.0
+    string reasoning = _str(m.get("reasoning", ""))
+    string text = _clean_md(_str(m.get("text", "")))
+    float reasonH = _reason_h(reasoning, expanded, w)
+    float actH = _actions_h(_actions_of(m))
+    float textH = if text != "" then _text_h(text, w + 16.0, 12.5) + 4.0 else 0.0
+    float h = 18.0 + 20.0        // 状态行 + 复制/插入行
+    int n = 2
+    if reasonH > 0.0 { h = h + reasonH; n = n + 1 }
+    if actH > 0.0 { h = h + actH; n = n + 1 }
+    if textH > 0.0 { h = h + textH; n = n + 1 }
+    return h + _float(n - 1) * 4.0
+}
+
+// 助手消息（VS Code 风格）：状态行 + 深度思考 + 动作行 + 正式文本，不再用大气泡。
+func _ai_row(int idx, Dict m, float rowH): HBox {
+    float w = _bubble_width("assistant")
+    string reasoning = _str(m.get("reasoning", ""))
+    bool expanded = _bool(m.get("showReason", true))
+    string text = _clean_md(_str(m.get("text", "")))
+    float reasonH = _reason_h(reasoning, expanded, w - 16.0)
+    Array[Dict] actions = _actions_of(m)
+    float actH = _actions_h(actions)
+    float textH = if text != "" then _text_h(text, w + 16.0, 12.5) + 4.0 else 0.0
+    float dur = _float(m.get("duration", -1.0))
+
+    var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6, h: rowH})
+    var avatar = SDL3.createVBox({w: 20, h: 20, pad_x: 0, pad_y: 0,
+                                  bg_color: th.ACCENT_SOLID, bg_radius: 10})
+    avatar.add(SDL3.createLabel({text: "AI", font_size: 8.0, text_color: #FFFFFFFF}),
+               {grow: 1, shrink: 1, align: 1})
+    var col = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 4, h: rowH})
+
+    string statusText = if dur < 0.0 then "正在处理…" else "✓ 已完成 " + _fmt_dur(dur)
+    col.add(SDL3.createLabel({text: statusText, font_size: 10.5,
+                              text_color: if dur < 0.0 then th.ACCENT else th.DIM}),
+            {basis: 18, shrink: 0, align: 0})
+
+    var rbox = _reasoning_box(idx, reasoning, expanded, w - 16.0)
+    if rbox is VBox => rb { col.add(rb, {basis: reasonH, shrink: 0, align: 0}) }
+
+    var av = _actions_view(actions, w - 16.0)
+    if av is VBox => avb { col.add(avb, {basis: actH, shrink: 0, align: 0}) }
+
+    if text != "" {
+        var lr = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0, h: textH})
+        lr.add(SDL3.createLabel({text: text, font_size: 12.5, text_color: th.TEXT, wrap: true}),
+               {basis: w, shrink: 0, align: 0})
+        col.add(lr, {basis: textH, shrink: 0, align: 0})
+    }
+
+    var acts = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4, h: 20})
+    var bCopy = SDL3.createButton({text: "复制", w: 42, h: 20, font_size: 10.5,
+                                   bg_color: th.BG_PANEL, text_color: th.DIM,
+                                   border: false, radius: 3, tip: "复制这条回复"})
+    var bInsert = SDL3.createButton({text: "插入", w: 42, h: 20, font_size: 10.5,
+                                     bg_color: th.BG_PANEL, text_color: th.DIM,
+                                     border: false, radius: 3, tip: "把这条回复插入编辑器"})
+    bCopy.on_click(func() {
+        SDL3.setClipboardText(text)
+        if g_app is IdeApp => a { _set_status(a, "已复制这条回复") }
+    })
+    bInsert.on_click(func() {
+        if g_app is IdeApp => a {
+            g_insertCb(a, text)
+            _set_status(a, "已把这条回复插入编辑器")
+        }
+    })
+    acts.add(bCopy, {basis: 42, shrink: 0, align: 3})
+    acts.add(bInsert, {basis: 42, shrink: 0, align: 3})
+    col.add(acts, {basis: 20, shrink: 0, align: 0})
+
+    row.add(avatar, {basis: 20, shrink: 0, align: 0})
+    row.add(col, {grow: 1, shrink: 1, align: 3})
+    return row
+}
+
+func _render() {
+    float totalH = 12.0
+    if g_chatBox is VBox => box {
+        box.clear()
+        if g_history.len() == 0 {
+            var empty = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0})
+            empty.add(SDL3.createLabel({text: "", font_size: 1.0}), {grow: 1, shrink: 1, align: 3})
+            empty.add(SDL3.createLabel({text: "问我点什么…（Ctrl+Enter 发送）",
+                                        font_size: 11.5, text_color: th.DIM}),
+                      {grow: 0, shrink: 0, align: 1})
+            empty.add(SDL3.createLabel({text: "", font_size: 1.0}), {grow: 1, shrink: 1, align: 3})
+            box.add(empty, {grow: 1, shrink: 1, align: 3})
+        } else {
+            for g_history.len() to i {
+                Dict m = g_history[i]
+                string role = _str(m.get("role", ""))
+                string text = _str(m.get("text", ""))
+                if role == "user" {
+                    float rowH = _bubble_h(text, _bubble_width("user"), 12.0)
+                    box.add(_user_row(text, rowH), {basis: rowH, shrink: 0, align: 3})
+                    totalH = totalH + rowH + 8.0
+                } else {
+                    bool expanded = _bool(m.get("showReason", true))
+                    float aw = _bubble_width("assistant")
+                    float rowH = _ai_row_h(m, aw, expanded)
+                    box.add(_ai_row(i, m, rowH), {basis: rowH, shrink: 0, align: 3})
+                    totalH = totalH + rowH + 8.0
+                }
+            }
+        }
+    }
+    // ★ ScrollView 自动测高在长气泡上跟不上 ⇒ 直接把算好的内容高告诉它，
+    //   否则最后几行被底部输入区盖住（实测）✗。
+    if g_chatView is ScrollView => sv {
+        float cw = sv.get_content_w()
+        if cw < 50.0 { cw = sv.get_w() - 8.0 }
+        if cw < 50.0 { cw = 200.0 }
+        // 自动测高实测只算出 196（布局自然高没跟着 wrap Label 走）⇒ 必须手动给。
+        // 再留 60px 安全余量：折行数已精确，只补行高/边距的微小偏差。
+        sv.set_content_size(cw, totalH + 60.0)
+        g_scrollTarget = totalH - sv.get_h()
+        if g_scrollTarget < 0.0 { g_scrollTarget = 0.0 }
+        sv.set_scroll(0, g_scrollTarget)
+        g_scrollPending = 10
+    }
+}
+
+func _push(string role, string text) {
+    g_history.add({"role": role, "text": text})
+    while g_history.len() > 40 { g_history.remove(0) }
+    _render()
+}
+
+// 助手回复要额外带思考文本 + 展开状态（折叠区点击后原地重绘）。
+func _push_assistant(string text, string reasoning) {
+    // 默认展开：用户明确说"看不到思考"，先让他一眼看到；可点标题收起。
+    g_history.add({"role": "assistant", "text": text, "reasoning": reasoning,
+                   "showReason": true, "actions": [], "startMs": times.ms(), "duration": -1})
+    while g_history.len() > 40 { g_history.remove(0) }
+    _render()
+}
+
+func _set_busy(IdeApp app, bool busy) {
+    g_busy = busy
+    if g_sendBtn is Button => b { b.set_enabled(not busy) }
+    if busy { _set_status(app, "AI 正在思考…（Ctrl+Enter 发送，请求期间不能重复发送）") }
+}
+
+func _send(IdeApp app) {
+    if g_busy { return }
+    if g_input is Edit => inp {
+        string question = inp.get_text().trim()
+        if question == "" {
+            _set_status(app, "先输入问题（Ctrl+Enter 发送）")
+            return
+        }
+
+        var cfg = settings.get()
+        string base = cfg.aiBaseUrl.trim()
+        string key = cfg.aiApiKey.trim()
+        string model = cfg.aiModel.trim()
+        if base == "" or key == "" or model == "" {
+            _set_status(app, "请先在 文件 → 选项 → AI 助手 配置 Base URL / API Key / 模型")
+            return
+        }
+        string url = _endpoint(base)
+        if url == "" {
+            _set_status(app, "AI Base URL 无效")
+            return
+        }
+
+        string context = ""
+        if cfg.aiAttachContext { context = g_ctxProvider(app) }
+
+        inp.set_text("")
+        _push("user", question)
+        // 先放一条空的助手消息，后面 delta 直接往它身上追加 ⇒ 视觉上就是"边生成边出字"。
+        _push_assistant("", "")
+        _set_busy(app, true)
+
+        // SSE 每帧都可能发一条 delta ⇒ channel 要够大（参考 side_panel 全工程索引的 640）。
+        var ch = threads.channel(640)
+        g_ch = ch
+        string root = g_rootProvider(app)
+        threads.start(_ai_worker, url, key, model, cfg.aiSystemPrompt, context, question,
+                      root, cfg.aiAllowFileEdit, ch)
+    }
+}
+
+// 当前最后一条助手消息（流式 delta 都追加到它身上）。
+func _last_assistant_index(): int {
+    int last = -1
+    for g_history.len() to i {
+        if _str(g_history[i].get("role", "")) == "assistant" { last = i }
+    }
+    return last
+}
+
+// 40ms 定时器：worker 只发一条消息，主线程在这里落 UI（Edit/Label 不能在 worker 线程碰）。
+// ★ 2026-12-19 改流式：一拍最多取 200 条 delta，合并成一次重绘，避免每帧重建整列表。
+func _poll(IdeApp app) {
+    // 拖动分隔条改变右栏宽度后，气泡跟着重排（用 get_w，不用 get_content_w）。
+    if g_chatView is ScrollView => sv {
+        float w = sv.get_w()
+        if w > 100.0 and (w - g_chatW > 2.0 or g_chatW - w > 2.0) {
+            g_chatW = w
+            _render()
+        }
+    }
+    // 重绘后的连续滚动兜底：内容高测出来之前 set_scroll 会被钳到旧值。
+    if g_scrollPending > 0 {
+        if g_chatView is ScrollView => sv2 { sv2.set_scroll(0, g_scrollTarget) }
+        g_scrollPending = g_scrollPending - 1
+    }
+    if not g_busy { return }
+    var chv = g_ch
+    if not (chv is Channel) {
+        _set_busy(app, false)
+        return
+    }
+    Channel ch = chv as Channel
+    int guard = 0
+    bool changed = false
+    bool finished = false
+    bool failed = false
+    string finalMsg = ""
+    while guard < 200 {
+        var mv = ch.try_receive()
+        if mv == null { break }
+        guard = guard + 1
+        if not (mv is Array) { continue }
+        Array a = mv as Array
+        if a.len() == 0 { continue }
+        string tag = _str(a[0])
+
+        if tag == "delta" {
+            string kind = if a.len() >= 2 then _str(a[1]) else ""
+            string add = if a.len() >= 3 then _str(a[2]) else ""
+            int idx = _last_assistant_index()
+            if idx >= 0 and add != "" {
+                Dict m = g_history[idx]
+                if kind == "reason" {
+                    m["reasoning"] = _str(m.get("reasoning", "")) + add
+                } else {
+                    m["text"] = _str(m.get("text", "")) + add
+                    g_lastReply = _str(m.get("text", ""))
+                }
+                g_history[idx] = m
+                changed = true
+            }
+            continue
+        }
+        if tag == "file_changed" {
+            string fp = if a.len() >= 2 then _str(a[1]) else ""
+            if fp != "" { g_fileCb(app, fp) }
+            continue
+        }
+        if tag == "action" or tag == "action_done" {
+            string tname = if a.len() >= 2 then _str(a[1]) else "tool"
+            Dict args = if a.len() >= 3 and a[2] is Dict then a[2] as Dict else {}
+            string apath = _str(args.get("path", ""))
+            int idx = _last_assistant_index()
+            if idx >= 0 {
+                Dict m = g_history[idx]
+                var av = m.get("actions", null)
+                Array acts = if av is Array then av as Array else []
+                if tag == "action" {
+                    acts.add({"name": tname, "title": "准备", "detail": apath,
+                              "status": "running", "added": 0, "removed": 0, "ok": true})
+                } else {
+                    Dict res = if a.len() >= 4 and a[3] is Dict then a[3] as Dict else {}
+                    int ai = acts.len() - 1
+                    if ai >= 0 {
+                        Dict cur = acts[ai]
+                        cur["title"] = _str(res.get("title", "完成"))
+                        cur["detail"] = _str(res.get("detail", apath))
+                        cur["added"] = _int(res.get("added", 0))
+                        cur["removed"] = _int(res.get("removed", 0))
+                        cur["ok"] = _bool(res.get("ok", true))
+                        cur["status"] = "done"
+                        acts[ai] = cur
+                    }
+                }
+                m["actions"] = acts
+                g_history[idx] = m
+                changed = true
+            }
+            continue
+        }
+        if tag == "ok" {
+            string reply = if a.len() >= 2 then _str(a[1]) else ""
+            string reasoning = if a.len() >= 3 then _str(a[2]) else ""
+            int idx = _last_assistant_index()
+            if idx >= 0 {
+                Dict m = g_history[idx]
+                m["text"] = reply
+                m["reasoning"] = reasoning
+                g_history[idx] = m
+            } else {
+                _push_assistant(reply, reasoning)
+            }
+            g_lastReply = reply
+            changed = true
+            finished = true
+            finalMsg = "AI 回复完成（可点「深度思考」看推理）"
+            break
+        }
+        if tag == "done" {
+            finished = true
+            finalMsg = "AI 回复完成（流式）"
+            break
+        }
+        if tag == "error" {
+            string err = if a.len() >= 3 then _str(a[2]) else "未知错误"
+            int idx = _last_assistant_index()
+            if idx >= 0 {
+                Dict m = g_history[idx]
+                m["text"] = _str(m.get("text", "")) + "\n[请求失败] " + err
+                g_history[idx] = m
+            } else {
+                _push_assistant("[请求失败] " + err, "")
+            }
+            g_logCb(app, "AI 请求失败：" + err)
+            changed = true
+            finished = true
+            failed = true
+            finalMsg = "AI 请求失败：" + err
+            break
+        }
+    }
+    if finished {
+        int di = _last_assistant_index()
+        if di >= 0 {
+            Dict m = g_history[di]
+            float startMs = _float(m.get("startMs", times.ms()))
+            m["duration"] = (times.ms() - startMs) / 1000.0
+            g_history[di] = m
+            changed = true
+        }
+        _set_busy(app, false)
+        g_ch = null
+        if failed { g_lastReply = "" }
+        _set_status(app, finalMsg)
+    }
+    if changed { _render() }
+}
+
+func _copy_last(IdeApp app) {
+    if g_lastReply == "" {
+        _set_status(app, "还没有助手回复可复制")
+        return
+    }
+    SDL3.setClipboardText(g_lastReply)
+    _set_status(app, "已复制助手回复到剪贴板")
+}
+
+func _insert_last(IdeApp app) {
+    if g_lastReply == "" {
+        _set_status(app, "还没有助手回复可插入")
+        return
+    }
+    g_insertCb(app, g_lastReply)
+    _set_status(app, "已把助手回复插入编辑器（光标处）")
+}
+
+func _clear_chat(IdeApp app) {
+    g_history = []
+    g_lastReply = ""
+    _render()
+    _set_status(app, "对话已清空")
+}
+
+export func build_panel(IdeApp app): VBox {
+    g_app = app
+    var page = SDL3.createVBox({pad_x: 10, pad_y: 8, spacing: 6})
+
+    var head = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4})
+    // 右栏可能只有 220px 宽：标题只留 "AI"，按钮压到 48px，否则会互相截断。
+    head.add(SDL3.createLabel({text: "AI", font_size: th.FS_TITLE,
+                                text_color: th.TEXT}), {grow: 1, shrink: 1, align: 3})
+    var btnInsert = SDL3.createButton({text: "插入", w: 48, h: 28, font_size: 11.5,
+                                       bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                       border_color: th.LINE, radius: 4, tip: "把最后一条助手回复插入当前编辑器"})
+    var btnCopy = SDL3.createButton({text: "复制", w: 48, h: 28, font_size: 11.5,
+                                     bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                     border_color: th.LINE, radius: 4, tip: "复制最后一条助手回复"})
+    var btnClear = SDL3.createButton({text: "清空", w: 48, h: 28, font_size: 11.5,
+                                      bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                      border_color: th.LINE, radius: 4, tip: "清空当前对话"})
+    head.add(btnInsert, {basis: 48, shrink: 0, align: 3})
+    head.add(btnCopy, {basis: 48, shrink: 0, align: 3})
+    head.add(btnClear, {basis: 48, shrink: 0, align: 3})
+    page.add(head, {basis: 30, shrink: 0, align: 3})
+
+    // 气泡消息列表：ScrollView + VBox，用户右、助手左；VBox 自带 bg_radius 画圆角气泡。
+    var chatView = SDL3.createScrollView({
+        fit_w: true, bar_w: 8, bg_color: th.BG_PANEL, border: false
+    })
+    var chatBox = SDL3.createVBox({pad_x: 4, pad_y: 6, spacing: 8})
+    chatView.set_content(chatBox)
+    g_chatView = chatView
+    g_chatBox = chatBox
+    g_chatW = chatView.get_w()   // 首帧可能是 0，_poll 里检测到真实宽度会再排一次
+    page.add(chatView, {grow: 1, shrink: 1, align: 3})
+
+    var input = SDL3.createEdit({
+        multiline: true, font_size: 12.5, bg_color: th.BG_INPUT,
+        text_color: th.TEXT, border: true, border_color: th.LINE,
+        radius: 4, wordWrap: true,
+        placeholder: "向 AI 提问…（Ctrl+Enter 发送，Enter 换行）"
+    })
+    g_input = input
+    // Ctrl+Enter 发送；Enter 保留换行（多行输入框的默认行为）。
+    input.on_key(func(int sc, int mod): bool {
+        bool ctrl = (mod & 64) != 0 or (mod & 128) != 0
+        if ctrl and sc == Scancode.RETURN { _send(app); return true }
+        return false
+    })
+    var sendBtn = SDL3.createButton({text: "发送", w: 58, h: 34, font_size: 13,
+                                     bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                     border: false, radius: 4, tip: "发送（Ctrl+Enter）"})
+    g_sendBtn = sendBtn
+    sendBtn.on_click(func() { _send(app) })
+    var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6})
+    row.add(input, {grow: 1, shrink: 1, align: 3})
+    row.add(sendBtn, {basis: 58, shrink: 0, align: 2})
+    page.add(row, {basis: 92, shrink: 0, align: 3})
+
+    var cfg0 = settings.get()
+    string lowBase = cfg0.aiBaseUrl.to_lower()
+    string modelTag = if lowBase.find("127.0.0.1") >= 0 or lowBase.find("localhost") >= 0
+                      then "本地 · " + cfg0.aiModel
+                      else "就绪 · " + (if cfg0.aiModel == "" then "OpenAI 兼容接口" else cfg0.aiModel)
+    var statusLbl = SDL3.createLabel({text: modelTag,
+                                      font_size: 11.0, text_color: th.DIM, wrap: true})
+    g_statusLbl = statusLbl
+    page.add(statusLbl, {basis: 20, shrink: 0, align: 0})
+    page.add(SDL3.createLabel({text: "Ctrl+Enter 发送 · 选项里配置接口",
+                               font_size: 10.5, text_color: th.DIM}),
+             {basis: 18, shrink: 0, align: 0})
+
+    btnInsert.on_click(func() { _insert_last(app) })
+    btnCopy.on_click(func() { _copy_last(app) })
+    btnClear.on_click(func() { _clear_chat(app) })
+
+    app.win.addTimer(40, func() { _poll(app) })
+    _render()
+    return page
+}

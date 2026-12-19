@@ -1,12 +1,13 @@
-// app/options.leno —— 「文件 → 选项」浮层（Tab：编辑器 / 环境 PATH）
+// app/options.leno —— 「文件 → 选项」浮层（Tab：编辑器 / 环境 PATH / AI 助手）
 //
 // 编辑器页：能即时生效的开关，保存后应用到已打开编辑器 + 回写菜单勾选 + settings.save 落盘。
 // 环境页（★ 2026-12-18）：把 IDE 旁的 leno/ 加入 PATH；写入前由 env_path.detect() 按系统探测
 //   （Windows 用户/系统 PATH、Linux Shell 配置），页面上明确显示检测到的目标环境再提供添加。
 import "SDL3" as SDL3
-use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Toggle, TabControl)
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Toggle, TabControl, Edit)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
+import "settings.leno" as settings
 import "env_path.leno" as envpath
 import "../ui/theme.leno" as th
 
@@ -23,6 +24,14 @@ export struct OptionsDialog {
     Label envConfig
     Label envStatus
     Button btnPath
+    Edit edBase
+    Edit edKey
+    Edit edModel
+    Edit edPrompt
+    Toggle tgCtx
+    Toggle tgAiEdit
+    Button btnLocal
+    Button btnOpenAI
     func():void onApplied = null
 }
 
@@ -36,6 +45,18 @@ func opt_row(VBox vb, string caption, Toggle tg) {
           {grow: 1, shrink: 1, align: 0})
     h.add(tg, {basis: 52, shrink: 0, align: 2})
     vb.add(h, {basis: 32, shrink: 0, align: 3})
+}
+
+// AI 页：标签在左、输入框在右（不是上下堆叠）。
+// ★ 2026-12-19 修：原来上下堆叠 + Edit 用 align:0，导致 460px 宽的浮层里
+//   输入框只有默认 160px、右边一大块空白，还把底部开关/提示挤出可视区 ✗。
+//   现在标签固定 128px，Edit 用 grow:1 吃掉剩余宽度，整页高度也压下来了。
+func ai_row(VBox vb, string caption, Edit ed, float h) {
+    var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
+    row.add(SDL3.createLabel({text: caption, font_size: 11.5, text_color: th.MUTED}),
+            {basis: 128, shrink: 0, align: 3})
+    row.add(ed, {grow: 1, shrink: 1, align: 3})
+    vb.add(row, {basis: h, shrink: 0, align: 3})
 }
 
 func refresh_path_page(OptionsDialog od) {
@@ -66,6 +87,10 @@ func apply_options(IdeApp app, OptionsDialog od) {
         ed.set_current_line(app.curLine)
         ed.set_color_swatches(app.colorSwatches)
     }
+    // AI 配置立即落盘（set_ai 内部 write）；onApplied 再 save 一次布局/窗口，不冲突。
+    settings.set_ai(od.edBase.get_text(), od.edKey.get_text(), od.edModel.get_text(),
+                    od.edPrompt.get_text(), od.tgCtx.is_on())
+    settings.set_ai_file_edit(od.tgAiEdit.is_on())
     if od.onApplied != null { od.onApplied() }
     od.dlg.hide()
 }
@@ -73,15 +98,15 @@ func apply_options(IdeApp app, OptionsDialog od) {
 export func show_options(IdeApp app, func():void onApplied) {
     if g_opt == null {
         var d = SDL3.createOverlayDialog({
-            w: 460, h: 450, title: "选项",
+            w: 460, h: 452, title: "选项",
             bg_color: th.BG_PANEL, border_color: th.LINE,
             text_color: th.TEXT, title_size: 15.0,
             close_hover_color: th.RED
         })
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 460, h: 410,
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 460, h: 402,
                                   pad_x: 20, pad_y: 10, spacing: 4})
         var tabs = SDL3.createTabControl({
-            tabs: ["编辑器 / 视图", "环境 / PATH"], active: 0,
+            tabs: ["编辑器 / 视图", "环境 / PATH", "AI 助手"], active: 0,
             font_size: 12.5, tab_h: 28,
             bg_color: th.BG_INPUT, bar_color: th.BG_PANEL,
             tab_color: th.BG_PANEL, active_color: th.BG_INPUT,
@@ -127,6 +152,67 @@ export func show_options(IdeApp app, func():void onApplied) {
         }), {basis: 44, shrink: 0, align: 0})
         tabs.setPageLayout(1, page2)
 
+        // ==================== Tab 2：AI 助手 ====================
+        // ★ 2026-12-19：OpenAI 兼容 /chat/completions；Base URL 允许填到 /v1，
+        //   也允许直接填完整 endpoint。API Key 用 password 显示，但仍可正常编辑/粘贴。
+        var page3 = SDL3.createVBox({pad_x: 4, pad_y: 4, spacing: 4})
+        page3.add(SDL3.createLabel({
+            text: "OpenAI 兼容接口 · 密钥明文存本机，勿共享 settings.json",
+            font_size: 11.5, text_color: th.MUTED
+        }), {basis: 24, shrink: 0, align: 0})
+        // 本地模型快捷预设：参考本机 Ollama 兼容端点的配置（127.0.0.1:8080）。
+        // 只改输入框，不直接写盘 —— 用户仍可改完点「应用」一次性保存。
+        var btnLocal = SDL3.createButton({text: "本地模型", w: 84, h: 26, font_size: 11.5,
+                                          bg_color: th.ACCENT_SOFT, text_color: th.TEXT,
+                                          border: false, radius: 4, tip: "填入 127.0.0.1:8080 的本地模型配置"})
+        var btnOpenAI = SDL3.createButton({text: "OpenAI", w: 72, h: 26, font_size: 11.5,
+                                           bg_color: th.BG_PANEL2, text_color: th.TEXT,
+                                           border_color: th.LINE, radius: 4, tip: "恢复 OpenAI 默认配置"})
+        var provRow = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 8})
+        provRow.add(SDL3.createLabel({text: "供应商", font_size: 11.5, text_color: th.MUTED}),
+                    {basis: 128, shrink: 0, align: 3})
+        provRow.add(btnLocal, {basis: 84, shrink: 0, align: 3})
+        provRow.add(btnOpenAI, {basis: 72, shrink: 0, align: 3})
+        provRow.add(SDL3.createLabel({text: "", font_size: 1.0}), {grow: 1, shrink: 1, align: 3})
+        page3.add(provRow, {basis: 28, shrink: 0, align: 3})
+        var edBase = SDL3.createEdit({h: 34, font_size: 13.0, bg_color: th.BG_INPUT,
+                                      text_color: th.TEXT, border: true,
+                                      border_color: th.LINE, radius: 4,
+                                      tip: "例：https://api.openai.com/v1；也支持填完整 /chat/completions"})
+        var edKey = SDL3.createEdit({h: 34, font_size: 13.0, bg_color: th.BG_INPUT,
+                                     text_color: th.TEXT, border: true,
+                                     border_color: th.LINE, radius: 4, password: true,
+                                     tip: "星号显示；明文保存在本机 settings.json"})
+        var edModel = SDL3.createEdit({h: 34, font_size: 13.0, bg_color: th.BG_INPUT,
+                                       text_color: th.TEXT, border: true,
+                                       border_color: th.LINE, radius: 4,
+                                       tip: "例：gpt-4o-mini / deepseek-chat"})
+        var edPrompt = SDL3.createEdit({multiline: true, h: 72, font_size: 12.5,
+                                        bg_color: th.BG_INPUT, text_color: th.TEXT,
+                                        border: true, border_color: th.LINE,
+                                        radius: 4, wordWrap: true})
+        var tgCtx = SDL3.createToggle({w: 46, h: 24, text: ""})
+        var tgAiEdit = SDL3.createToggle({w: 46, h: 24, text: ""})
+        ai_row(page3, "Base URL", edBase, 34)
+        ai_row(page3, "API Key", edKey, 34)
+        ai_row(page3, "模型", edModel, 34)
+        ai_row(page3, "系统提示词", edPrompt, 72)
+        opt_row(page3, "附带当前文件 / 选区作为上下文", tgCtx)
+        opt_row(page3, "允许 AI 修改文件（工程目录内）", tgAiEdit)
+        btnLocal.on_click(func() {
+            edBase.set_text("http://127.0.0.1:8080/v1/chat/completions")
+            edModel.set_text("qwen4-35b-a3b-local")
+            edKey.set_text("local")
+            tgCtx.set_on(true)
+        })
+        btnOpenAI.on_click(func() {
+            edBase.set_text("https://api.openai.com/v1")
+            edModel.set_text("gpt-4o-mini")
+            edKey.set_text("")
+            tgCtx.set_on(true)
+        })
+        tabs.setPageLayout(2, page3)
+
         vb.add(tabs, {grow: 1, shrink: 1, align: 3})
 
         var btns = SDL3.createHBox({pad_x: 0, pad_y: 8, spacing: 10, justify: 1})
@@ -146,7 +232,10 @@ export func show_options(IdeApp app, func():void onApplied) {
                                    tgColors = tgColors, tgAuto = tgAuto,
                                    tgParamHint = tgParamHint,
                                    envDetail = lblDetail, envConfig = lblConfig,
-                                   envStatus = lblStatus, btnPath = btnPath)
+                                   envStatus = lblStatus, btnPath = btnPath,
+                                   edBase = edBase, edKey = edKey, edModel = edModel,
+                                   edPrompt = edPrompt, tgCtx = tgCtx, tgAiEdit = tgAiEdit,
+                                   btnLocal = btnLocal, btnOpenAI = btnOpenAI)
         g_opt = od
         cancel.on_click(func() { d.hide() })
         apply.on_click(func() { apply_options(app, od) })
@@ -168,6 +257,13 @@ export func show_options(IdeApp app, func():void onApplied) {
         od.tgColors.set_on(app.colorSwatches)
         od.tgAuto.set_on(app.autoSave)
         od.tgParamHint.set_on(app.paramHint)
+        var ai = settings.get()
+        od.edBase.set_text(ai.aiBaseUrl)
+        od.edKey.set_text(ai.aiApiKey)
+        od.edModel.set_text(ai.aiModel)
+        od.edPrompt.set_text(ai.aiSystemPrompt)
+        od.tgCtx.set_on(ai.aiAttachContext)
+        od.tgAiEdit.set_on(ai.aiAllowFileEdit)
         od.onApplied = onApplied
         refresh_path_page(od)
         od.dlg.show()

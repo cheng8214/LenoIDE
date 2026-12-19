@@ -347,6 +347,40 @@ LenoIDE 不是通用编辑器，"打开文件夹"太松：工程该带的信息�
   push/pull 走 `_spawn_pipe` 后台执行，不阻塞界面（结果回来写日志/状态栏，180s 超时中止）。
 - 局限：合并冲突不提供图形化解决；无 rebase / force push / 进度流式显示；只认 PATH 里的 git。
 
+## AI 助手（2026-12-19）
+
+右侧面板「AI 助手」页（活动栏 AI 图标 / `Ctrl+Shift+I`），走 OpenAI 兼容的 `/chat/completions`：
+
+- 对话区是**VS Code 风格列表**：用户消息浅蓝底；助手消息不再套大气泡，而是
+  「✓ 已完成 2s」状态行 + 可折叠「深度思考」限高滚动区 + 工具动作行（已读取/已搜索/编辑/新建，编辑带 `+新增 -删除`）
+  + 正式回复纯文本 + 「复制 / 插入」。宽度跟随右栏拖动自适应。
+- **流式输出**：请求用 `stream:true`，服务端 SSE 逐帧回传；「深度思考」和正式回复都是边生成边出现，
+  不再等整段完成才一次性显示。
+- **AI 改文件（OpenAI tools）**：请求带 `tools`，worker 支持多轮 tool_calls：
+  `read_file` / `list_dir` / `search_files`（只读）+ `edit_file` / `write_file`（需在选项页开启
+  「允许 AI 修改文件（工程目录内）」，默认开启）。所有路径限制在工程根内（没有打开工程时退到当前文件目录）；
+  写盘后通过主线程 `editor.reload_open_text` 刷新已打开标签，并通知 LSP / 大纲 / 资源树 / SCM。
+  动作行会展示工具结果，例如 `✓ 编辑 app/ai.leno +7 -2`。
+- 配置：`文件 → 选项 → AI 助手` 填 Base URL（如 `https://api.openai.com/v1`，也支持直接填完整 endpoint）、
+  API Key、模型、系统提示词；可勾选「附带当前文件 / 选区作为上下文」（**选区优先**，没有选区才给全文，
+  全文上限 12000 字符，避免大文件把请求撑爆/烧掉太多 token）。
+  「供应商」行有**本地模型**快捷预设：一键填入 `http://127.0.0.1:8080/v1/chat/completions` /
+  `qwen4-35b-a3b-local` / `local`，再点「应用」保存；`OpenAI` 按钮可恢复默认配置。
+- 模型返回 `reasoning_content` / `reasoning` 时，助手气泡上方会显示**「深度思考」折叠区**（默认展开，
+  点标题收起）；复制/插入只取正式回复，不带思考文本。
+- 用法：输入框 `Ctrl+Enter` 发送（`Enter` 换行），请求期间不能重复发送；回复完成后点「插入」把最后一条
+  回复写进当前编辑器（有选区时替换选区），「复制」进剪贴板，「清空」清当前对话。
+- 实现：`app/ai.leno` 用 `WebNet`（LenoWeb 的 libcurl 客户端）在 `threads.start` worker 里 POST
+  （工具循环也在 worker；`app/ai_tools.leno` 只做纯文件读写，不碰 UI），
+  主线程 40ms 轮询 `Channel` 刷 UI。为此**反哺框架**：给 `LenoWeb/lib/web_net.leno` 的 `HttpClient`
+  补了 `onData(func(string):void)` 钩子（libcurl WRITEFUNCTION 每收到一片字节就回调；容器对象捕获，
+  回调在调用线程执行）。**不用 `LenoHTTP`**（那是服务端模块），也不用 `postJson` ——
+  `web_net.leno:707` 会把 `Authorization` 头整表换成只有 `Content-Type`，OpenAI 兼容接口会 401。
+- 配置存 `~/.lenoide/settings.json` 的 `ai` 分组，API Key 明文保存（选项页用星号显示），
+  别把该文件放进共享工程；「视图 → 重置布局」不会清掉 AI 配置。
+- 边界：聊天记录不跨重启、markdown 以纯文本显示（不渲染富文本）；服务端不认 `stream:true` 时
+  自动回退到整段 JSON 解析。AI 工具只做文件读写，不执行终端命令；脏标签（未保存修改）不会被 AI 覆盖刷新。
+
 ## 标签页 / 书签 / 面包屑（2026-12-11）
 
 - **标签拖拽重排**：在页签上按住左键拖到别处松手即可换位置（框架 `TabControl.move_page` 负责搬页，
