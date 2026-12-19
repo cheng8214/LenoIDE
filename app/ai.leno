@@ -46,6 +46,7 @@ bool g_inputFocused = false
 int g_modelPoll = 0
 bool g_historyLoaded = false    // 启动后只从磁盘读一次历史（主题重建不覆盖内存里的对话）
 Channel? g_ch = null
+Atomic? g_cancel = null   // ★ 2026-12-20：运行中「停止生成」的跨线程取消标志（worker 轮询它中断请求）
 bool g_busy = false
 string g_lastReply = ""
 float g_chatW = 0.0   // 上次用于排版的滚动区宽度；拖分隔条变化后要重绘气泡
@@ -91,6 +92,8 @@ export func reset_for_rebuild() {
     g_modelShown = ""
     g_inputFocused = false
     g_modelPoll = 0
+    if g_cancel is Atomic => ca { ca.store(1) }
+    g_cancel = null
     g_ch = null
     g_busy = false
     g_chatW = 0.0
@@ -281,8 +284,9 @@ func _img_mime(string path): string {
 
 func _ai_worker(string url, string apiKey, string model, string systemPrompt,
                 string context, string question, string root, string sdkRoot, bool allowEdit,
-                Array[Dict] history, Array[string] images, Channel ch) {
+                Array[Dict] history, Array[string] images, Channel ch, Atomic cancel) {
     try {
+        if cancel.load() != 0 { return }   // 发请求前已被「停止」
         string sp = systemPrompt
         if root != "" {
             sp = sp + "\n\n你可以使用文件工具访问工程目录内的文件。工程根目录：" + root +
@@ -328,6 +332,7 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
         //   或请求出错；由模型自己结束工具循环。
         int round = 0
         while true {
+            if cancel.load() != 0 { return }
             round = round + 1
             string payload = jsons.encode({
                 "model": model,
@@ -346,6 +351,7 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
             // WebNet.onData：libcurl 每收到一片字节就回调（worker 线程），只做拆帧 + ch.send。
             var state = new _AiStreamState()
             c.onData(func(string chunk) {
+                if cancel.load() != 0 { return }   // 已点停止：不再往外推 delta
                 state.pending = state.pending + chunk
                 state.pending = state.pending.replace("\r\n", "\n")
                 while state.pending.find("\n\n") >= 0 {
@@ -358,6 +364,8 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
                     }
                 }
             })
+            // ★ 2026-12-20：主线程「停止」置 Atomic=1 ⇒ WebNet 写回调/进度回调当场中断 curl。
+            c.setCancelCheck(func(): bool { return cancel.load() != 0 })
 
             var r = c.post(url, payload)
             bool ok = r.ok()
@@ -366,6 +374,7 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
             string body = r.body
             c.close()
 
+            if cancel.load() != 0 { return }   // 用户主动停止：不算错误，不写失败提示
             if not ok {
                 ch.send(["error", status, if err == "" then "HTTP " + _str(status) else err])
                 return
@@ -391,6 +400,7 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
                 }
             }
 
+            if cancel.load() != 0 { return }
             if state.toolCalls.len() == 0 {
                 if state.content == "" and state.reasoning == "" {
                     ch.send(["error", 0, "响应没有 content 或 tool_calls"])
@@ -411,6 +421,7 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
             msgs.add({"role": "assistant", "content": state.content, "tool_calls": tcs})
 
             for state.toolCalls.len() to i {
+                if cancel.load() != 0 { return }   // 已停止：不再执行/上报后续工具
                 Dict tc = state.toolCalls[i]
                 string tname = _str(tc.get("name", ""))
                 string targs = _str(tc.get("args", "{}"))
@@ -420,6 +431,7 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
                 Dict argsDict = if parsed is Dict then parsed as Dict else {}
                 ch.send(["action", tname, argsDict])
                 var res = tools.run(root, sdkRoot, allowEdit, tname, argsDict)
+                if cancel.load() != 0 { return }   // 工具执行期间点了停止：不再上报结果/继续下一轮
                 ch.send(["action_done", tname, argsDict, res])
                 if isEdit and _bool(res.get("ok", false)) and _str(res.get("path", "")) != "" {
                     ch.send(["file_changed", _str(res.get("path", ""))])
@@ -429,6 +441,7 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
             }
         }
     } catch e {
+        if cancel.load() != 0 { return }
         ch.send(["error", 0, e.message])
     }
 }
@@ -783,7 +796,11 @@ func _ai_row(int idx, Dict m, float rowH): HBox {
                {grow: 1, shrink: 1, align: 1})
     var col = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 4, h: rowH})
 
-    string statusText = if dur < 0.0 then "正在处理…" else "✓ 已完成 " + _fmt_dur(dur)
+    // ★ 2026-12-20：运行中被「停止」保留半截回复时，状态行明确标出「已停止」而不是「已完成」。
+    bool stopped = _bool(m.get("stopped", false))
+    string statusText = "✓ 已完成 " + _fmt_dur(dur)
+    if dur < 0.0 { statusText = "正在处理…" }
+    else if stopped { statusText = "■ 已停止 " + _fmt_dur(dur) }
     col.add(SDL3.createLabel({text: statusText, font_size: 10.5,
                               text_color: if dur < 0.0 then th.ACCENT else th.DIM}),
             {basis: 18, shrink: 0, align: 0})
@@ -960,6 +977,7 @@ func _save_history() {
                                        "reasoning": _str(m.get("reasoning", "")),
                                        "showReason": _bool(m.get("showReason", true)),
                                        "duration": _float(m.get("duration", -1.0)),
+                                       "stopped": _bool(m.get("stopped", false)),
                                        "parts": _parts_of(m)}
                 data.add(e)
             }
@@ -1022,6 +1040,7 @@ func _load_history() {
         out.add({"role": "assistant", "text": atext,
                  "reasoning": _str(m.get("reasoning", "")),
                  "showReason": _bool(m.get("showReason", true)),
+                 "stopped": _bool(m.get("stopped", false)),
                  "parts": parts, "startMs": times.ms(),
                  "duration": _float(m.get("duration", -1.0))})
     }
@@ -1142,10 +1161,66 @@ func _push_assistant(string text, string reasoning) {
     _render()
 }
 
+// ★ 2026-12-20：发送键/停止键二态（对齐参考图）。
+//   空闲：主色圆底 + 白色向上箭头；运行中：换成浅色圆底 + 深色方形停止图标（stop.png），
+//   且按钮**保持可点**（以前是 set_enabled(false) 直接变灰，点不了也不能停）。
 func _set_busy(IdeApp app, bool busy) {
     g_busy = busy
-    if g_sendBtn is Button => b { b.set_enabled(not busy) }
-    if busy { _set_status(app, "AI 正在思考…（Ctrl+Enter 发送，请求期间不能重复发送）") }
+    if g_sendBtn is Button => b {
+        if busy {
+            b.set_text("")
+            b.set_image(th.icon_path("stop"))
+            b.set_image_size(26.0)
+            b.set_image_tint(#111827FF)
+            b.set_bg_color(#F5F6F8FF)
+            b.set_text_color(#111827FF)
+            b.set_hover_color(#E8EAEFFF)
+            b.set_pressed_color(#DADDE4FF)
+            b.set_border(true)
+            b.set_border_color(#D5DAE3FF)
+            b.set_tip("停止生成")
+        } else {
+            b.set_text("↑")
+            b.set_image("")
+            b.set_bg_color(th.ACCENT_SOLID)
+            b.set_text_color(#FFFFFFFF)
+            b.set_hover_color(0)
+            b.set_pressed_color(0)
+            b.set_border(false)
+            b.set_tip("发送（Ctrl+Enter）")
+        }
+    }
+    SDL3.markFrameRedraw()
+    if busy { _set_status(app, "AI 正在生成…（点右侧方块按钮可停止）") }
+}
+
+// 运行中点停止键：原子标志让 worker 中断 curl / 不再执行后续工具，
+// UI 立刻恢复发送键；保留已生成的半截回复（空占位删掉），状态行标「已停止」。
+func _stop(IdeApp app) {
+    if not g_busy { return }
+    if g_cancel is Atomic => ca { ca.store(1) }
+    g_cancel = null
+    g_ch = null
+    int di = _last_assistant_index()
+    if di >= 0 {
+        Dict[string, any] m = g_history[di]
+        float startMs = _float(m.get("startMs", times.ms()))
+        m["duration"] = (times.ms() - startMs) / 1000.0
+        m["stopped"] = true
+        string tx = _str(m.get("text", ""))
+        string rs = _str(m.get("reasoning", ""))
+        Array parts = _parts_of(m)
+        if tx == "" and rs == "" and parts.len() == 0 {
+            g_history.remove(di)   // 一个字都没生成：不留空气泡
+        } else {
+            g_history[di] = m
+        }
+    }
+    _set_busy(app, false)
+    _save_history()
+    _update_ctx_ring(app)
+    _set_status(app, "已停止生成")
+    _render_tail()
 }
 
 func _send(IdeApp app) {
@@ -1198,10 +1273,12 @@ func _send(IdeApp app) {
         // SSE 每帧都可能发一条 delta ⇒ channel 要够大（参考 side_panel 全工程索引的 640）。
         var ch = threads.channel(640)
         g_ch = ch
+        var cancel = threads.atomic(0)
+        g_cancel = cancel
         string root = g_rootProvider(app)
         string sdkRoot = g_sdkProvider(app)
         threads.start(_ai_worker, url, key, model, cfg.aiSystemPrompt, context, question,
-                      root, sdkRoot, cfg.aiAllowFileEdit, hist, imgs, ch)
+                      root, sdkRoot, cfg.aiAllowFileEdit, hist, imgs, ch, cancel)
         // 发送后清空待发图片附件
         g_images = []
         _sync_chips(app)
@@ -1251,6 +1328,7 @@ func _poll(IdeApp app) {
     if not g_busy { return }
     var chv = g_ch
     if not (chv is Channel) {
+        g_cancel = null
         _set_busy(app, false)
         return
     }
@@ -1397,6 +1475,7 @@ func _poll(IdeApp app) {
         }
         _set_busy(app, false)
         g_ch = null
+        g_cancel = null
         if failed { g_lastReply = "" }
         _save_history()
         _update_ctx_ring(app)
@@ -1832,7 +1911,8 @@ export func build_panel(IdeApp app): VBox {
         border: false, shadow: false, radius: 15, tip: "发送（Ctrl+Enter）"
     })
     g_sendBtn = sendBtn
-    sendBtn.on_click(func() { _send(app) })
+    // 运行中改走 _stop（按钮保持可点，样式在 _set_busy 里切）
+    sendBtn.on_click(func() { if g_busy { _stop(app) } else { _send(app) } })
     bar.add(sendBtn, {basis: 30, shrink: 0, align: 3})
     card.add(bar, {basis: 30, shrink: 0, align: 3})
 
