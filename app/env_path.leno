@@ -1,0 +1,206 @@
+// app/env_path.leno —— 把 IDE 旁的 leno/ 目录加入 PATH（按系统探测环境）
+//
+// 为什么单独成模块：选项浮层的「环境 / PATH」页需要"先检测、再展示、再写入"，
+//   把 Windows 用户环境变量 / Linux Shell 配置的差异收在一处，UI 只读 PathInfo。
+// 规则（★ 2026-12-18）：
+//   · Windows：检测用户 PATH（HKCU\Environment）与系统 PATH 是否已含 leno/；
+//              未添加时写入**用户环境**（无需管理员），并同步当前进程 PATH。
+//   · Linux/POSIX：按 $SHELL 选用户配置文件（bash→~/.bashrc、zsh→~/.zshrc、
+//                  fish→~/.config/fish/config.fish、其它→~/.profile），追加 export/set 行。
+//   · 其它系统：不支持写入，只报告。
+import dirs
+import files
+import strings
+import Win32
+
+export struct PathInfo {
+    string os = ""
+    string mode = ""        // windows-user / posix-profile / unsupported
+    string envName = ""     // 展示给用户：目标环境
+    string config = ""      // 写入位置：注册表路径 / 配置文件
+    string dir = ""         // 要加入 PATH 的目录（IDE 旁的 leno/）
+    string state = ""       // added_user / added_system / added / missing / unsupported
+    string detail = ""      // 环境探测说明（系统 + 环境作用域）
+    string status = ""      // 当前状态
+    bool inPath = false
+    bool canAdd = false
+}
+
+export struct PathResult {
+    bool ok = false
+    string message = ""
+    string state = ""
+}
+
+func norm_entry(string p): string {
+    string s = p.trim()
+    if s.len() >= 2 and s.starts_with("\"") and s.ends_with("\"") {
+        s = s.slice(1, s.len() - 2)
+    }
+    while s.len() > 1 and (s.ends_with("\\") or s.ends_with("/")) {
+        s = s.slice(0, s.len() - 2)
+    }
+    return s.replace("\\", "/").to_lower()
+}
+
+func path_has(string pathList, string dir, string sep): bool {
+    if pathList == "" or dir == "" { return false }
+    string want = norm_entry(dir)
+    Array[string] parts = strings.split(pathList, sep)
+    for parts to p0 {
+        string p = p0
+        if norm_entry(p) == want { return true }
+    }
+    return false
+}
+
+func win_env_path(bool machine): string {
+    var hkey = if machine then Win32.HKEY_LOCAL_MACHINE else Win32.HKEY_CURRENT_USER
+    string sub = if machine
+        then "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+        else "Environment"
+    var op = Win32.regOpenKey(hkey, sub, Win32.KEY_READ)
+    if op.errorCode != 0 { return "" }
+    string val = ""
+    // PATH 通常是 REG_EXPAND_SZ；readString 只认 REG_SZ ⇒ 先读 ExpandString，失败再退回 SZ
+    var re = Win32.regReadExpandString(op.handle, "Path")
+    if re.errorCode == 0 {
+        val = re.value
+    } else {
+        var rs = Win32.regReadString(op.handle, "Path")
+        if rs.errorCode == 0 { val = rs.value }
+    }
+    Win32.regCloseKey(op.handle)
+    return val
+}
+
+func win_write_user_path(string value): int {
+    var op = Win32.regOpenKey(Win32.HKEY_CURRENT_USER, "Environment", Win32.KEY_ALL_ACCESS)
+    if op.errorCode != 0 { return op.errorCode }
+    int code = Win32.regWriteExpandString(op.handle, "Path", value)
+    Win32.regCloseKey(op.handle)
+    return code
+}
+
+func posix_shell_config(): string {
+    string home = _homedir()
+    string sh = _env_or("SHELL", "").to_lower()
+    if strings.has(sh, "fish") { return dirs.join(home, ".config/fish/config.fish") }
+    if strings.has(sh, "zsh") { return dirs.join(home, ".zshrc") }
+    if strings.has(sh, "bash") { return dirs.join(home, ".bashrc") }
+    return dirs.join(home, ".profile")
+}
+
+func posix_export_line(string dir, string cfg): string {
+    if cfg.to_lower().ends_with("config.fish") {
+        return "set -gx PATH \"" + dir + "\" $PATH"
+    }
+    return "export PATH=\"" + dir + ":$PATH\""
+}
+
+// 探测当前系统 / 目标环境 / 是否已在 PATH（只读，不修改任何东西）
+export func detect(): PathInfo {
+    PathInfo info = new PathInfo()
+    info.os = _os()
+    info.dir = dirs.join(dirs.dirname(_script()), "leno")
+    if info.os == "windows" {
+        info.mode = "windows-user"
+        info.envName = "用户环境变量（HKCU\\Environment）"
+        info.config = "HKCU\\Environment\\Path"
+        string userPath = win_env_path(false)
+        string sysPath = win_env_path(true)
+        bool inUser = path_has(userPath, info.dir, ";")
+        bool inSys = path_has(sysPath, info.dir, ";")
+        info.detail = "Windows · 写入用户 PATH（无需管理员）"
+        if inUser {
+            info.inPath = true
+            info.state = "added_user"
+            info.status = "已在用户 PATH 中 ✓"
+        } eif inSys {
+            info.inPath = true
+            info.state = "added_system"
+            info.status = "已在系统 PATH 中 ✓"
+        } else {
+            info.state = "missing"
+            info.canAdd = true
+            info.status = "尚未添加到 PATH"
+        }
+        return info
+    }
+    if info.os == "linux" or info.os == "macos" or info.os == "darwin" {
+        info.mode = "posix-profile"
+        info.config = posix_shell_config()
+        info.envName = "用户 Shell 配置（" + dirs.basename(info.config) + "）"
+        info.detail = info.os + " · 写入用户 Shell 配置，下次新终端生效"
+        string curPath = _env_or("PATH", "")
+        bool inCur = path_has(curPath, info.dir, ":")
+        bool inCfg = false
+        if files.exists(info.config) {
+            string txt = files.read(info.config)
+            inCfg = strings.has(txt, info.dir)
+        }
+        if inCfg or inCur {
+            info.inPath = true
+            info.state = "added"
+            info.status = "已在 PATH 中 ✓"
+        } else {
+            info.state = "missing"
+            info.canAdd = true
+            info.status = "尚未添加到 PATH"
+        }
+        return info
+    }
+    info.mode = "unsupported"
+    info.detail = "当前系统（" + info.os + "）暂不支持自动添加 PATH"
+    info.state = "unsupported"
+    info.status = "不支持"
+    return info
+}
+
+// 把 leno/ 目录加入 PATH（内部会先 detect 再决定写哪里）
+export func add(): PathResult {
+    PathInfo info = detect()
+    if info.inPath {
+        return new PathResult(ok = true, message = "已在 PATH 中，无需重复添加", state = info.state)
+    }
+    if not info.canAdd {
+        return new PathResult(ok = false, message = "当前环境不支持添加：" + info.detail, state = info.state)
+    }
+    if info.mode == "windows-user" {
+        string oldPath = win_env_path(false)
+        string newPath = info.dir
+        if oldPath != "" {
+            newPath = oldPath
+            if not oldPath.ends_with(";") { newPath = newPath + ";" }
+            newPath = newPath + info.dir
+        }
+        int code = win_write_user_path(newPath)
+        if code != 0 {
+            return new PathResult(ok = false, message = "写入用户 PATH 失败（错误码 " + _str(code) + "）", state = "missing")
+        }
+        // 当前 IDE 进程立即生效（新开的终端再继承）
+        string curPath = _env_or("PATH", "")
+        if not path_has(curPath, info.dir, ";") {
+            string procPath = if curPath == "" then info.dir else info.dir + ";" + curPath
+            _env("PATH", procPath)
+        }
+        return new PathResult(ok = true, message = "已添加到用户 PATH ✓（新开终端生效）", state = "added_user")
+    }
+    if info.mode == "posix-profile" {
+        string line = posix_export_line(info.dir, info.config)
+        string old = if files.exists(info.config) then files.read(info.config) else ""
+        if not strings.has(old, info.dir) {
+            string add = line + "\n"
+            if old != "" and not old.ends_with("\n") { old = old + "\n" }
+            dirs.mkdir_p(dirs.dirname(info.config))
+            files.write(info.config, old + add)
+        }
+        string curPath = _env_or("PATH", "")
+        if not path_has(curPath, info.dir, ":") {
+            string procPath = if curPath == "" then info.dir else info.dir + ":" + curPath
+            _env("PATH", procPath)
+        }
+        return new PathResult(ok = true, message = "已写入 " + dirs.basename(info.config) + " ✓（新开终端生效）", state = "added")
+    }
+    return new PathResult(ok = false, message = "当前系统不支持添加 PATH", state = "unsupported")
+}

@@ -1,21 +1,28 @@
-// app/options.leno —— 「文件 → 选项」浮层（视图 / 编辑器开关，保存即落盘）
+// app/options.leno —— 「文件 → 选项」浮层（Tab：编辑器 / 环境 PATH）
 //
-// 只放**能即时生效**的开关（与「视图」菜单同一批状态）；保存后：
-//   ① 应用到所有已打开编辑器；② 回写菜单勾选；③ settings.save 落盘。
+// 编辑器页：能即时生效的开关，保存后应用到已打开编辑器 + 回写菜单勾选 + settings.save 落盘。
+// 环境页（★ 2026-12-18）：把 IDE 旁的 leno/ 加入 PATH；写入前由 env_path.detect() 按系统探测
+//   （Windows 用户/系统 PATH、Linux Shell 配置），页面上明确显示检测到的目标环境再提供添加。
 import "SDL3" as SDL3
-use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Toggle)
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Toggle, TabControl)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
+import "env_path.leno" as envpath
 import "../ui/theme.leno" as th
 
 export struct OptionsDialog {
     OverlayDialog dlg
+    TabControl tabs
     Toggle tgWrap
     Toggle tgGuides
     Toggle tgCur
     Toggle tgColors
     Toggle tgAuto
     Toggle tgParamHint
+    Label envDetail
+    Label envConfig
+    Label envStatus
+    Button btnPath
     func():void onApplied = null
 }
 
@@ -29,6 +36,20 @@ func opt_row(VBox vb, string caption, Toggle tg) {
           {grow: 1, shrink: 1, align: 0})
     h.add(tg, {basis: 52, shrink: 0, align: 2})
     vb.add(h, {basis: 32, shrink: 0, align: 3})
+}
+
+func refresh_path_page(OptionsDialog od) {
+    var info = envpath.detect()
+    od.envDetail.set_text(info.detail)
+    od.envConfig.set_text("写入位置：" + info.config)
+    od.envStatus.set_text("当前状态：" + info.status)
+    if info.inPath {
+        od.btnPath.set_text("已在 PATH 中")
+        od.btnPath.set_enabled(false)
+    } else {
+        od.btnPath.set_text("添加到 PATH")
+        od.btnPath.set_enabled(info.canAdd)
+    }
 }
 
 func apply_options(IdeApp app, OptionsDialog od) {
@@ -52,27 +73,61 @@ func apply_options(IdeApp app, OptionsDialog od) {
 export func show_options(IdeApp app, func():void onApplied) {
     if g_opt == null {
         var d = SDL3.createOverlayDialog({
-            w: 420, h: 376, title: "选项",
+            w: 460, h: 450, title: "选项",
             bg_color: th.BG_PANEL, border_color: th.LINE,
             text_color: th.TEXT, title_size: 15.0,
             close_hover_color: th.RED
         })
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 420, h: 336,
-                                  pad_x: 24, pad_y: 12, spacing: 6})
-        vb.add(SDL3.createLabel({text: "编辑器 / 视图", font_size: 12.0,
-                                 text_color: th.MUTED}), {basis: 24, shrink: 0, align: 0})
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 460, h: 410,
+                                  pad_x: 20, pad_y: 10, spacing: 4})
+        var tabs = SDL3.createTabControl({
+            tabs: ["编辑器 / 视图", "环境 / PATH"], active: 0,
+            font_size: 12.5, tab_h: 28,
+            bg_color: th.BG_INPUT, bar_color: th.BG_PANEL,
+            tab_color: th.BG_PANEL, active_color: th.BG_INPUT,
+            text_color: th.MUTED, active_text_color: th.TEXT,
+            border: false, underline: false, tab_radius: 0, closable: false
+        })
+
+        // ==================== Tab 0：编辑器 / 视图 ====================
+        var page1 = SDL3.createVBox({pad_x: 4, pad_y: 4, spacing: 4})
+        page1.add(SDL3.createLabel({text: "编辑器 / 视图", font_size: 12.0,
+                                    text_color: th.MUTED}), {basis: 24, shrink: 0, align: 0})
         var tgWrap = SDL3.createToggle({w: 46, h: 24, text: ""})
         var tgGuides = SDL3.createToggle({w: 46, h: 24, text: ""})
         var tgCur = SDL3.createToggle({w: 46, h: 24, text: ""})
         var tgColors = SDL3.createToggle({w: 46, h: 24, text: ""})
         var tgAuto = SDL3.createToggle({w: 46, h: 24, text: ""})
         var tgParamHint = SDL3.createToggle({w: 46, h: 24, text: ""})
-        opt_row(vb, "自动换行", tgWrap)
-        opt_row(vb, "缩进参考线", tgGuides)
-        opt_row(vb, "当前行高亮", tgCur)
-        opt_row(vb, "颜色色块", tgColors)
-        opt_row(vb, "自动保存（停手约 0.9 秒）", tgAuto)
-        opt_row(vb, "参数提示（输入 ( / , 时）", tgParamHint)
+        opt_row(page1, "自动换行", tgWrap)
+        opt_row(page1, "缩进参考线", tgGuides)
+        opt_row(page1, "当前行高亮", tgCur)
+        opt_row(page1, "颜色色块", tgColors)
+        opt_row(page1, "自动保存（停手约 0.9 秒）", tgAuto)
+        opt_row(page1, "参数提示（输入 ( / , 时）", tgParamHint)
+        tabs.setPageLayout(0, page1)
+
+        // ==================== Tab 1：环境 / PATH ====================
+        var page2 = SDL3.createVBox({pad_x: 4, pad_y: 4, spacing: 8})
+        page2.add(SDL3.createLabel({text: "环境 / PATH", font_size: 12.0,
+                                    text_color: th.MUTED}), {basis: 24, shrink: 0, align: 0})
+        var lblDetail = SDL3.createLabel({text: "", font_size: 12.5, text_color: th.TEXT})
+        var lblConfig = SDL3.createLabel({text: "", font_size: 12.0, text_color: th.MUTED})
+        var lblStatus = SDL3.createLabel({text: "", font_size: 12.5, text_color: th.TEXT})
+        var btnPath = SDL3.createButton({text: "添加到 PATH", w: 132, h: 34, font_size: 13.5,
+                                         bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF,
+                                         border: false, radius: 4})
+        page2.add(lblDetail, {basis: 24, shrink: 0, align: 0})
+        page2.add(lblConfig, {basis: 24, shrink: 0, align: 0})
+        page2.add(lblStatus, {basis: 24, shrink: 0, align: 0})
+        page2.add(btnPath, {basis: 40, shrink: 0, align: 0})
+        page2.add(SDL3.createLabel({
+            text: "按当前系统自动选择写入环境，已存在不会重复添加。",
+            font_size: 11.5, text_color: th.MUTED
+        }), {basis: 44, shrink: 0, align: 0})
+        tabs.setPageLayout(1, page2)
+
+        vb.add(tabs, {grow: 1, shrink: 1, align: 3})
 
         var btns = SDL3.createHBox({pad_x: 0, pad_y: 8, spacing: 10, justify: 1})
         var cancel = SDL3.createButton({text: "取消", w: 90, h: 34, font_size: 14,
@@ -86,20 +141,35 @@ export func show_options(IdeApp app, func():void onApplied) {
         vb.add(btns, {basis: 50, shrink: 0, align: 3})
         d.set_body(vb)
 
-        var od = new OptionsDialog(dlg = d, tgWrap = tgWrap, tgGuides = tgGuides,
-                                   tgCur = tgCur, tgColors = tgColors, tgAuto = tgAuto,
-                                   tgParamHint = tgParamHint)
+        var od = new OptionsDialog(dlg = d, tabs = tabs, tgWrap = tgWrap,
+                                   tgGuides = tgGuides, tgCur = tgCur,
+                                   tgColors = tgColors, tgAuto = tgAuto,
+                                   tgParamHint = tgParamHint,
+                                   envDetail = lblDetail, envConfig = lblConfig,
+                                   envStatus = lblStatus, btnPath = btnPath)
         g_opt = od
         cancel.on_click(func() { d.hide() })
         apply.on_click(func() { apply_options(app, od) })
+        btnPath.on_click(func() {
+            var res = envpath.add()
+            refresh_path_page(od)
+            if res.ok {
+                app.set_status(res.message)
+            } else {
+                app.set_status("添加 PATH 失败：" + res.message)
+            }
+        })
         app.win.addOverlayDialog(d)
     }
-    g_opt.tgWrap.set_on(app.wordWrap)
-    g_opt.tgGuides.set_on(app.indentGuides)
-    g_opt.tgCur.set_on(app.curLine)
-    g_opt.tgColors.set_on(app.colorSwatches)
-    g_opt.tgAuto.set_on(app.autoSave)
-    g_opt.tgParamHint.set_on(app.paramHint)
-    g_opt.onApplied = onApplied
-    g_opt.dlg.show()
+    if g_opt is OptionsDialog => od {
+        od.tgWrap.set_on(app.wordWrap)
+        od.tgGuides.set_on(app.indentGuides)
+        od.tgCur.set_on(app.curLine)
+        od.tgColors.set_on(app.colorSwatches)
+        od.tgAuto.set_on(app.autoSave)
+        od.tgParamHint.set_on(app.paramHint)
+        od.onApplied = onApplied
+        refresh_path_page(od)
+        od.dlg.show()
+    }
 }
