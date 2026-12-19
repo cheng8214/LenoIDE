@@ -2257,6 +2257,18 @@ export func tree_watch_stop() {
     g_treeRefreshPending = false
 }
 
+// ★ 2026-12-20：正常退出时收掉所有子进程/后台句柄（运行中的程序/终端、SCM 异步命令），
+//   别把子进程留给任务管理器；不碰 UI（窗口此时已经销毁）。
+export func shutdown_children() {
+    if g_runHandle > 0 { _kill(g_runHandle) }
+    g_runHandle = -1
+    g_running = false
+    if g_scmAsyncHandle > 0 { _kill(g_scmAsyncHandle) }
+    g_scmAsyncHandle = -1
+    g_scmAsyncKind = ""
+    g_scmAsyncOut = ""
+}
+
 export func tree_watch_start(IdeApp app): bool {
     tree_watch_stop()
     if g_projectRoot == "" { return false }

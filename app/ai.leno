@@ -46,7 +46,10 @@ bool g_inputFocused = false
 int g_modelPoll = 0
 bool g_historyLoaded = false    // 启动后只从磁盘读一次历史（主题重建不覆盖内存里的对话）
 Channel? g_ch = null
-Atomic? g_cancel = null   // ★ 2026-12-20：运行中「停止生成」的跨线程取消标志（worker 轮询它中断请求）
+// ★ 2026-12-20：跨线程取消标志。注意 Leno 的 `is Atomic` 运行期判真不成立（VM 的 is 白名单
+//   没收录 OBJ_ATOMIC），所以这里用非空 Atomic 并在每次发送时换一个新句柄，不能靠 `is Atomic` 判空。
+Atomic g_cancel = threads.atomic(0)
+var g_worker = null       // 当前 AI worker 线程句柄（结束后 _reap_worker 回收，避免泄漏线程槽位）
 bool g_busy = false
 string g_lastReply = ""
 float g_chatW = 0.0   // 上次用于排版的滚动区宽度；拖分隔条变化后要重绘气泡
@@ -92,8 +95,7 @@ export func reset_for_rebuild() {
     g_modelShown = ""
     g_inputFocused = false
     g_modelPoll = 0
-    if g_cancel is Atomic => ca { ca.store(1) }
-    g_cancel = null
+    g_cancel.store(1)
     g_ch = null
     g_busy = false
     g_chatW = 0.0
@@ -120,9 +122,34 @@ func _endpoint(string base): string {
 struct _AiStreamState {
     string pending = ""
     bool sawDelta = false
+    bool aborted = false   // ★ 2026-12-20：主线程停止/退出，不再往已满通道阻塞发送
     string content = ""
     string reasoning = ""
     Array[Dict] toolCalls = []
+}
+
+// ★ 2026-12-20：worker 发消息一律走这里，不用会永久阻塞的 Channel.send()。
+//   为什么：channel 容量 640，主线程退出/停止后不再消费；worker 若卡在 send() 里就自己
+//   退不出来，VM 退出时 gc_free_all() 又必须等所有线程结束 ⇒ 任务管理器一直留着 ide.exe。
+//   现在 send_for() 每次最多等 50ms，同时轮询取消标志；主线程取消后 <=50ms 返回 false。
+func _emit(Channel ch, Atomic cancel, any msg): bool {
+    while cancel.load() == 0 {
+        if ch.is_closed() { return false }
+        if ch.send_for(msg, 50) { return true }
+    }
+    return false
+}
+
+// ★ 2026-12-20：回收已结束的 AI worker（join_for(0) 非阻塞；不回收会一直留在
+//   VM.active_threads 里占着 OS 线程句柄与子线程堆）。
+func _reap_worker() {
+    if g_worker is Thread => t {
+        string st = t.state()
+        if st != "running" {
+            try { t.join_for(0) } catch e { g_worker = null }
+            g_worker = null
+        }
+    }
 }
 
 func _accum_tool_call(Array[Dict] arr, Dict td) {
@@ -143,7 +170,8 @@ func _accum_tool_call(Array[Dict] arr, Dict td) {
 }
 
 // 解析一条 SSE 事件的 data 行，把增量推给主线程，并累积 tool_calls。
-func _handle_sse_frame(string frame, Channel ch, _AiStreamState st) {
+func _handle_sse_frame(string frame, Channel ch, Atomic cancel, _AiStreamState st) {
+    if st.aborted { return }
     string data = ""
     for frame.lines() to ln {
         if ln.len() >= 6 and ln.slice(0, 4) == "data:" {
@@ -168,11 +196,11 @@ func _handle_sse_frame(string frame, Channel ch, _AiStreamState st) {
             string c = _str(dd.get("content", ""))
             if r != "" {
                 st.reasoning = st.reasoning + r
-                ch.send(["delta", "reason", r])
+                if not _emit(ch, cancel, ["delta", "reason", r]) { st.aborted = true; return }
             }
             if c != "" {
                 st.content = st.content + c
-                ch.send(["delta", "content", c])
+                if not _emit(ch, cancel, ["delta", "content", c]) { st.aborted = true; return }
             }
             var tcs = dd.get("tool_calls", null)
             if tcs is Array {
@@ -187,17 +215,18 @@ func _handle_sse_frame(string frame, Channel ch, _AiStreamState st) {
 }
 
 // 非流式兜底：解析 choices[0].message（含 tool_calls）。
-func _parse_fallback_message(Dict md, Channel ch, _AiStreamState st) {
+func _parse_fallback_message(Dict md, Channel ch, Atomic cancel, _AiStreamState st) {
+    if st.aborted { return }
     string c = _str(md.get("content", ""))
     string r = _str(md.get("reasoning_content", ""))
     if r == "" { r = _str(md.get("reasoning", "")) }
     if r != "" {
         st.reasoning = st.reasoning + r
-        ch.send(["delta", "reason", r])
+        if not _emit(ch, cancel, ["delta", "reason", r]) { st.aborted = true; return }
     }
     if c != "" {
         st.content = st.content + c
-        ch.send(["delta", "content", c])
+        if not _emit(ch, cancel, ["delta", "content", c]) { st.aborted = true; return }
     }
     var tcs = md.get("tool_calls", null)
     if tcs is Array {
@@ -351,15 +380,17 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
             // WebNet.onData：libcurl 每收到一片字节就回调（worker 线程），只做拆帧 + ch.send。
             var state = new _AiStreamState()
             c.onData(func(string chunk) {
-                if cancel.load() != 0 { return }   // 已点停止：不再往外推 delta
+                if cancel.load() != 0 or state.aborted { return }   // 已停止：不再往外推 delta
                 state.pending = state.pending + chunk
                 state.pending = state.pending.replace("\r\n", "\n")
                 while state.pending.find("\n\n") >= 0 {
+                    if state.aborted { return }
                     int p = state.pending.find("\n\n")
                     string frame = if p > 0 then state.pending.slice(0, p - 1) else ""
                     state.pending = state.pending.slice(p + 2, state.pending.len() - 1)
                     if frame.trim() != "" {
-                        _handle_sse_frame(frame, ch, state)
+                        _handle_sse_frame(frame, ch, cancel, state)
+                        if state.aborted { return }
                         state.sawDelta = true
                     }
                 }
@@ -376,37 +407,41 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
 
             if cancel.load() != 0 { return }   // 用户主动停止：不算错误，不写失败提示
             if not ok {
-                ch.send(["error", status, if err == "" then "HTTP " + _str(status) else err])
+                _emit(ch, cancel, ["error", status, if err == "" then "HTTP " + _str(status) else err])
                 return
             }
             if state.pending.trim() != "" {
-                _handle_sse_frame(state.pending, ch, state)
+                _handle_sse_frame(state.pending, ch, cancel, state)
+                if state.aborted { return }
                 state.sawDelta = true
             }
             if not state.sawDelta {
                 // 兜底：服务端不认 stream、返回整段 JSON。
                 var j = jsons.decode(body)
-                if not (j is Dict) { ch.send(["error", 0, "响应不是 JSON 对象"]); return }
+                if not (j is Dict) { _emit(ch, cancel, ["error", 0, "响应不是 JSON 对象"]); return }
                 var choices = (j as Dict).get("choices", null)
                 if not (choices is Array) {
-                    ch.send(["error", 0, "响应缺少 choices（" + body.slice(0, 200) + "）"]); return
+                    _emit(ch, cancel, ["error", 0, "响应缺少 choices（" + body.slice(0, 200) + "）"]); return
                 }
                 Array arr = choices as Array
-                if arr.len() == 0 { ch.send(["error", 0, "响应 choices 为空"]); return }
+                if arr.len() == 0 { _emit(ch, cancel, ["error", 0, "响应 choices 为空"]); return }
                 var first = arr[0]
                 if first is Dict {
                     var msg = (first as Dict).get("message", null)
-                    if msg is Dict { _parse_fallback_message(msg as Dict, ch, state) }
+                    if msg is Dict {
+                        _parse_fallback_message(msg as Dict, ch, cancel, state)
+                        if state.aborted { return }
+                    }
                 }
             }
 
-            if cancel.load() != 0 { return }
+            if cancel.load() != 0 or state.aborted { return }
             if state.toolCalls.len() == 0 {
                 if state.content == "" and state.reasoning == "" {
-                    ch.send(["error", 0, "响应没有 content 或 tool_calls"])
+                    _emit(ch, cancel, ["error", 0, "响应没有 content 或 tool_calls"])
                     return
                 }
-                ch.send(["done"])
+                _emit(ch, cancel, ["done"])
                 return
             }
 
@@ -429,12 +464,12 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
                 var parsed = null
                 try { parsed = jsons.decode(targs) } catch e { parsed = {} }
                 Dict argsDict = if parsed is Dict then parsed as Dict else {}
-                ch.send(["action", tname, argsDict])
+                if not _emit(ch, cancel, ["action", tname, argsDict]) { return }
                 var res = tools.run(root, sdkRoot, allowEdit, tname, argsDict)
                 if cancel.load() != 0 { return }   // 工具执行期间点了停止：不再上报结果/继续下一轮
-                ch.send(["action_done", tname, argsDict, res])
+                if not _emit(ch, cancel, ["action_done", tname, argsDict, res]) { return }
                 if isEdit and _bool(res.get("ok", false)) and _str(res.get("path", "")) != "" {
-                    ch.send(["file_changed", _str(res.get("path", ""))])
+                    if not _emit(ch, cancel, ["file_changed", _str(res.get("path", ""))]) { return }
                 }
                 msgs.add({"role": "tool", "tool_call_id": _str(tc.get("id", "call_" + _str(i))),
                           "content": _str(res.get("output", ""))})
@@ -442,7 +477,7 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
         }
     } catch e {
         if cancel.load() != 0 { return }
-        ch.send(["error", 0, e.message])
+        _emit(ch, cancel, ["error", 0, e.message])
     }
 }
 
@@ -1198,8 +1233,7 @@ func _set_busy(IdeApp app, bool busy) {
 // UI 立刻恢复发送键；保留已生成的半截回复（空占位删掉），状态行标「已停止」。
 func _stop(IdeApp app) {
     if not g_busy { return }
-    if g_cancel is Atomic => ca { ca.store(1) }
-    g_cancel = null
+    g_cancel.store(1)
     g_ch = null
     int di = _last_assistant_index()
     if di >= 0 {
@@ -1221,6 +1255,16 @@ func _stop(IdeApp app) {
     _update_ctx_ring(app)
     _set_status(app, "已停止生成")
     _render_tail()
+}
+
+// ★ 2026-12-20：IDE 正常退出前调用。
+//   退出前取消进行中的 AI 请求并丢掉通道引用：worker 的 _emit 每 50ms 检查取消标志、
+//   WebNet 的进度/写回调也会中断 curl，线程能很快自行结束（配合 ide.leno 末尾 _exit(0)，
+//   进程不会因未结束的 worker 线程一直挂在任务管理器里）。
+export func shutdown() {
+    g_cancel.store(1)
+    g_ch = null
+    g_busy = false
 }
 
 func _send(IdeApp app) {
@@ -1277,8 +1321,10 @@ func _send(IdeApp app) {
         g_cancel = cancel
         string root = g_rootProvider(app)
         string sdkRoot = g_sdkProvider(app)
-        threads.start(_ai_worker, url, key, model, cfg.aiSystemPrompt, context, question,
-                      root, sdkRoot, cfg.aiAllowFileEdit, hist, imgs, ch, cancel)
+        _reap_worker()
+        var wt = threads.start(_ai_worker, url, key, model, cfg.aiSystemPrompt, context, question,
+                               root, sdkRoot, cfg.aiAllowFileEdit, hist, imgs, ch, cancel)
+        g_worker = wt
         // 发送后清空待发图片附件
         g_images = []
         _sync_chips(app)
@@ -1298,6 +1344,7 @@ func _last_assistant_index(): int {
 // 40ms 定时器：worker 只发一条消息，主线程在这里落 UI（Edit/Label 不能在 worker 线程碰）。
 // ★ 2026-12-19 改流式：一拍最多取 200 条 delta，合并成一次重绘，避免每帧重建整列表。
 func _poll(IdeApp app) {
+    _reap_worker()
     // 拖动分隔条改变右栏宽度后，气泡跟着重排（用 get_w，不用 get_content_w）。
     if g_chatView is ScrollView => sv {
         float w = sv.get_w()
@@ -1328,7 +1375,6 @@ func _poll(IdeApp app) {
     if not g_busy { return }
     var chv = g_ch
     if not (chv is Channel) {
-        g_cancel = null
         _set_busy(app, false)
         return
     }
@@ -1475,7 +1521,6 @@ func _poll(IdeApp app) {
         }
         _set_busy(app, false)
         g_ch = null
-        g_cancel = null
         if failed { g_lastReply = "" }
         _save_history()
         _update_ctx_ring(app)
