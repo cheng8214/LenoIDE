@@ -2797,7 +2797,10 @@ func _scm_start_net(IdeApp app, string kind, string root) {
     app.win.addTimerOnce(60, func() { scm_async_poll(app) })
 }
 
-// 第二排按钮：修订 / 暂存 / 弹出 / 推送 / 拉取（text 来自提交消息框）
+// 按钮回调入口（text 来自提交消息框）：修订 / 推送 / 拉取。
+// ★ 2026-12-20：面板「暂存 / 弹出」已收进 Stash 浮层（ui/scm_panel.leno open_stash，
+//   暂存走 git.stash_push、弹出/应用/删除走 _stash_do），面板不再走这里；
+//   下面 "stash" / "pop" 分支保留作兼容入口，当前无调用方。
 export func scm_extra(IdeApp app, string id, string text) {
     string root = project_root()
     if root == "" { app.set_status("没有打开的工程"); return }

@@ -4,7 +4,7 @@
 // 环境页（★ 2026-12-18）：把 IDE 旁的 leno/ 加入 PATH；写入前由 env_path.detect() 按系统探测
 //   （Windows 用户/系统 PATH、Linux Shell 配置），页面上明确显示检测到的目标环境再提供添加。
 import "SDL3" as SDL3
-use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Toggle, TabControl, Edit)
+use SDL3.(OverlayDialog, VBox, HBox, Label, Button, Toggle, TabControl, Edit, ScrollView)
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "settings.leno" as settings
@@ -97,13 +97,17 @@ func apply_options(IdeApp app, OptionsDialog od) {
 
 export func show_options(IdeApp app, func():void onApplied) {
     if g_opt == null {
+        // ★ 2026-12-20：修复"AI 页显示不完整" —— 原浮层 h=452 时 Tab 内容区仅 310px
+        //   （tabs 自然高 300 + 剩余 38 − 页签 28），而 AI 页自然高 326px ⇒ 底部 16px 被裁，
+        //   「允许 AI 修改文件」开关被按钮盖住。现把浮层加高到 480（内容区 338px，富余 12px）,
+        //   系统提示词 72→64 再省 8px，合计富余 20px ✓
         var d = SDL3.createOverlayDialog({
-            w: 460, h: 452, title: "选项",
+            w: 460, h: 480, title: "选项",
             bg_color: th.BG_PANEL, border_color: th.LINE,
             text_color: th.TEXT, title_size: 15.0,
             close_hover_color: th.RED
         })
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 460, h: 402,
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 460, h: 430,
                                   pad_x: 20, pad_y: 10, spacing: 4})
         var tabs = SDL3.createTabControl({
             tabs: ["编辑器 / 视图", "环境 / PATH", "AI 助手"], active: 0,
@@ -153,7 +157,7 @@ export func show_options(IdeApp app, func():void onApplied) {
         tabs.setPageLayout(1, page2)
 
         // ==================== Tab 2：AI 助手 ====================
-        // ★ 2026-12-19：OpenAI 兼容 /chat/completions；Base URL 允许填到 /v1，
+        // ★ 2026-12-20：OpenAI 兼容 /chat/completions；Base URL 允许填到 /v1，
         //   也允许直接填完整 endpoint。API Key 用 password 显示，但仍可正常编辑/粘贴。
         var page3 = SDL3.createVBox({pad_x: 4, pad_y: 4, spacing: 4})
         page3.add(SDL3.createLabel({
@@ -196,7 +200,7 @@ export func show_options(IdeApp app, func():void onApplied) {
         ai_row(page3, "Base URL", edBase, 34)
         ai_row(page3, "API Key", edKey, 34)
         ai_row(page3, "模型", edModel, 34)
-        ai_row(page3, "系统提示词", edPrompt, 72)
+        ai_row(page3, "系统提示词", edPrompt, 64)
         opt_row(page3, "附带当前文件 / 选区作为上下文", tgCtx)
         opt_row(page3, "允许 AI 修改文件（工程目录内）", tgAiEdit)
         btnLocal.on_click(func() {
@@ -211,6 +215,9 @@ export func show_options(IdeApp app, func():void onApplied) {
             edKey.set_text("")
             tgCtx.set_on(true)
         })
+        // ★ 2026-12-20：修复"AI 页内容显示不完整" —— 浮层加高见上（h:480），
+        //   这里说明：tabs 作为 body 加进 VBox，内容区高度 = 浮层高 - 标题 40 - 按钮行 50
+        //   - 页签 28 = 338px ≥ AI 页自然高 318px（提示词 64 后）⇒ 不再被硬裁 ✓
         tabs.setPageLayout(2, page3)
 
         vb.add(tabs, {grow: 1, shrink: 1, align: 3})

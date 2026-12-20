@@ -56,7 +56,14 @@ func btn(string text, string tip, int w, int h, bool primary, func():void cb): B
         text: text, tip: tip, w: w, h: h, font_size: 12.5,
         bg_color: if primary then th.ACCENT_SOLID else th.BG_PANEL2,
         text_color: if primary then #FFFFFFFF else th.TEXT,
-        hover_color: th.BG_PANEL, border: false, radius: 4
+        hover_color: if primary then th.ACCENT_SOLID else th.ACCENT_SOFT,
+        border: false, radius: 4,
+        // ★ 2026-12-20（用户反馈"这里很难看"）：面板里的按钮默认关掉阴影。
+        //   框架 Button 默认 showShadow=true（2px 黑色半透明投影），叠在面板底色上
+        //   每个按钮右下多一条灰边，一排小按钮看着又厚又脏 ✗；顶部工具栏 / 资源管理器
+        //   的按钮早已是 shadow:false（见 ui/toolbar.leno、ui/explorer.leno 的 toolBtn），
+        //   这里补齐成同一套，不再单独留投影。
+        shadow: false
     })
     b.on_click(cb)
     return b
@@ -254,10 +261,21 @@ export func open_stash(IdeApp app) {
         vb.add(hint, {basis: 20, shrink: 0, align: 0})
 
         var row = SDL3.createHBox({h: 36, pad_x: 0, pad_y: 6, spacing: 8, justify: 1})
+        // ★ 2026-12-20：面板里的「暂存 / 弹出」两个按钮收进本浮层 —— 暂存 = 把当前改动
+        //   push 进 stash（对应 git.stash_push）。面板操作区因此从三排收窄成两排，
+        //   按钮不再挤成三行方块。
+        var bPush = btn("暂存", "git stash push -u（把当前全部改动压入 stash）", 76, 26, false, func() {
+            string root = g_rootCb(app)
+            if root == "" { return }
+            var r = git.stash_push(root)
+            _stash_done(app, "暂存当前改动", r)
+            _stash_refresh(app)
+        })
         var bApply = btn("应用", "git stash apply <选中>（保留 stash）", 76, 26, true, func() { _stash_do(app, "apply") })
         var bPop = btn("弹出", "git stash pop <选中>（应用后删除）", 76, 26, false, func() { _stash_do(app, "pop") })
         var bDrop = btn("删除", "git stash drop <选中>", 76, 26, false, func() { _stash_do(app, "drop") })
         var bClose = btn("关闭", "关闭", 76, 26, false, func() { d.hide() })
+        row.add(bPush, {basis: 76, shrink: 0, align: 1})
         row.add(bApply, {basis: 76, shrink: 0, align: 1})
         row.add(bPop, {basis: 76, shrink: 0, align: 1})
         row.add(bDrop, {basis: 76, shrink: 0, align: 1})
@@ -316,36 +334,28 @@ export func build_scm(IdeApp app): VBox {
     })
     vb.add(msg, {basis: 54, shrink: 0, align: 3})
 
+    // ★ 2026-12-20（用户反馈"这里很难看"）：操作区从三排收窄成两排，按钮不再挤成
+    //   三行小方块。现在：
+    //   · 主操作一排：提交（实色）+ 暂存全部（等分宽度，窄栏也放得下）
+    //   · 次要操作一排：修订 / 推送 / 拉取（等分宽度）
+    //   · 原来的「暂存 / 弹出 / 列表」三个按钮收进「列表」浮层 —— 暂存(push)/弹出(pop)
+    //     本来就是 stash 操作，浮层里已有应用/弹出/删除，再加一个"暂存当前改动"入口即可，
+    //     不必在面板里单独占一排按钮。
     var actions = SDL3.createHBox({h: 32, pad_x: 10, pad_y: 3, spacing: 6})
-    var cm = btn("提交", "提交已暂存的更改（Ctrl+Enter）", 72, 26, true, func() {
+    var cm = btn("提交", "提交已暂存的更改（Ctrl+Enter）", 100, 26, true, func() {
         g_commitCb(app, msg.get_text())
     })
-    actions.add(cm, {basis: 72, shrink: 0, align: 1})
-    var sa = btn("+ 暂存全部", "git add -A", 92, 26, false, func() {
+    actions.add(cm, {grow: 1, shrink: 1, align: 1})
+    var sa = btn("暂存全部", "git add -A（把全部改动放入暂存区）", 100, 26, false, func() {
         g_stageCb(app, "", true)
     })
-    actions.add(sa, {basis: 92, shrink: 0, align: 1})
+    actions.add(sa, {grow: 1, shrink: 1, align: 1})
     vb.add(actions, {basis: 32, shrink: 0, align: 3})
 
-    // ★ 2026-12-15：两排小按钮（2 字标签保证左栏窄也能放下）
+    // 次要操作一排（等分宽度）：修订 / 推送 / 拉取
     var row2 = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 4})
     var bA = btn("修订", "修订上次提交（消息框有内容则改提交信息，空则沿用原信息）", 60, 24, false, func() {
         g_extraCb(app, "amend", msg.get_text())
-    })
-    var bS = btn("暂存", "git stash push -u（消息框非空则作为说明）", 60, 24, false, func() {
-        g_extraCb(app, "stash", msg.get_text())
-    })
-    var bP = btn("弹出", "git stash pop（最近一条）", 60, 24, false, func() {
-        g_extraCb(app, "pop", "")
-    })
-    row2.add(bA, {grow: 1, shrink: 1, align: 1})
-    row2.add(bS, {grow: 1, shrink: 1, align: 1})
-    row2.add(bP, {grow: 1, shrink: 1, align: 1})
-    vb.add(row2, {basis: 28, shrink: 0, align: 3})
-
-    var row3 = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 4})
-    var bL = btn("列表", "Stash 列表（应用 / 弹出 / 删除）", 60, 24, false, func() {
-        open_stash(app)
     })
     var bUp = btn("推送", "git push（后台执行，不阻塞界面）", 60, 24, false, func() {
         g_extraCb(app, "push", "")
@@ -353,10 +363,10 @@ export func build_scm(IdeApp app): VBox {
     var bDn = btn("拉取", "git pull --no-edit（后台执行，不阻塞界面）", 60, 24, false, func() {
         g_extraCb(app, "pull", "")
     })
-    row3.add(bL, {grow: 1, shrink: 1, align: 1})
-    row3.add(bUp, {grow: 1, shrink: 1, align: 1})
-    row3.add(bDn, {grow: 1, shrink: 1, align: 1})
-    vb.add(row3, {basis: 28, shrink: 0, align: 3})
+    row2.add(bA, {grow: 1, shrink: 1, align: 1})
+    row2.add(bUp, {grow: 1, shrink: 1, align: 1})
+    row2.add(bDn, {grow: 1, shrink: 1, align: 1})
+    vb.add(row2, {basis: 28, shrink: 0, align: 3})
 
     var p = new SCM()
     p.tree = tv
