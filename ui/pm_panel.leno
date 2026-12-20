@@ -53,8 +53,16 @@ struct PmLogin {
     Label hint
 }
 
+struct PmNewPkg {
+    OverlayDialog dlg
+    Edit name
+    Edit loc
+    Label hint
+}
+
 PmPanel? g_panel = null
 PmLogin? g_login = null
+PmNewPkg? g_newPkg = null
 VBox? g_pmRoot = null
 bool g_loggedIn = false
 string g_selName = ""
@@ -63,6 +71,7 @@ string g_selLatest = ""
 export func reset_for_rebuild() {
     g_panel = null
     g_login = null
+    g_newPkg = null
     g_pmRoot = null
     g_loggedIn = false
     g_selName = ""
@@ -523,30 +532,65 @@ export func install_project_deps(IdeApp app) {
 }
 
 // ==================== 新建包 / 发布 ====================
-export func new_package(IdeApp app) {
-    string base = g_defaultDirCb(app)
-    if base == "" { base = "." }
-    inputbox.ask(app, "新建 Leno 包（输入包名，保存到 " + base + "）", "", func(string name) {
-        string nm = name.trim()
-        if nm == "" { return }
+// 包名规则与 lenopm 一致：2–64 位小写字母/数字/_/-，首字符字母或数字
+func valid_pkg_name(string s): bool {
+    int n = s.byte_len()
+    if n < 2 or n > 64 { return false }
+    for 0:n - 1 to i {
+        int b = s.byte(i)
+        bool lower = b >= 97 and b <= 122
+        bool digit = b >= 48 and b <= 57
+        if i == 0 {
+            if not (lower or digit) { return false }
+        } else if not (lower or digit or b == 95 or b == 45) {
+            return false
+        }
+    }
+    return true
+}
+
+func do_new_package(IdeApp app) {
+    if not (g_newPkg is PmNewPkg) { return }
+    if g_newPkg is PmNewPkg => p {
+        string nm = p.name.get_text().trim()
+        string base = p.loc.get_text().trim()
+        if not valid_pkg_name(nm) {
+            p.hint.set_text("包名不合法：2–64 位小写字母/数字/_/-，首字符字母或数字")
+            return
+        }
+        if base == "" {
+            p.hint.set_text("请填写保存位置")
+            return
+        }
+        if not dirs.is_dir(base) {
+            try { dirs.mkdir_p(base) } catch e {
+                p.hint.set_text("保存位置无法创建：" + base)
+                return
+            }
+        }
+        string dir = dirs.join(base, nm)
+        if dirs.exists(dir) or files.exists(dir) {
+            p.hint.set_text("已存在同名目录：" + dir + "，请换包名或位置")
+            return
+        }
         string exe = leno_exe_path()
         string cmd = "\"" + exe + "\" --init \"" + nm + "\""
         if is_win() { cmd = "cd /d \"" + base + "\" && " + cmd }
         else { cmd = "cd \"" + base + "\" && " + cmd }
         ExecResult? rr = _exec(cmd, 60000)
         if rr == null {
-            app.set_status("新建包失败：无法启动 leno")
+            p.hint.set_text("新建包失败：无法启动 leno")
             return
         }
         string out = rr.output
         if rr.code != 0 {
+            p.hint.set_text("新建包失败：" + strings.take(out.trim(), 0, 140))
             pm_log(app, "新建包失败：" + strings.take(out.trim(), 0, 300))
-            app.set_status("新建包失败（详见日志）")
             return
         }
-        string dir = dirs.join(base, nm)
+        p.dlg.hide()
         pm_log(app, "已新建包：" + dir)
-        app.set_status("已新建包：" + nm)
+        app.set_status("已新建包：" + nm + " → " + base)
         g_openProjectCb(app, dir)
         string entry = dirs.join(dirs.join(dir, "src"), "main.leno")
         if files.exists(entry) {
@@ -555,7 +599,87 @@ export func new_package(IdeApp app) {
             string lib = dirs.join(dirs.join(dir, "lib"), nm + ".leno")
             if files.exists(lib) { g_openPathCb(app, lib) }
         }
-    })
+    }
+}
+
+export func new_package(IdeApp app) {
+    string base = g_defaultDirCb(app)
+    if base == "" { base = "." }
+    if g_newPkg == null {
+        var d = SDL3.createOverlayDialog({
+            w: 520, h: 286, title: "新建 Leno 包",
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 15.0,
+            close_hover_color: th.MUTED, dismiss_on_scrim: false
+        })
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 520, h: 248, pad_x: 22, pad_y: 10, spacing: 5})
+        vb.add(SDL3.createLabel({text: "包名（小写字母/数字/_/-，如 my-pkg）",
+                                 font_size: 11.5, text_color: th.MUTED}),
+               {basis: 18, shrink: 0, align: 0})
+        var ne = SDL3.createEdit({
+            h: 30, font_size: 13.0, bg_color: th.BG_INPUT, text_color: th.TEXT,
+            border: true, border_color: th.LINE, radius: 4, placeholder: "my-package"
+        })
+        vb.add(ne, {basis: 30, shrink: 0, align: 3})
+
+        vb.add(SDL3.createLabel({text: "保存位置（包会创建为 <位置>\\<包名>）",
+                                 font_size: 11.5, text_color: th.MUTED}),
+               {basis: 18, shrink: 0, align: 0})
+        var lrow = SDL3.createHBox({h: 32, pad_x: 0, pad_y: 1, spacing: 6})
+        var le = SDL3.createEdit({
+            h: 30, font_size: 13.0, bg_color: th.BG_INPUT, text_color: th.TEXT,
+            border: true, border_color: th.LINE, radius: 4, placeholder: "选择或输入目录"
+        })
+        lrow.add(le, {grow: 1, shrink: 1, align: 1})
+        var browse = SDL3.createButton({
+            text: "浏览…", w: 66, h: 30, font_size: 12.5,
+            bg_color: th.BG_PANEL2, text_color: th.TEXT, border: false, radius: 4
+        })
+        browse.on_click(func() {
+            SDL3.showOpenFolderDialog(app.win, func(Array[string] paths, int filter) {
+                if paths.len() > 0 { le.set_text(paths[0]) }
+            }, {default_location: le.get_text()})
+        })
+        lrow.add(browse, {basis: 66, shrink: 0, align: 1})
+        vb.add(lrow, {basis: 32, shrink: 0, align: 3})
+
+        var hint = SDL3.createLabel({
+            text: "会执行 leno --init <包名> 生成包骨架并打开",
+            font_size: 11.0, text_color: th.MUTED, wrap: true, max_w: 470
+        })
+        vb.add(hint, {basis: 30, shrink: 0, align: 0})
+
+        var row = SDL3.createHBox({pad_x: 0, pad_y: 4, spacing: 10, justify: 2})
+        var cancel = SDL3.createButton({
+            text: "取消", w: 86, h: 32, font_size: 13.5,
+            bg_color: th.BG_PANEL2, text_color: th.TEXT, border: false, radius: 4
+        })
+        cancel.on_click(func() { d.hide() })
+        row.add(cancel, {basis: 86, shrink: 0})
+        var okb = SDL3.createButton({
+            text: "创建", w: 96, h: 32, font_size: 13.5,
+            bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF, border: false, radius: 4
+        })
+        okb.on_click(func() { do_new_package(app) })
+        row.add(okb, {basis: 96, shrink: 0})
+        vb.add(row, {basis: 42, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        var p = new PmNewPkg()
+        p.dlg = d
+        p.name = ne
+        p.loc = le
+        p.hint = hint
+        g_newPkg = p
+        app.win.addOverlayDialog(d)
+    }
+    if g_newPkg is PmNewPkg => p {
+        p.name.set_text("")
+        p.loc.set_text(base)
+        p.hint.set_text("会执行 leno --init <包名> 生成包骨架并打开")
+        p.dlg.show()
+        p.name.focus()
+    }
 }
 
 export func publish_current(IdeApp app) {

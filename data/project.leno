@@ -91,6 +91,12 @@ export func load_toml(string root): ProjectInfo {
     if info.entry == "" and files.exists(dirs.join(root, "main.leno")) {
         info.entry = "main.leno"
     }
+    // ★ 2026-12-20：`leno --init` 生成的入口在 src/main.leno（根目录没有 main.leno）
+    //   ⇒ 之前打开这类包工程后点「运行工程」会报"工程没有可运行入口"（且首次打开还会
+    //   生成 entry 为空的 *.lenoide）。这里按同样的优先级兜底 src/main.leno。
+    if info.entry == "" and files.exists(dirs.join(root, "src/main.leno")) {
+        info.entry = "src/main.leno"
+    }
     return info
 }
 
