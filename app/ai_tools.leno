@@ -1,6 +1,8 @@
 // app/ai_tools.leno —— AI 助手的文件工具（2026-12-19）
 //
-// 只在工程根目录内操作；所有路径统一走 abspath + 小写比较，拒绝 `..` 逃出工程。
+// 写操作只在工程根目录内操作；所有路径统一走 abspath + 小写比较，拒绝 `..` 逃出工程。
+// ★ 2026-12-21：只读工具额外放行"用户在对话里显式给出的绝对路径"（如文档站目录
+//   D:\Cleno\LenoDocsSrc）—— 之前这类路径虽然真实存在，却被判成"目录不存在"反复失败 ✗。
 // 返回 Dict：{ok, output(给模型), title, detail(给界面), added, removed, path}
 //   · output 给模型读；title/detail/added/removed 只用于 UI 动作行展示。
 // 注意：files.read/write 是字节安全读写；文本编辑按 `\n` 处理，写回保留原 CRLF。
@@ -43,25 +45,37 @@ func _between(string full, string base): bool {
 // 如 "LenoSDL3/lib/sdl_ring.leno"）—— AI 查「这个控件 API 存在吗」要有源码可看才行。
 // ★ 2026-12-19：兼容模型把路径写成 "leno/leno_module/LenoSDL3/lib/..." 或带反斜杠/
 //   "./" 前缀的写法（之前直接 join sdkRoot 会拼出不存在的路径 ⇒ 反复"目录不存在" ✗）。
-// 写操作（edit_file/write_file）仍然只认工程根，不会动框架模块源码。
-func resolve_read(string root, string sdkRoot, string rel): string {
+// ★ 2026-12-21：第三处放行 extraRoots —— 用户在对话里显式写出的绝对路径（文档站源码等）。
+//   只放行真实存在的路径，且不用于写操作（edit_file/write_file 仍只认工程根）。
+func resolve_read(string root, string sdkRoot, Array[string] extraRoots, string rel): string {
     string t = rel.trim().replace("\\", "/")
     while t.starts_with("./") { t = t.slice(2, t.len() - 1) }
     if t == "" { return "" }
     string p = resolve(root, t)
     if p != "" and (files.exists(p) or dirs.is_dir(p)) { return p }
-    if sdkRoot == "" { return "" }
     bool absolute = t.starts_with("/") or t.find(":") >= 0
-    Array[string] cands = []
-    if absolute { cands.add(t) } else { cands.add(dirs.join(sdkRoot, t)) }
-    string tl = t.to_lower()
-    string pre = "leno/leno_module/"
-    if not absolute and tl.starts_with(pre) {
-        cands.add(dirs.join(sdkRoot, t.slice(pre.len(), t.len() - 1)))
+    if sdkRoot != "" {
+        Array[string] cands = []
+        if absolute { cands.add(t) } else { cands.add(dirs.join(sdkRoot, t)) }
+        string tl = t.to_lower()
+        string pre = "leno/leno_module/"
+        if not absolute and tl.starts_with(pre) {
+            cands.add(dirs.join(sdkRoot, t.slice(pre.len(), t.len() - 1)))
+        }
+        for cands.len() to i {
+            string c = cands[i]
+            if _between(c, sdkRoot) and (files.exists(c) or dirs.is_dir(c)) { return dirs.abspath(c) }
+        }
     }
-    for cands.len() to i {
-        string c = cands[i]
-        if _between(c, sdkRoot) and (files.exists(c) or dirs.is_dir(c)) { return dirs.abspath(c) }
+    // 用户显式给出的目录：绝对路径直接认；相对路径按这些目录逐个解析。
+    if absolute {
+        string ap = dirs.abspath(t)
+        if files.exists(ap) or dirs.is_dir(ap) { return ap }
+    } else {
+        for extraRoots to er {
+            string ep = dirs.join(er, t)
+            if files.exists(ep) or dirs.is_dir(ep) { return dirs.abspath(ep) }
+        }
     }
     return ""
 }
@@ -113,8 +127,8 @@ func _rel_display(string root, string sdkRoot, string path): string {
 }
 
 // ── read_file(path, start?, end?) ──
-export func read_file(string root, string sdkRoot, Dict args): Dict {
-    string path = resolve_read(root, sdkRoot, _str2(args.get("path", "")))
+export func read_file(string root, string sdkRoot, Array[string] extraRoots, Dict args): Dict {
+    string path = resolve_read(root, sdkRoot, extraRoots, _str2(args.get("path", "")))
     if path == "" { return _err("路径不在工程目录或框架模块目录内，或文件不存在") }
     if dirs.is_dir(path) { return _err("目标是目录，不是文件") }
     if not files.exists(path) { return _err("文件不存在: " + path) }
@@ -144,11 +158,11 @@ export func read_file(string root, string sdkRoot, Dict args): Dict {
 }
 
 // ── list_dir(path?) ──
-export func list_dir(string root, string sdkRoot, Dict args): Dict {
+export func list_dir(string root, string sdkRoot, Array[string] extraRoots, Dict args): Dict {
     string rel = _str2(args.get("path", "."))
-    string path = resolve_read(root, sdkRoot, if rel == "" then "." else rel)
+    string path = resolve_read(root, sdkRoot, extraRoots, if rel == "" then "." else rel)
     if path == "" {
-        return _err("目录不存在: " + rel + "（可传工程内相对路径，或框架模块路径如 LenoSDL3/lib）")
+        return _err("目录不存在: " + rel + "（可传工程内相对路径、框架模块路径如 LenoSDL3/lib，或你在对话里给出的绝对路径）")
     }
     if not dirs.is_dir(path) {
         if files.exists(path) {
@@ -215,13 +229,13 @@ func _scan(string root, string sdkRoot, string dir, string qlow, Array[string] h
     }
 }
 
-export func search_files(string root, string sdkRoot, Dict args): Dict {
+export func search_files(string root, string sdkRoot, Array[string] extraRoots, Dict args): Dict {
     string q = _str2(args.get("query", "")).trim()
     if q == "" { return _err("query 不能为空") }
     string rel = _str2(args.get("path", "."))
-    string path = resolve_read(root, sdkRoot, if rel == "" then "." else rel)
+    string path = resolve_read(root, sdkRoot, extraRoots, if rel == "" then "." else rel)
     if path == "" {
-        return _err("路径不存在: " + rel + "（可传工程内路径，或框架模块路径如 LenoSDL3/lib）")
+        return _err("路径不存在: " + rel + "（可传工程内路径、框架模块路径如 LenoSDL3/lib，或你在对话里给出的绝对路径）")
     }
     Array[string] hits = []
     // ★ 2026-12-19：支持 path 直接传一个**文件**（模型常把文件当目录传进来，以前会报
@@ -483,10 +497,11 @@ export func run_command(string root, string sdkRoot, Dict args): Dict {
 }
 
 // ── 分发入口 ──
-export func run(string root, string sdkRoot, bool allowEdit, string name, Dict args): Dict {
-    if name == "read_file" { return read_file(root, sdkRoot, args) }
-    if name == "list_dir" { return list_dir(root, sdkRoot, args) }
-    if name == "search_files" { return search_files(root, sdkRoot, args) }
+export func run(string root, string sdkRoot, Array[string] extraRoots,
+                bool allowEdit, string name, Dict args): Dict {
+    if name == "read_file" { return read_file(root, sdkRoot, extraRoots, args) }
+    if name == "list_dir" { return list_dir(root, sdkRoot, extraRoots, args) }
+    if name == "search_files" { return search_files(root, sdkRoot, extraRoots, args) }
     if not allowEdit { return _err("未开启「允许 AI 修改文件」，拒绝写操作") }
     if name == "edit_file" { return edit_file(root, args) }
     if name == "write_file" { return write_file(root, args) }

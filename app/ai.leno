@@ -248,6 +248,39 @@ func _parse_fallback_message(Dict md, Channel ch, Atomic cancel, _AiStreamState 
     }
 }
 
+// ★ 2026-12-21：收集用户在对话里**显式写出的绝对路径目录**（如 "看这里 D:\Cleno\LenoDocsSrc"）。
+//   为什么补：只读文件工具原先只放行工程根 + 内置框架模块根，用户给的真实文档目录被判成
+//   "目录不存在"反复失败 ✗。只放行"用户自己写过的绝对路径"，不让模型凭空读机器上任意文件；
+//   写操作仍只认工程根（见 ai_tools.resolve_read / edit_file）。
+func _add_abs_dirs_from(Array[string] dst, string text) {
+    int i = 0
+    while i + 3 < text.len() {
+        string c = text.slice(i, i)
+        bool letter = (c >= "A" and c <= "Z") or (c >= "a" and c <= "z")
+        if letter and text.slice(i + 1, i + 1) == ":" {
+            string sep = text.slice(i + 2, i + 2)
+            if sep == "\\" or sep == "/" {
+                int j = i + 3
+                while j < text.len() {
+                    string ch = text.slice(j, j)
+                    if strings.find(" \t\n\r,;，。；、！？（）()[]{}<>\"'", ch, 0) >= 0 { break }
+                    j = j + 1
+                }
+                string cand = text.slice(i, j - 1).replace("\\", "/")
+                if dirs.is_dir(cand) {
+                    string norm = dirs.abspath(cand)
+                    bool dup = false
+                    for dst to d { if d.to_lower() == norm.to_lower() { dup = true; break } }
+                    if not dup { dst.add(norm) }
+                }
+                i = j
+                continue
+            }
+        }
+        i = i + 1
+    }
+}
+
 // OpenAI tools 定义。编辑/写入/运行命令只在允许 AI 改文件时下发。
 func _tool_defs(bool allowEdit): Array[Dict] {
     Array[Dict] defs = [
@@ -312,11 +345,21 @@ func _img_mime(string path): string {
 }
 
 func _ai_worker(string url, string apiKey, string model, string systemPrompt,
-                string context, string question, string root, string sdkRoot, bool allowEdit,
+                string context, string question, string root, string sdkRoot,
+                Array[string] extraRoots, bool allowEdit,
                 Array[Dict] history, Array[string] images, Channel ch, Atomic cancel) {
     try {
         if cancel.load() != 0 { return }   // 发请求前已被「停止」
         string sp = systemPrompt
+        if extraRoots.len() > 0 {
+            string dirsText = ""
+            for extraRoots to p {
+                if dirsText != "" { dirsText = dirsText + "、" }
+                dirsText = dirsText + p
+            }
+            sp = sp + "\n\n用户在对话里显式给出的只读目录（read_file/list_dir/search_files 可直接用绝对路径访问）：" +
+                 dirsText + "；写操作仍只能在工程目录内进行。"
+        }
         if root != "" {
             sp = sp + "\n\n你可以使用文件工具访问工程目录内的文件。工程根目录：" + root +
                  "\n规则：修改前先用 read_file 查看原文；edit_file 的 old_string 必须与原文完全一致；" +
@@ -465,7 +508,7 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
                 try { parsed = jsons.decode(targs) } catch e { parsed = {} }
                 Dict argsDict = if parsed is Dict then parsed as Dict else {}
                 if not _emit(ch, cancel, ["action", tname, argsDict]) { return }
-                var res = tools.run(root, sdkRoot, allowEdit, tname, argsDict)
+                var res = tools.run(root, sdkRoot, extraRoots, allowEdit, tname, argsDict)
                 if cancel.load() != 0 { return }   // 工具执行期间点了停止：不再上报结果/继续下一轮
                 if not _emit(ch, cancel, ["action_done", tname, argsDict, res]) { return }
                 if isEdit and _bool(res.get("ok", false)) and _str(res.get("path", "")) != "" {
@@ -1326,9 +1369,13 @@ func _send(IdeApp app) {
         g_cancel = cancel
         string root = g_rootProvider(app)
         string sdkRoot = g_sdkProvider(app)
+        // 本轮问题 + 历史消息里用户显式写过的绝对路径 ⇒ 只读工具放行（写操作仍锁工程根）
+        Array[string] extraRoots = []
+        _add_abs_dirs_from(extraRoots, question)
+        for hist to hm { _add_abs_dirs_from(extraRoots, _str(hm.get("content", ""))) }
         _reap_worker()
         var wt = threads.start(_ai_worker, url, key, model, cfg.aiSystemPrompt, context, question,
-                               root, sdkRoot, cfg.aiAllowFileEdit, hist, imgs, ch, cancel)
+                               root, sdkRoot, extraRoots, cfg.aiAllowFileEdit, hist, imgs, ch, cancel)
         g_worker = wt
         // 发送后清空待发图片附件
         g_images = []
