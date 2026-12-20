@@ -674,7 +674,7 @@ export func build_ui_list(IdeApp app): VBox {
     return vb
 }
 
-// 左栏外壳：两个页签（资源管理器 / UI 设计器）
+// 左栏外壳：三个页签（资源管理器 / UI 设计器 / 源代码管理）；包管理由活动栏图标切换到独立面板
 export func build_left_tabs(IdeApp app): TabControl {
     var tc = SDL3.createTabControl({
         tabs: ["资源管理器", "UI 设计器", "源代码管理"], active: 0, font_size: 11.5,

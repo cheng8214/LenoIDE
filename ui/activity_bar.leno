@@ -8,6 +8,7 @@ import "../app/app_ctx.leno" as ctx
 use ctx.IdeApp
 import "../app/app_actions.leno" as act
 import "scm_panel.leno" as scm
+import "pm_panel.leno" as pm
 import "theme.leno" as th
 
 Button? g_gitBtn = null
@@ -39,7 +40,8 @@ export func build_activity(IdeApp app): VBox {
         ["git",       "源代码管理"],
         ["debug",     "运行和调试 (F5)"],
         ["ext",       "扩展"],
-        ["ai",        "AI 助手 (Ctrl+Shift+I)"]
+        ["ai",        "AI 助手 (Ctrl+Shift+I)"],
+        ["package",   "包管理 (Ctrl+Shift+M)"]
     ]
     app.activity = []
     for defs.len() to i {
@@ -52,14 +54,31 @@ export func build_activity(IdeApp app): VBox {
         b.on_click(func() {
             for app.activity.len() to k { app.activity[k].set_selected(false) }
             b.set_selected(true)
-            if idx == 1 { act.search_project(app) }   // 搜索：打开「在工程中查找」
+            if idx == 0 {
+                // 资源管理器：恢复左栏页签并切回第 1 页
+                pm.restore_left(app)
+                if app.leftTabs is TabControl => lt { lt.set_active(0) }
+                app.set_status(tip)
+            }
+            eif idx == 1 {
+                // 搜索：切回资源管理器页并打开「在工程中查找」
+                pm.restore_left(app)
+                act.search_project(app)
+            }
             eif idx == 2 {
-                // 源代码管理：切到左栏第 3 页并刷新 git 状态
+                // 源代码管理：恢复左栏页签、切到第 3 页并刷新 git 状态
+                pm.restore_left(app)
                 if app.leftTabs is TabControl => lt { lt.set_active(2) }
                 app.outer.set_first_visible(true)
                 scm.refresh(app)
             }
-            eif idx == 5 { act.show_ai(app) }          // AI 助手：切到右栏第 4 页
+            eif idx == 5 {
+                act.show_ai(app)          // AI 助手：切到右栏第 4 页
+            }
+            eif idx == 6 {
+                // 包管理：左栏整块换成包管理面板（独立视图，不占左栏页签）
+                pm.show_in_left(app)
+            }
             else { app.set_status(tip) }
         })
         app.activity.add(b)

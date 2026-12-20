@@ -22,6 +22,7 @@ import "../ui/console.leno" as console
 import "../ui/side_panel.leno" as side
 import "ai.leno" as ai
 import "../ui/scm_panel.leno" as scm
+import "../ui/pm_panel.leno" as pm
 import "../ui/diff_view.leno" as diffview
 import "../lsp/client.leno" as lsp
 import "../ui/status_bar.leno" as statusbar
@@ -121,6 +122,15 @@ export func build(IdeApp app) {
     scm.on_extra(func(IdeApp a, string id, string text) { act.scm_extra(a, id, text) })
     scm.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
     scm.on_count(func(IdeApp a, int n) { activity.set_scm_count(n) })
+    // 包管理面板（leftTabs 第 4 页）：只注入业务回调，面板自身不反向 import app_actions
+    pm.on_root(func(IdeApp a): string { return act.project_root() })
+    pm.on_default_dir(func(IdeApp a): string { return act.default_dir() })
+    pm.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
+    pm.on_save(func(IdeApp a) { act.save_all(a) })
+    pm.on_open_path(func(IdeApp a, string p) { act.open_path(a, p) })
+    pm.on_open_project(func(IdeApp a, string dir) { act.open_project_dir(a, dir) })
+    // 面板本身不挂进左栏页签（4 个页签在窄左栏会被裁）；先建好，点活动栏图标时再换进 outer 左侧
+    pm.build_pm(app)
     diffview.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
     // AI 助手：只把"业务能力"注进去，AI 模块自己不 import editor / app_actions。
     // 上下文优先取选区（用户选中一段代码问 AI 是最常见场景），没有选区再给全文；

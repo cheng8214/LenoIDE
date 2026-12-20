@@ -148,6 +148,18 @@ export func build_title(IdeApp app) {
     var mBuild = mb.addMenu("构建")
     mb.addItem(mBuild, {label: "打包 / 发布（Windows 单文件）", id: "build", image: th.icon_path("build")})
 
+    // ★ 2026-12-20：包管理（lenopm）—— 左栏「包管理」页 + 常用动作入口
+    var mPkg = mb.addMenu("包")
+    mb.addItem(mPkg, {label: "打开包管理面板", id: "pm_open", shortcut: "Ctrl+Shift+M", image: th.icon_path("package")})
+    mb.addItem(mPkg, {label: "搜索包...", id: "pm_search", image: th.icon_path("search")})
+    mb.addSeparator(mPkg)
+    mb.addItem(mPkg, {label: "新建包...", id: "pm_new", image: th.icon_path("new")})
+    mb.addItem(mPkg, {label: "发布当前工程", id: "pm_publish", image: th.icon_path("build")})
+    mb.addSeparator(mPkg)
+    mb.addItem(mPkg, {label: "登录 / 退出登录", id: "pm_login", image: th.icon_path("about")})
+    mb.addItem(mPkg, {label: "注册账号（打开官网）", id: "pm_register", image: th.icon_path("open")})
+    mb.addItem(mPkg, {label: "刷新已安装包", id: "pm_refresh", image: th.icon_path("refresh")})
+
     var mHelp = mb.addMenu("帮助")
     mb.addItem(mHelp, {label: "关于 LenoIDE", id: "about", image: th.icon_path("about")})
 

@@ -153,6 +153,14 @@ func build_cmds() {
     g_cmds.add({"label": "停止", "key": "", "menu": "运行", "id": "stop"})
     g_cmds.add({"label": "检查代码（LSP）", "key": "", "menu": "运行", "id": "lsp_check"})
     g_cmds.add({"label": "打包 / 发布（Windows 单文件）", "key": "", "menu": "构建", "id": "build"})
+    // 包管理（lenopm）
+    g_cmds.add({"label": "包：打开包管理面板", "key": "Ctrl+Shift+M", "menu": "包", "id": "pm_open"})
+    g_cmds.add({"label": "包：搜索包…", "key": "", "menu": "包", "id": "pm_search"})
+    g_cmds.add({"label": "包：新建包…", "key": "", "menu": "包", "id": "pm_new"})
+    g_cmds.add({"label": "包：发布当前工程", "key": "", "menu": "包", "id": "pm_publish"})
+    g_cmds.add({"label": "包：登录 / 退出登录", "key": "", "menu": "包", "id": "pm_login"})
+    g_cmds.add({"label": "包：注册账号（打开官网注册页）", "key": "", "menu": "包", "id": "pm_register"})
+    g_cmds.add({"label": "包：刷新已安装", "key": "", "menu": "包", "id": "pm_refresh"})
     g_cmds.add({"label": "关于 LenoIDE", "key": "", "menu": "帮助", "id": "about"})
     g_cmds.add({"label": "退出 LenoIDE", "key": "Alt+F4", "menu": "文件", "id": "exit"})
 }

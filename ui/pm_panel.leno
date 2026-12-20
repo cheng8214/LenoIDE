@@ -1,0 +1,691 @@
+// ui/pm_panel.leno —— LenoIDE 包管理面板（左栏第 4 页）
+//
+// 底层统一调用工具链自带的 leno/lenopm.exe，并加 `--json` 拿机器可读输出：
+//   · 搜索/详情：lenopm search / info --json
+//   · 安装/卸载/项目依赖：lenopm install / uninstall --json
+//   · 登录状态：lenopm whoami --json；登录用 lenopm login <user> --password-file <tmp> --json
+//   · 发布：lenopm publish <工程根> --json
+// 业务动作（保存全部 / 打开工程 / 写日志 / 取工程根 / 默认目录）由 app_layout 注入回调，
+// 避免本模块反向 import app_actions 形成循环依赖（与 scm_panel 同一做法）。
+import "SDL3" as SDL3
+use SDL3.(VBox, HBox, TreeView, Label, Button, Edit, OverlayDialog)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../app/confirm.leno" as confirm
+import "../app/input_box.leno" as inputbox
+import "theme.leno" as th
+import "Sys" as Sys
+import dirs
+import files
+import strings
+import jsons
+
+// ==================== 注入的回调（app_layout 里装配） ====================
+var g_rootCb = func(IdeApp app): string { return "" }
+var g_defaultDirCb = func(IdeApp app): string { return "." }
+var g_logCb = func(IdeApp app, string msg) { }
+var g_saveCb = func(IdeApp app) { }
+var g_openPathCb = func(IdeApp app, string path) { }
+var g_openProjectCb = func(IdeApp app, string dir) { }
+
+export func on_root(func(IdeApp):string cb) { g_rootCb = cb }
+export func on_default_dir(func(IdeApp):string cb) { g_defaultDirCb = cb }
+export func on_log(func(IdeApp, string):void cb) { g_logCb = cb }
+export func on_save(func(IdeApp):void cb) { g_saveCb = cb }
+export func on_open_path(func(IdeApp, string):void cb) { g_openPathCb = cb }
+export func on_open_project(func(IdeApp, string):void cb) { g_openProjectCb = cb }
+
+// ==================== 状态 ====================
+struct PmPanel {
+    TreeView searchTree
+    TreeView instTree
+    Edit searchEdit
+    Label acctLbl
+    Label detailLbl
+    Label instLbl
+    Button acctBtn
+}
+
+struct PmLogin {
+    OverlayDialog dlg
+    Edit user
+    Edit pass
+    Label hint
+}
+
+PmPanel? g_panel = null
+PmLogin? g_login = null
+VBox? g_pmRoot = null
+bool g_loggedIn = false
+string g_selName = ""
+string g_selLatest = ""
+
+export func reset_for_rebuild() {
+    g_panel = null
+    g_login = null
+    g_pmRoot = null
+    g_loggedIn = false
+    g_selName = ""
+    g_selLatest = ""
+}
+
+// ==================== 小工具 ====================
+func is_win(): bool { return _os() == "windows" }
+
+func leno_exe_path(): string {
+    return dirs.join(dirs.dirname(_script()), if is_win() then "leno/leno.exe" else "leno/leno")
+}
+
+func lenopm_exe_path(): string {
+    return dirs.join(dirs.dirname(_script()), if is_win() then "leno/lenopm.exe" else "leno/lenopm")
+}
+
+func jstr(Dict d, string k): string {
+    var v = d.get(k, null)
+    if v == null { return "" }
+    if v is string { return v as string }
+    return _str(v)
+}
+
+func jbool(Dict d, string k): bool {
+    var v = d.get(k, null)
+    if v == null { return false }
+    if v is bool { return v as bool }
+    if v is int { return (v as int) != 0 }
+    return _str(v) == "true"
+}
+
+func pm_log(IdeApp app, string msg): void {
+    g_logCb(app, "[包管理] " + msg)
+}
+
+// 执行 lenopm <args> --json 并解析 JSON 结果；失败返回 {ok:false,error}
+func run_pm(Array[string] args, string cwd, int timeout_ms): Dict {
+    string exe = lenopm_exe_path()
+    if not files.exists(exe) {
+        return {ok: false, error: "找不到 " + exe + "（需与 leno.exe 放在同一工具链目录）"}
+    }
+    string cmd = "\"" + exe + "\""
+    for args to a {
+        cmd = cmd + " \"" + a + "\""
+    }
+    cmd = cmd + " \"--json\""
+    if cwd != "" {
+        if is_win() { cmd = "cd /d \"" + cwd + "\" && " + cmd }
+        else { cmd = "cd \"" + cwd + "\" && " + cmd }
+    }
+    ExecResult? rr = _exec(cmd, timeout_ms)
+    if rr == null { return {ok: false, error: "无法启动 lenopm.exe"} }
+    string out = rr.output
+    int code = rr.code
+    // 单文件首次运行可能先在 stderr 打一行解包提示；只截取最外层 JSON 对象
+    int first = strings.find(out, "{")
+    int last = out.rfind("}")
+    if first < 0 or last < first {
+        return {ok: false, error: "lenopm 没有返回 JSON（退出码 " + _str(code) + "）：" + strings.take(out.trim(), 0, 160)}
+    }
+    string js = strings.slice(out, first, last)
+    try {
+        var d = jsons.decode(js)
+        if d is Dict { return d as Dict }
+    } catch e {
+        return {ok: false, error: "解析 lenopm 输出失败：" + strings.take(out.trim(), 0, 160)}
+    }
+    return {ok: false, error: "lenopm 返回格式错误"}
+}
+
+func btn(string text, string tip, int w, int h, bool primary, func():void cb): Button {
+    var b = SDL3.createButton({
+        text: text, tip: tip, w: w, h: h, font_size: 11.5,
+        bg_color: if primary then th.ACCENT_SOLID else th.BG_PANEL2,
+        text_color: if primary then #FFFFFFFF else th.TEXT,
+        hover_color: if primary then th.ACCENT_SOLID else th.ACCENT_SOFT,
+        border: false, radius: 4, shadow: false
+    })
+    b.on_click(cb)
+    return b
+}
+
+// ==================== 账号状态 / 登录 ====================
+func refresh_account(IdeApp app) {
+    if not (g_panel is PmPanel) { return }
+    Dict r = run_pm(["whoami"], "", 15000)
+    if g_panel is PmPanel => p {
+        if jbool(r, "ok") and jbool(r, "logged_in") {
+            g_loggedIn = true
+            string un = jstr(r, "username")
+            string reg = jstr(r, "registry")
+            p.acctLbl.set_text("已登录：" + un)
+            p.acctLbl.set_tip("已登录：" + un + " @ " + reg)
+            p.acctBtn.set_text("退出")
+        } else {
+            g_loggedIn = false
+            p.acctLbl.set_text("未登录（点击登录）")
+            p.acctLbl.set_tip("未登录：点右侧按钮登录，或先运行 lenopm login")
+            p.acctBtn.set_text("登录")
+        }
+    }
+}
+
+func do_login_submit(IdeApp app) {
+    if not (g_login is PmLogin) { return }
+    if g_login is PmLogin => p {
+        string user = p.user.get_text().trim()
+        string pass = p.pass.get_text()
+        if user == "" or pass == "" {
+            p.hint.set_text("请输入用户名和密码")
+            return
+        }
+        string pwfile = dirs.join(_tmpdir(), "lenoide_pm_pw.txt")
+        try { files.write(pwfile, pass) } catch e {
+            p.hint.set_text("写临时密码文件失败：" + _str(e))
+            return
+        }
+        p.hint.set_text("正在登录…")
+        Dict r = run_pm(["login", user, "--password-file", pwfile], "", 30000)
+        try { files.delete(pwfile) } catch e2 {
+            print("[包管理] 删除临时密码文件失败：" + _str(e2) + "\n")
+        }
+        if jbool(r, "ok") {
+            p.pass.set_text("")
+            p.dlg.hide()
+            pm_log(app, "已登录：" + jstr(r, "username"))
+            app.set_status("已登录 lenopm：" + jstr(r, "username"))
+            refresh_account(app)
+        } else {
+            string err = jstr(r, "error")
+            if err == "" { err = "登录失败" }
+            p.hint.set_text("登录失败：" + err)
+        }
+    }
+}
+
+// 打开当前注册表的注册页（与论坛同一套账号；用系统默认浏览器打开）
+export func open_register(IdeApp app) {
+    Dict r = run_pm(["url"], "", 10000)
+    string url = jstr(r, "register_url")
+    if url == "" { url = "https://s4.v100.vip:19416/register" }
+    bool ok = Sys.openWith(url)
+    if g_login is PmLogin => p {
+        if ok {
+            p.hint.set_text("已在浏览器打开注册页：" + url + "（注册后回来登录）")
+        } else {
+            p.hint.set_text("打开浏览器失败，请手动访问：" + url)
+        }
+    }
+    if ok {
+        pm_log(app, "已打开注册页：" + url)
+        app.set_status("已打开注册页：" + url)
+    } else {
+        pm_log(app, "打开注册页失败：" + url)
+        app.set_status("打开注册页失败，请手动访问 " + url)
+    }
+}
+
+export func open_login(IdeApp app) {
+    if g_login == null {
+        var d = SDL3.createOverlayDialog({
+            w: 420, h: 244, title: "登录 lenopm 注册表",
+            bg_color: th.BG_PANEL, border_color: th.LINE,
+            text_color: th.TEXT, title_size: 14.5,
+            close_hover_color: th.MUTED, dismiss_on_scrim: false
+        })
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 420, h: 206, pad_x: 20, pad_y: 8, spacing: 5})
+        vb.add(SDL3.createLabel({text: "用户名", font_size: 11.5, text_color: th.MUTED}),
+               {basis: 18, shrink: 0, align: 0})
+        var ue = SDL3.createEdit({
+            h: 30, font_size: 13.0, bg_color: th.BG_INPUT, text_color: th.TEXT,
+            border: true, border_color: th.LINE, radius: 4,
+            placeholder: "官网注册的用户名"
+        })
+        vb.add(ue, {basis: 30, shrink: 0, align: 3})
+        vb.add(SDL3.createLabel({text: "密码", font_size: 11.5, text_color: th.MUTED}),
+               {basis: 18, shrink: 0, align: 0})
+        var pe = SDL3.createEdit({
+            h: 30, font_size: 13.0, bg_color: th.BG_INPUT, text_color: th.TEXT,
+            border: true, border_color: th.LINE, radius: 4, password: true,
+            placeholder: "密码（不回显）"
+        })
+        vb.add(pe, {basis: 30, shrink: 0, align: 3})
+        var hint = SDL3.createLabel({
+            text: "token 保存到 ~/.leno/pm_auth.json",
+            font_size: 11.0, text_color: th.MUTED, wrap: true, max_w: 380
+        })
+        vb.add(hint, {basis: 30, shrink: 0, align: 0})
+        var row = SDL3.createHBox({pad_x: 0, pad_y: 4, spacing: 8, justify: 2})
+        var regBtn = SDL3.createButton({
+            text: "注册账号", w: 92, h: 30, font_size: 13,
+            bg_color: th.BG_PANEL2, text_color: th.ACCENT, border: false, radius: 4,
+            tip: "没有账号？在浏览器打开官网注册页（与论坛共用同一账号）"
+        })
+        regBtn.on_click(func() { open_register(app) })
+        row.add(regBtn, {basis: 92, shrink: 0})
+        var cancel = SDL3.createButton({
+            text: "取消", w: 84, h: 30, font_size: 13,
+            bg_color: th.BG_PANEL2, text_color: th.TEXT, border: false, radius: 4
+        })
+        cancel.on_click(func() { d.hide() })
+        row.add(cancel, {basis: 84, shrink: 0})
+        var okb = SDL3.createButton({
+            text: "登录", w: 84, h: 30, font_size: 13,
+            bg_color: th.ACCENT_SOLID, text_color: #FFFFFFFF, border: false, radius: 4
+        })
+        okb.on_click(func() { do_login_submit(app) })
+        row.add(okb, {basis: 84, shrink: 0})
+        vb.add(row, {basis: 38, shrink: 0, align: 3})
+        d.set_body(vb)
+
+        var p = new PmLogin()
+        p.dlg = d
+        p.user = ue
+        p.pass = pe
+        p.hint = hint
+        g_login = p
+        app.win.addOverlayDialog(d)
+    }
+    if g_login is PmLogin => p {
+        p.hint.set_text("token 保存到 ~/.leno/pm_auth.json")
+        p.dlg.show()
+        p.user.focus()
+    }
+}
+
+export func login_or_logout(IdeApp app) {
+    if g_loggedIn {
+        confirm.ask(app, "退出 lenopm 登录并吊销当前 token？", func() {
+            Dict r = run_pm(["logout"], "", 30000)
+            g_loggedIn = false
+            if not jbool(r, "ok") {
+                pm_log(app, "退出登录提示：" + jstr(r, "error"))
+            }
+            pm_log(app, "已退出登录")
+            app.set_status("已退出 lenopm 登录")
+            refresh_account(app)
+        })
+        return
+    }
+    open_login(app)
+}
+
+// ==================== 已安装列表 ====================
+func refresh_installed(IdeApp app) {
+    if not (g_panel is PmPanel) { return }
+    Dict r = run_pm(["list"], "", 30000)
+    if not jbool(r, "ok") {
+        string err = jstr(r, "error")
+        if err == "" { err = "读取失败" }
+        pm_log(app, "读取已安装列表失败：" + err)
+        return
+    }
+    Array[Dict] items = []
+    Array pkgs = []
+    var pv = r.get("packages", null)
+    if pv is Array { pkgs = pv as Array }
+    for pkgs to item {
+        if not (item is Dict) { continue }
+        Dict d = item as Dict
+        items.add({
+            text: jstr(d, "name"), badge: jstr(d, "version"),
+            image: th.icon_path("package"),
+            tip: jstr(d, "name") + " " + jstr(d, "version") + "  " + jstr(d, "registry"),
+            data: d
+        })
+    }
+    if g_panel is PmPanel => p {
+        p.instTree.set_items(items)
+        p.instLbl.set_text("已安装（" + _str(items.len()) + "）")
+    }
+}
+
+export func refresh(IdeApp app) {
+    if not (g_panel is PmPanel) { return }
+    refresh_account(app)
+    refresh_installed(app)
+}
+
+// 活动栏「包管理」/ 菜单：把左栏整块换成包管理面板（不挤占原来的 3 个页签）
+export func show_in_left(IdeApp app) {
+    if g_pmRoot is VBox => vb {
+        app.outer.set_first(vb)
+        app.outer.set_first_visible(true)
+    }
+    refresh(app)
+}
+
+// 切回资源管理器 / 搜索 / 源代码管理时恢复原左栏页签
+export func restore_left(IdeApp app) {
+    app.outer.set_first(app.leftPanel)
+}
+
+export func focus_search(IdeApp app) {
+    if g_panel is PmPanel => p {
+        p.searchEdit.focus()
+    }
+}
+
+// 供命令面板/自检脚本用：填入关键词并立即搜索
+export func search_for(IdeApp app, string q) {
+    if g_panel is PmPanel => p {
+        p.searchEdit.set_text(q)
+        do_search(app)
+    }
+}
+
+// ==================== 搜索 / 安装 / 卸载 ====================
+func detail_text(Dict d, string name): string {
+    string ver = jstr(d, "latest_version")
+    string desc = jstr(d, "description")
+    if desc.len() > 60 { desc = desc.take(0, 60) + "…" }
+    string s = name + " " + ver
+    string owner = jstr(d, "owner")
+    if owner != "" { s = s + " · " + owner }
+    if desc != "" { s = s + "\n" + desc }
+    return s
+}
+
+func on_search_click(IdeApp app, TreeView tv, int id) {
+    Dict d = tv.get_data(id)
+    if d.len() == 0 { return }
+    g_selName = jstr(d, "name")
+    g_selLatest = jstr(d, "latest_version")
+    if g_panel is PmPanel => p {
+        p.detailLbl.set_text(detail_text(d, g_selName))
+    }
+    if g_selName != "" { app.set_status("选中包：" + g_selName + " " + g_selLatest) }
+}
+
+func do_search(IdeApp app) {
+    if not (g_panel is PmPanel) { return }
+    string q = ""
+    if g_panel is PmPanel => p { q = p.searchEdit.get_text().trim() }
+    app.set_status("正在搜索注册表" + (if q != "" then "：" + q else "") + " …")
+    Dict r = run_pm(["search", q], "", 30000)
+    if not jbool(r, "ok") {
+        string err = jstr(r, "error")
+        if err == "" { err = "搜索失败" }
+        pm_log(app, "搜索失败：" + err)
+        app.set_status("搜索失败（详见日志）")
+        if g_panel is PmPanel => p2 { p2.detailLbl.set_text("搜索失败：" + err) }
+        return
+    }
+    Array[Dict] items = []
+    Array pkgs = []
+    var pv = r.get("packages", null)
+    if pv is Array { pkgs = pv as Array }
+    for pkgs to item {
+        if not (item is Dict) { continue }
+        Dict d = item as Dict
+        items.add({
+            text: jstr(d, "name"), badge: jstr(d, "latest_version"),
+            image: th.icon_path("package"), tip: jstr(d, "description"), data: d
+        })
+    }
+    g_selName = ""
+    g_selLatest = ""
+    if g_panel is PmPanel => p {
+        p.searchTree.set_items(items)
+        if items.len() == 0 {
+            p.detailLbl.set_text("没有匹配的包")
+        } else {
+            p.detailLbl.set_text("共 " + _str(items.len()) + " 个包，选中查看详情")
+        }
+    }
+    app.set_status("搜索完成：" + _str(items.len()) + " 个包")
+}
+
+func install_spec(IdeApp app, string spec, string name) {
+    app.set_status("正在安装 " + spec + " …")
+    Dict r = run_pm(["install", spec], "", 120000)
+    if jbool(r, "ok") {
+        string ver = jstr(r, "version")
+        pm_log(app, "已安装 " + name + "@" + ver)
+        app.set_status("已安装 " + name + "@" + ver)
+        if g_panel is PmPanel => p {
+            p.detailLbl.set_text("已安装 " + name + "@" + ver)
+        }
+        refresh_installed(app)
+    } else {
+        string err = jstr(r, "error")
+        if err == "" { err = "未知错误" }
+        pm_log(app, "安装失败：" + spec + "：" + err)
+        app.set_status("安装失败（详见日志）")
+        if g_panel is PmPanel => p2 { p2.detailLbl.set_text("安装失败：" + err) }
+    }
+}
+
+func install_selected(IdeApp app) {
+    if g_selName == "" {
+        app.set_status("请先搜索并选中一个包")
+        return
+    }
+    install_spec(app, g_selName, g_selName)
+}
+
+func install_version_dialog(IdeApp app) {
+    if g_selName == "" {
+        app.set_status("请先搜索并选中一个包")
+        return
+    }
+    string name = g_selName
+    string initVer = g_selLatest
+    inputbox.ask(app, "安装 " + name + " 的版本（如 0.2.0）", initVer, func(string ver) {
+        string v = ver.trim()
+        if v == "" { return }
+        install_spec(app, name + "@" + v, name)
+    })
+}
+
+func uninstall_selected(IdeApp app) {
+    if not (g_panel is PmPanel) { return }
+    if g_panel is PmPanel => p {
+        int id = p.instTree.get_selected_id()
+        Dict d = p.instTree.get_data(id)
+        string name = jstr(d, "name")
+        if name == "" {
+            app.set_status("请先在已安装列表选中一个包")
+            return
+        }
+        confirm.ask(app, "卸载已安装的包 " + name + "？", func() {
+            Dict r = run_pm(["uninstall", name], "", 30000)
+            if jbool(r, "ok") {
+                pm_log(app, "已卸载：" + name)
+                app.set_status("已卸载：" + name)
+                refresh_installed(app)
+            } else {
+                string err = jstr(r, "error")
+                if err == "" { err = "卸载失败" }
+                pm_log(app, "卸载失败：" + name + "：" + err)
+                app.set_status("卸载失败（详见日志）")
+            }
+        })
+    }
+}
+
+export func install_project_deps(IdeApp app) {
+    string root = g_rootCb(app)
+    if root == "" {
+        app.set_status("没有打开工程")
+        return
+    }
+    app.set_status("正在安装工程依赖…")
+    Dict r = run_pm(["install"], root, 120000)
+    if jbool(r, "ok") {
+        string msg = "工程依赖安装完成"
+        pm_log(app, msg)
+        app.set_status(msg)
+        refresh_installed(app)
+    } else {
+        string err = jstr(r, "error")
+        if err == "" { err = "有依赖安装失败（详见日志）" }
+        pm_log(app, "工程依赖安装失败：" + err)
+        app.set_status("工程依赖安装失败（详见日志）")
+    }
+}
+
+// ==================== 新建包 / 发布 ====================
+export func new_package(IdeApp app) {
+    string base = g_defaultDirCb(app)
+    if base == "" { base = "." }
+    inputbox.ask(app, "新建 Leno 包（输入包名，保存到 " + base + "）", "", func(string name) {
+        string nm = name.trim()
+        if nm == "" { return }
+        string exe = leno_exe_path()
+        string cmd = "\"" + exe + "\" --init \"" + nm + "\""
+        if is_win() { cmd = "cd /d \"" + base + "\" && " + cmd }
+        else { cmd = "cd \"" + base + "\" && " + cmd }
+        ExecResult? rr = _exec(cmd, 60000)
+        if rr == null {
+            app.set_status("新建包失败：无法启动 leno")
+            return
+        }
+        string out = rr.output
+        if rr.code != 0 {
+            pm_log(app, "新建包失败：" + strings.take(out.trim(), 0, 300))
+            app.set_status("新建包失败（详见日志）")
+            return
+        }
+        string dir = dirs.join(base, nm)
+        pm_log(app, "已新建包：" + dir)
+        app.set_status("已新建包：" + nm)
+        g_openProjectCb(app, dir)
+        string entry = dirs.join(dirs.join(dir, "src"), "main.leno")
+        if files.exists(entry) {
+            g_openPathCb(app, entry)
+        } else {
+            string lib = dirs.join(dirs.join(dir, "lib"), nm + ".leno")
+            if files.exists(lib) { g_openPathCb(app, lib) }
+        }
+    })
+}
+
+export func publish_current(IdeApp app) {
+    string root = g_rootCb(app)
+    if root == "" {
+        app.set_status("没有打开工程，无法发布")
+        return
+    }
+    if not files.exists(dirs.join(root, "leno.toml")) {
+        app.set_status("当前工程没有 leno.toml，无法发布")
+        return
+    }
+    confirm.ask(app, "把当前工程发布到包注册表？", func() {
+        g_saveCb(app)
+        app.set_status("正在打包并发布…")
+        Dict r = run_pm(["publish", root], "", 120000)
+        if jbool(r, "ok") {
+            string msg = "发布成功：" + jstr(r, "name") + "@" + jstr(r, "version")
+            pm_log(app, msg + "  sha256=" + jstr(r, "sha256"))
+            app.set_status(msg)
+            if g_panel is PmPanel => p {
+                p.detailLbl.set_text(msg)
+            }
+        } else {
+            string err = jstr(r, "error")
+            if err == "" { err = "未知错误" }
+            pm_log(app, "发布失败：" + err)
+            app.set_status("发布失败（详见日志）")
+            if strings.has(err, "登录") { open_login(app) }
+        }
+    })
+}
+
+// ==================== 面板构建 ====================
+export func build_pm(IdeApp app): VBox {
+    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+
+    // 标题行
+    var head = SDL3.createHBox({h: 34, pad_x: 10, pad_y: 4, spacing: 8})
+    head.add(SDL3.createLabel({text: "包管理", font_size: 12.5,
+                               text_color: th.TEXT_BRIGHT, max_w: 200, truncate: 1}),
+             {grow: 1, shrink: 1, align: 1})
+    head.add(btn("↻", "刷新已安装包与登录状态", 28, 26, false, func() { refresh(app) }),
+             {basis: 28, shrink: 0, align: 1})
+    vb.add(head, {basis: 34, shrink: 0, align: 3})
+
+    // 账号行
+    var acct = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 6})
+    var acctLbl = SDL3.createLabel({text: "账号：未检查", font_size: 11.5,
+                                    text_color: th.MUTED, max_w: 180, truncate: 1})
+    acct.add(acctLbl, {grow: 1, shrink: 1, align: 1})
+    var acctBtn = btn("登录", "登录 / 退出 lenopm（token 存在 ~/.leno/pm_auth.json）", 50, 24, false, func() {
+        login_or_logout(app)
+    })
+    acct.add(acctBtn, {basis: 50, shrink: 0, align: 1})
+    vb.add(acct, {basis: 28, shrink: 0, align: 3})
+
+    // 搜索行
+    var srow = SDL3.createHBox({h: 32, pad_x: 10, pad_y: 3, spacing: 6})
+    var ed = SDL3.createEdit({
+        h: 28, font_size: 12.5, bg_color: th.BG_INPUT, text_color: th.TEXT,
+        border: true, border_color: th.LINE, radius: 4,
+        placeholder: "搜索注册表包名 / 关键词"
+    })
+    ed.on_enter(func() { do_search(app) })
+    srow.add(ed, {grow: 1, shrink: 1, align: 1})
+    srow.add(btn("搜索", "搜索注册表（留空列出全部）", 46, 26, true, func() { do_search(app) }),
+             {basis: 46, shrink: 0, align: 1})
+    vb.add(srow, {basis: 32, shrink: 0, align: 3})
+
+    // 搜索结果
+    var st = SDL3.createTreeView({
+        font_size: 12.5, item_h: 24, indent: 10, image_size: 16, image_gap: 6,
+        show_lines: false, bg_color: th.BG_PANEL, text_color: th.TEXT,
+        sel_color: th.ACCENT_SOFT, hover_color: th.BG_PANEL2, arrow_color: th.MUTED,
+        placeholder: "输入关键词后点「搜索」（回车）"
+    })
+    st.on_click(func(int id) { on_search_click(app, st, id) })
+    vb.add(st, {grow: 1, shrink: 1, align: 3})
+
+    var detail = SDL3.createLabel({text: "在结果里选中一个包查看详情", font_size: 11.5,
+                                   text_color: th.MUTED, wrap: true, max_w: 300})
+    vb.add(detail, {basis: 40, shrink: 0, align: 0})
+
+    var sact = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 6})
+    sact.add(btn("安装最新", "安装选中包的最新未撤回版本", 80, 24, true, func() { install_selected(app) }),
+             {grow: 1, shrink: 1, align: 1})
+    sact.add(btn("指定版本…", "输入版本号安装", 80, 24, false, func() { install_version_dialog(app) }),
+             {grow: 1, shrink: 1, align: 1})
+    vb.add(sact, {basis: 28, shrink: 0, align: 3})
+
+    // 已安装区
+    var ihead = SDL3.createHBox({h: 24, pad_x: 10, pad_y: 2, spacing: 6})
+    var instLbl = SDL3.createLabel({text: "已安装（0）", font_size: 11.5, text_color: th.TEXT_BRIGHT})
+    ihead.add(instLbl, {grow: 1, shrink: 1, align: 1})
+    vb.add(ihead, {basis: 24, shrink: 0, align: 3})
+
+    var it = SDL3.createTreeView({
+        font_size: 12.5, item_h: 24, indent: 10, image_size: 16, image_gap: 6,
+        show_lines: false, bg_color: th.BG_PANEL, text_color: th.TEXT,
+        sel_color: th.ACCENT_SOFT, hover_color: th.BG_PANEL2, arrow_color: th.MUTED,
+        placeholder: "（尚未安装任何包）"
+    })
+    vb.add(it, {grow: 1, shrink: 1, align: 3})
+
+    var iact = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 6})
+    iact.add(btn("卸载选中", "从本地缓存删除选中的包", 80, 24, false, func() { uninstall_selected(app) }),
+             {grow: 1, shrink: 1, align: 1})
+    iact.add(btn("项目依赖", "按当前工程 leno.toml 的 [dependencies] 安装", 80, 24, false, func() {
+        install_project_deps(app)
+    }), {grow: 1, shrink: 1, align: 1})
+    vb.add(iact, {basis: 28, shrink: 0, align: 3})
+
+    var pact = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 6})
+    pact.add(btn("新建包", "用 leno --init 新建包并打开", 80, 24, false, func() { new_package(app) }),
+             {grow: 1, shrink: 1, align: 1})
+    pact.add(btn("发布工程", "把当前打开工程打包发布到注册表", 80, 24, true, func() {
+        publish_current(app)
+    }), {grow: 1, shrink: 1, align: 1})
+    vb.add(pact, {basis: 28, shrink: 0, align: 3})
+
+    var p = new PmPanel()
+    p.searchTree = st
+    p.instTree = it
+    p.searchEdit = ed
+    p.acctLbl = acctLbl
+    p.detailLbl = detail
+    p.instLbl = instLbl
+    p.acctBtn = acctBtn
+    g_panel = p
+    g_pmRoot = vb
+    return vb
+}

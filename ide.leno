@@ -71,6 +71,8 @@ func setup_bindings(IdeApp app) {
     app.win.addShortcut("Ctrl+Shift+Backslash", func() { act.toggle_split(app) })
     // ★ 2026-12-19：AI 助手（活动栏 AI 图标同一入口）
     app.win.addShortcut("Ctrl+Shift+I", func() { act.show_ai(app) })
+    // ★ 2026-12-20：包管理面板（左栏第 4 页）
+    app.win.addShortcut("Ctrl+Shift+M", func() { act.menu(app, "包", "pm_open") })
 }
 
 main() {

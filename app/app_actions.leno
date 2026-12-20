@@ -1,12 +1,13 @@
 // app/app_actions.leno —— 菜单 / 工具栏 / 树节点的动作
 // 只改状态、不建控件。
 import "SDL3" as SDL3
-use SDL3.(HiSpan, Color, CompletionItem, MenuBar)
+use SDL3.(HiSpan, Color, CompletionItem, MenuBar, TabControl)
 import "FS" as fs
 use fs.Watcher
 import "Git" as git
 use git.GitResult
 import "../ui/scm_panel.leno" as scm
+import "../ui/pm_panel.leno" as pm
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "new_project.leno" as newproj
@@ -587,6 +588,18 @@ export func menu(IdeApp app, string menuName, string id) {
         return
     }
     if id == "build" { build(app); return }
+    // ★ 2026-12-20：包管理（lenopm）菜单 / 命令面板动作
+    if id == "pm_open" { open_pm_panel(app); return }
+    if id == "pm_search" {
+        open_pm_panel(app)
+        app.win.addTimerOnce(1, func() { pm.focus_search(app) })
+        return
+    }
+    if id == "pm_new" { open_pm_panel(app); pm.new_package(app); return }
+    if id == "pm_publish" { pm.publish_current(app); return }
+    if id == "pm_login" { open_pm_panel(app); pm.login_or_logout(app); return }
+    if id == "pm_register" { pm.open_register(app); return }
+    if id == "pm_refresh" { open_pm_panel(app); return }
     // ★ 2026-12-11：快速打开（Ctrl+P）/ 命令面板（Ctrl+Shift+P）
     if id == "quick_open" { palette.show_quick_open(app, g_projectRoot); return }
     if id == "command_palette" { palette.show_commands(app); return }
@@ -2666,6 +2679,12 @@ export func show_ai(IdeApp app) {
     app.set_status("AI 助手（Ctrl+Enter 发送；配置在 文件 → 选项 → AI 助手）")
 }
 
+// 包管理面板：菜单 / 命令面板 / 活动栏都往这里走（左栏整块换成包管理视图）
+func open_pm_panel(IdeApp app) {
+    pm.show_in_left(app)
+    app.set_status("包管理（Ctrl+Shift+M）")
+}
+
 // ==================== 源代码管理动作（2026-12-15）====================
 // LenoGit 门面把 git 输出解析好了，这里只负责：跑命令 → 写日志 → 刷新 SCM 面板。
 // 失败不弹框打断：结果（含 git 的 stderr）进「日志」页，状态栏给一句提示。
@@ -3218,6 +3237,7 @@ export func finish_theme_restart() {
     designer.reset_for_rebuild()
     diffview.reset_for_rebuild()
     scm.reset_for_rebuild()
+    pm.reset_for_rebuild()
     side.reset_for_rebuild()
     bookmarks.reset_view_state()
     editor.reset_for_rebuild()
