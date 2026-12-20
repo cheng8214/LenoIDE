@@ -956,8 +956,10 @@ func show_param_hint(IdeApp app, Dict sig, int active) {
     var ed = app.editor
     var cr = ed.get_caret_screen_rect()
     SDL3.tipSetWindow(app.win.getID())
-    // 锚点放在当前行**上方**：补全弹层在光标下方，两个浮层不会叠在一起
-    SDL3.tipReportSpansNow(PARAM_OWNER, tip, spans, cr[0], cr[1] - cr[2] - 26.0)
+    // ★ 2026-12-20：把**光标行矩形**交给框架摆气泡（原来自己减 cr[2]+26 的魔数，两行
+    //   签名气泡实际还是压住当前输入行，用户截图反馈）。框架按实测气泡高度放到行上方，
+    //   补全弹层在光标下方，两个浮层也不会叠在一起 ✓
+    SDL3.tipReportSpansRectNow(PARAM_OWNER, tip, spans, cr[0], cr[1], 0.0, cr[2])
 }
 
 func param_hint_tick(IdeApp app) {
