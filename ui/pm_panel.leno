@@ -14,6 +14,7 @@ use ctx.IdeApp
 import "../app/confirm.leno" as confirm
 import "../app/input_box.leno" as inputbox
 import "theme.leno" as th
+import "pm_detail.leno" as pmdetail
 import "Sys" as Sys
 import dirs
 import files
@@ -106,6 +107,27 @@ func jbool(Dict d, string k): bool {
 
 func pm_log(IdeApp app, string msg): void {
     g_logCb(app, "[包管理] " + msg)
+}
+
+// 面板内直接显示结果/错误（不再只给一句"详见日志"让用户去翻）：
+//   详情行 + 状态栏 + 日志页都写；失败时同时切到底部「日志」页，完整信息一眼可见。
+func show_ok(IdeApp app, string msg): void {
+    pm_log(app, msg)
+    app.set_status(msg)
+    if g_panel is PmPanel => p {
+        p.detailLbl.set_text(msg)
+        p.detailLbl.set_tip(msg)
+    }
+}
+
+func show_err(IdeApp app, string msg): void {
+    pm_log(app, msg)
+    app.set_status(msg)
+    if g_panel is PmPanel => p {
+        p.detailLbl.set_text(msg)
+        p.detailLbl.set_tip(msg)
+    }
+    app.bottomTabs.set_active(1)     // 切到「日志」页，显示完整详情
 }
 
 // 执行 lenopm <args> --json 并解析 JSON 结果；失败返回 {ok:false,error}
@@ -295,7 +317,7 @@ export func open_login(IdeApp app) {
     if g_login is PmLogin => p {
         p.hint.set_text("token 保存到 ~/.leno/pm_auth.json")
         p.dlg.show()
-        p.user.focus()
+        app.win.focus_widget(p.user)
     }
 }
 
@@ -359,6 +381,10 @@ export func show_in_left(IdeApp app) {
         app.outer.set_first_visible(true)
     }
     refresh(app)
+    // 打开面板后直接聚焦搜索框，省得再点一下（也不怕键盘还落在编辑器里）
+    if g_panel is PmPanel => p {
+        app.win.focus_widget(p.searchEdit)
+    }
 }
 
 // 切回资源管理器 / 搜索 / 源代码管理时恢复原左栏页签
@@ -368,7 +394,10 @@ export func restore_left(IdeApp app) {
 
 export func focus_search(IdeApp app) {
     if g_panel is PmPanel => p {
-        p.searchEdit.focus()
+        // 必须走 window.focus_widget（同时更新窗口的 focusRef 焦点链）——
+        // 只调 Edit.focus() 只会把输入框 own 的 focused 置真（placeholder 消失），
+        // 但窗口键盘/文本事件仍投给旧焦点（编辑器），表现为「点进来/聚焦了却打不了字」。
+        app.win.focus_widget(p.searchEdit)
     }
 }
 
@@ -384,11 +413,10 @@ export func search_for(IdeApp app, string q) {
 func detail_text(Dict d, string name): string {
     string ver = jstr(d, "latest_version")
     string desc = jstr(d, "description")
-    if desc.len() > 60 { desc = desc.take(0, 60) + "…" }
     string s = name + " " + ver
     string owner = jstr(d, "owner")
     if owner != "" { s = s + " · " + owner }
-    if desc != "" { s = s + "\n" + desc }
+    if desc != "" { s = s + " · " + desc }
     return s
 }
 
@@ -398,9 +426,31 @@ func on_search_click(IdeApp app, TreeView tv, int id) {
     g_selName = jstr(d, "name")
     g_selLatest = jstr(d, "latest_version")
     if g_panel is PmPanel => p {
-        p.detailLbl.set_text(detail_text(d, g_selName))
+        string dt = detail_text(d, g_selName)
+        p.detailLbl.set_text(dt)
+        p.detailLbl.set_tip(dt)
     }
-    if g_selName != "" { app.set_status("选中包：" + g_selName + " " + g_selLatest) }
+    if g_selName != "" {
+        app.set_status("选中包：" + g_selName + " " + g_selLatest)
+        // 在编辑区开「包详情」只读页签（后台线程取详情，不阻塞）
+        pmdetail.open(app, g_selName)
+    }
+}
+
+// 点已安装列表里的包同样打开包详情页
+func on_inst_click(IdeApp app, TreeView tv, int id) {
+    Dict d = tv.get_data(id)
+    if d.len() == 0 { return }
+    string name = jstr(d, "name")
+    if name == "" { return }
+    g_selName = name
+    g_selLatest = jstr(d, "version")
+    if g_panel is PmPanel => p {
+        string dt = detail_text(d, name)
+        p.detailLbl.set_text(dt)
+        p.detailLbl.set_tip(dt)
+    }
+    pmdetail.open(app, name)
 }
 
 func do_search(IdeApp app) {
@@ -412,9 +462,7 @@ func do_search(IdeApp app) {
     if not jbool(r, "ok") {
         string err = jstr(r, "error")
         if err == "" { err = "搜索失败" }
-        pm_log(app, "搜索失败：" + err)
-        app.set_status("搜索失败（详见日志）")
-        if g_panel is PmPanel => p2 { p2.detailLbl.set_text("搜索失败：" + err) }
+        show_err(app, "搜索失败：" + err)
         return
     }
     Array[Dict] items = []
@@ -442,23 +490,26 @@ func do_search(IdeApp app) {
     app.set_status("搜索完成：" + _str(items.len()) + " 个包")
 }
 
-func install_spec(IdeApp app, string spec, string name) {
+func install_spec(IdeApp app, string spec, string name): bool {
     app.set_status("正在安装 " + spec + " …")
     Dict r = run_pm(["install", spec], "", 120000)
     if jbool(r, "ok") {
         string ver = jstr(r, "version")
-        pm_log(app, "已安装 " + name + "@" + ver)
-        app.set_status("已安装 " + name + "@" + ver)
-        if g_panel is PmPanel => p {
-            p.detailLbl.set_text("已安装 " + name + "@" + ver)
-        }
+        show_ok(app, "已安装 " + name + "@" + ver)
         refresh_installed(app)
+        return true
     } else {
         string err = jstr(r, "error")
         if err == "" { err = "未知错误" }
-        pm_log(app, "安装失败：" + spec + "：" + err)
-        app.set_status("安装失败（详见日志）")
-        if g_panel is PmPanel => p2 { p2.detailLbl.set_text("安装失败：" + err) }
+        show_err(app, "安装失败：" + spec + "：" + err)
+        return false
+    }
+}
+
+// 包详情页里点「安装」/「安装此版本」：装完顺便刷新详情页的下载数
+export func install_from_detail(IdeApp app, string spec, string name) {
+    if install_spec(app, spec, name) {
+        pmdetail.refresh_name(app, name)
     }
 }
 
@@ -497,14 +548,12 @@ func uninstall_selected(IdeApp app) {
         confirm.ask(app, "卸载已安装的包 " + name + "？", func() {
             Dict r = run_pm(["uninstall", name], "", 30000)
             if jbool(r, "ok") {
-                pm_log(app, "已卸载：" + name)
-                app.set_status("已卸载：" + name)
+                show_ok(app, "已卸载：" + name)
                 refresh_installed(app)
             } else {
                 string err = jstr(r, "error")
                 if err == "" { err = "卸载失败" }
-                pm_log(app, "卸载失败：" + name + "：" + err)
-                app.set_status("卸载失败（详见日志）")
+                show_err(app, "卸载失败：" + name + "：" + err)
             }
         })
     }
@@ -519,15 +568,12 @@ export func install_project_deps(IdeApp app) {
     app.set_status("正在安装工程依赖…")
     Dict r = run_pm(["install"], root, 120000)
     if jbool(r, "ok") {
-        string msg = "工程依赖安装完成"
-        pm_log(app, msg)
-        app.set_status(msg)
+        show_ok(app, "工程依赖安装完成")
         refresh_installed(app)
     } else {
         string err = jstr(r, "error")
         if err == "" { err = "有依赖安装失败（详见日志）" }
-        pm_log(app, "工程依赖安装失败：" + err)
-        app.set_status("工程依赖安装失败（详见日志）")
+        show_err(app, "工程依赖安装失败：" + err)
     }
 }
 
@@ -678,7 +724,7 @@ export func new_package(IdeApp app) {
         p.loc.set_text(base)
         p.hint.set_text("会执行 leno --init <包名> 生成包骨架并打开")
         p.dlg.show()
-        p.name.focus()
+        app.win.focus_widget(p.name)
     }
 }
 
@@ -697,17 +743,21 @@ export func publish_current(IdeApp app) {
         app.set_status("正在打包并发布…")
         Dict r = run_pm(["publish", root], "", 120000)
         if jbool(r, "ok") {
-            string msg = "发布成功：" + jstr(r, "name") + "@" + jstr(r, "version")
-            pm_log(app, msg + "  sha256=" + jstr(r, "sha256"))
-            app.set_status(msg)
+            string shortMsg = "发布成功：" + jstr(r, "name") + "@" + jstr(r, "version")
+            string fullMsg = shortMsg + "  sha256=" + jstr(r, "sha256")
+            app.set_status(shortMsg)
             if g_panel is PmPanel => p {
-                p.detailLbl.set_text(msg)
+                p.detailLbl.set_text(shortMsg)
+                p.detailLbl.set_tip(fullMsg)
             }
+            pm_log(app, fullMsg)
         } else {
             string err = jstr(r, "error")
             if err == "" { err = "未知错误" }
-            pm_log(app, "发布失败：" + err)
-            app.set_status("发布失败（详见日志）")
+            if strings.has(err, "版本已存在") {
+                err = err + "；请先修改 leno.toml 里的 version（例如升到 0.1.1）再发布"
+            }
+            show_err(app, "发布失败：" + err)
             if strings.has(err, "登录") { open_login(app) }
         }
     })
@@ -745,6 +795,9 @@ export func build_pm(IdeApp app): VBox {
         placeholder: "搜索注册表包名 / 关键词"
     })
     ed.on_enter(func() { do_search(app) })
+    // 点击输入框时再显式把窗口焦点指向它（双保险：即使某些情况下窗口的坐标聚焦没切过来，
+    //   这里也会把窗口焦点链 focusRef 强制切到输入框，避免"看起来聚焦了却打不了字"）。
+    ed.on_click(func() { app.win.focus_widget(ed) })
     srow.add(ed, {grow: 1, shrink: 1, align: 1})
     srow.add(btn("搜索", "搜索注册表（留空列出全部）", 46, 26, true, func() { do_search(app) }),
              {basis: 46, shrink: 0, align: 1})
@@ -760,9 +813,12 @@ export func build_pm(IdeApp app): VBox {
     st.on_click(func(int id) { on_search_click(app, st, id) })
     vb.add(st, {grow: 1, shrink: 1, align: 3})
 
+    // 单行省略号 + 悬停提示完整文本；完整结果也会写进底部「日志」页。
+    //   不换行是因为窄面板里长命令结果（如 sha256 / 报错）会画出固定行高、
+    //   压到下面的按钮上（用户实测遮住「安装最新」按钮）。
     var detail = SDL3.createLabel({text: "在结果里选中一个包查看详情", font_size: 11.5,
-                                   text_color: th.MUTED, wrap: true, max_w: 300})
-    vb.add(detail, {basis: 40, shrink: 0, align: 0})
+                                   text_color: th.MUTED, truncate: 1})
+    vb.add(detail, {basis: 22, shrink: 0, align: 0})
 
     var sact = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 6})
     sact.add(btn("安装最新", "安装选中包的最新未撤回版本", 80, 24, true, func() { install_selected(app) }),
@@ -783,6 +839,7 @@ export func build_pm(IdeApp app): VBox {
         sel_color: th.ACCENT_SOFT, hover_color: th.BG_PANEL2, arrow_color: th.MUTED,
         placeholder: "（尚未安装任何包）"
     })
+    it.on_click(func(int id) { on_inst_click(app, it, id) })
     vb.add(it, {grow: 1, shrink: 1, align: 3})
 
     var iact = SDL3.createHBox({h: 28, pad_x: 10, pad_y: 2, spacing: 6})

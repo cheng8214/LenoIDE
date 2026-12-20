@@ -8,6 +8,7 @@ import "Git" as git
 use git.GitResult
 import "../ui/scm_panel.leno" as scm
 import "../ui/pm_panel.leno" as pm
+import "../ui/pm_detail.leno" as pmdetail
 import "app_ctx.leno" as ctx
 use ctx.IdeApp
 import "new_project.leno" as newproj
@@ -3238,6 +3239,7 @@ export func finish_theme_restart() {
     diffview.reset_for_rebuild()
     scm.reset_for_rebuild()
     pm.reset_for_rebuild()
+    pmdetail.reset_for_rebuild()
     side.reset_for_rebuild()
     bookmarks.reset_view_state()
     editor.reset_for_rebuild()

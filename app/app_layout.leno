@@ -23,6 +23,7 @@ import "../ui/side_panel.leno" as side
 import "ai.leno" as ai
 import "../ui/scm_panel.leno" as scm
 import "../ui/pm_panel.leno" as pm
+import "../ui/pm_detail.leno" as pmdetail
 import "../ui/diff_view.leno" as diffview
 import "../lsp/client.leno" as lsp
 import "../ui/status_bar.leno" as statusbar
@@ -129,6 +130,9 @@ export func build(IdeApp app) {
     pm.on_save(func(IdeApp a) { act.save_all(a) })
     pm.on_open_path(func(IdeApp a, string p) { act.open_path(a, p) })
     pm.on_open_project(func(IdeApp a, string dir) { act.open_project_dir(a, dir) })
+    // 包详情页（编辑区只读页签）：安装按钮 / 日志回调同样在布局层注入，避免 pm_detail 反向 import
+    pmdetail.on_install(func(IdeApp a, string spec, string name) { pm.install_from_detail(a, spec, name) })
+    pmdetail.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })
     // 面板本身不挂进左栏页签（4 个页签在窄左栏会被裁）；先建好，点活动栏图标时再换进 outer 左侧
     pm.build_pm(app)
     diffview.on_log(func(IdeApp a, string msg) { act.log_write(a, msg) })

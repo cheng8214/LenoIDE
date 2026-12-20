@@ -1,0 +1,457 @@
+// ui/pm_detail.leno —— 包详情页（主编辑区只读页签）
+//
+// 交互：包管理面板里点搜索结果 / 已安装包 → 开「包详情 · <包名>」只读页签
+//   （与设计器/diff 同类 view 页，不参与编辑/保存/运行），显示简介、元信息、版本历史。
+// 性能：数据来自 lenopm info <包名> --json（网络请求），放到 worker 线程执行；
+//   主线程用 60ms 定时器 + Channel.try_receive 轮询收结果并更新控件，不阻塞 UI。
+//   已结束的 worker 统一用 reap_workers() 非阻塞回收（否则一直占着线程槽位）。
+// 依赖：安装动作通过 on_install 回调注入（app_layout → pm_panel.install_from_detail），
+//   本模块不反向 import pm_panel / app_actions，避免成环。
+import "SDL3" as SDL3
+use SDL3.(VBox, HBox, ScrollView, Label, Button, Edit)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "theme.leno" as th
+import "editor.leno" as editor
+import dirs
+import files
+import strings
+import jsons
+import times
+import threads
+
+struct PmDetailView {
+    string name = ""
+    string title = ""
+    VBox page
+    Label titleLbl
+    Label metaLbl
+    Label statusLbl
+    Edit descEdit
+    Label sectionLbl
+    VBox versBox
+    Button installBtn
+    Button refreshBtn
+    Channel? ch = null
+    int seq = 0
+    bool loading = false
+}
+
+Array[PmDetailView] g_details = []
+Array[Thread] g_workers = []
+int g_epoch = 0
+
+var g_installCb = func(IdeApp app, string spec, string name) { }
+var g_logCb = func(IdeApp app, string msg) { }
+
+export func on_install(func(IdeApp, string, string):void cb) { g_installCb = cb }
+export func on_log(func(IdeApp, string):void cb) { g_logCb = cb }
+
+export func reset_for_rebuild() {
+    g_epoch = g_epoch + 1
+    g_details = []
+}
+
+// ==================== 小工具 ====================
+func jstr(Dict d, string k): string {
+    var v = d.get(k, null)
+    if v == null { return "" }
+    if v is string { return v as string }
+    return _str(v)
+}
+
+func jbool(Dict d, string k): bool {
+    var v = d.get(k, null)
+    if v == null { return false }
+    if v is bool { return v as bool }
+    if v is int { return (v as int) != 0 }
+    return _str(v) == "true"
+}
+
+func jint(Dict d, string k): int {
+    try { return _int(jstr(d, k)) } catch e { return 0 }
+}
+
+func is_win(): bool { return _os() == "windows" }
+
+func lenopm_exe_path(): string {
+    string nm = if is_win() then "leno/lenopm.exe" else "leno/lenopm"
+    return dirs.join(dirs.dirname(_script()), nm)
+}
+
+func find_idx(string name): int {
+    for g_details.len() to i {
+        if g_details[i].name == name { return i }
+    }
+    return -1
+}
+
+// 非阻塞回收已结束的 worker（join_for(0)），避免线程句柄/栈一直留在 VM 里
+func reap_workers() {
+    int i = 0
+    while i < g_workers.len() {
+        Thread t = g_workers[i]
+        if t.state() != "running" {
+            try { t.join_for(0) } catch e {
+                print("[包详情] 回收线程失败：" + _str(e) + "\n")
+            }
+            g_workers.remove(i)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+// ==================== worker 线程：后台跑 lenopm info ====================
+func _info_worker(Channel ch, string name, string exe) {
+    string cmd = "\"" + exe + "\" \"info\" \"" + name + "\" \"--json\""
+    try {
+        ExecResult? rr = _exec(cmd, 30000)
+        if rr == null {
+            ch.send(["error", "无法启动 lenopm.exe"])
+            return
+        }
+        string out = rr.output
+        int first = strings.find(out, "{")
+        int last = out.rfind("}")
+        if first < 0 or last < first {
+            ch.send(["error", "lenopm 没有返回 JSON（退出码 " + _str(rr.code) + "）："
+                + strings.take(out.trim(), 0, 160)])
+            return
+        }
+        string js = strings.slice(out, first, last)
+        var d = jsons.decode(js)
+        if d is Dict {
+            ch.send(["done", d as Dict])
+        } else {
+            ch.send(["error", "注册表响应不是 JSON 对象"])
+        }
+    } catch e {
+        ch.send(["error", "获取包信息异常：" + _str(e)])
+    }
+}
+
+// ==================== 页面构建 ====================
+func small_btn(string text, string tip, int w, bool primary, func():void cb): Button {
+    var b = SDL3.createButton({
+        text: text, tip: tip, w: w, h: 28, font_size: 12.5,
+        bg_color: if primary then th.ACCENT_SOLID else th.BG_PANEL2,
+        text_color: if primary then #FFFFFFFF else th.TEXT,
+        hover_color: if primary then th.ACCENT_SOLID else th.ACCENT_SOFT,
+        border: false, radius: 4, shadow: false
+    })
+    b.on_click(cb)
+    return b
+}
+
+// ==================== 数据渲染 ====================
+// 注意：VBox 的子项自然高在 add() 时按控件当前 get_h() 捕获（布局不自动测高），
+//   所以卡片必须在创建时就算好 h，add 时也用同一个值做 basis，否则高度变 0 看不见。
+func build_version_card(IdeApp app, PmDetailView st, Dict v): VBox {
+    string ver = jstr(v, "version")
+    bool yanked = jbool(v, "yanked")
+    int ts = jint(v, "created_at")
+    string when = if ts > 0 then times.format(ts, "%Y-%m-%d %H:%M") else ""
+    string meta = when + (if when != "" then "  ·  " else "")
+        + strings.fmt_size(jint(v, "size_bytes")) + "  ·  下载 " + _str(jint(v, "download_count"))
+    string desc = jstr(v, "description")
+    string authors = jstr(v, "authors")
+    string lv = jstr(v, "leno_version")
+    string sub = ""
+    if authors != "" { sub = "作者：" + authors }
+    if lv != "" {
+        if sub != "" { sub = sub + "  ·  " }
+        sub = sub + "leno_version " + lv
+    }
+    string deps = jstr(v, "dependencies")
+    string sha = jstr(v, "sha256")
+
+    float cardH = 16.0 + 28.0
+    int rows = 1
+    if desc != "" { cardH = cardH + 18.0; rows = rows + 1 }
+    if sub != "" { cardH = cardH + 18.0; rows = rows + 1 }
+    if deps != "" { cardH = cardH + 18.0; rows = rows + 1 }
+    if sha != "" { cardH = cardH + 16.0; rows = rows + 1 }
+    cardH = cardH + 4.0 * (rows - 1)
+
+    var card = SDL3.createVBox({
+        h: cardH, pad_x: 12, pad_y: 8, spacing: 4,
+        bg_color: th.BG_PANEL, border: true, border_color: th.LINE, bg_radius: 6
+    })
+
+    var row = SDL3.createHBox({h: 28, pad_x: 0, pad_y: 0, spacing: 8})
+    var vl = SDL3.createLabel({text: ver, font_size: 14.0, text_color: th.TEXT_BRIGHT,
+                               truncate: 1})
+    vl.set_tip(ver)
+    row.add(vl, {basis: 96, shrink: 0, align: 1})
+    if yanked {
+        row.add(SDL3.createLabel({text: "[已撤回]", font_size: 11.5, text_color: th.RED}),
+                {basis: 56, shrink: 0, align: 1})
+    }
+    var ml = SDL3.createLabel({text: meta, font_size: 11.5, text_color: th.MUTED, truncate: 1})
+    ml.set_tip(meta)
+    row.add(ml, {grow: 1, shrink: 1, align: 1})
+    if not yanked {
+        string target = st.name + "@" + ver
+        var ib = SDL3.createButton({
+            text: "安装此版本", w: 86, h: 24, font_size: 12.0,
+            bg_color: th.BG_PANEL2, text_color: th.TEXT, hover_color: th.ACCENT_SOFT,
+            border: false, radius: 4, shadow: false, tip: "安装 " + target
+        })
+        ib.on_click(func() { g_installCb(app, target, st.name) })
+        row.add(ib, {basis: 86, shrink: 0, align: 1})
+    }
+    card.add(row, {basis: 28, shrink: 0, align: 3})
+
+    if desc != "" {
+        var dl = SDL3.createLabel({text: desc, font_size: 12.0, text_color: th.TEXT, truncate: 1})
+        dl.set_tip(desc)
+        card.add(dl, {basis: 18, shrink: 0, align: 0})
+    }
+    if sub != "" {
+        var sl = SDL3.createLabel({text: sub, font_size: 11.5, text_color: th.MUTED, truncate: 1})
+        sl.set_tip(sub)
+        card.add(sl, {basis: 18, shrink: 0, align: 0})
+    }
+    if deps != "" {
+        string one = strings.replace(strings.replace(deps, "\n", " ; "), "\r", "")
+        var dpl = SDL3.createLabel({text: "依赖：" + one, font_size: 11.5,
+                                    text_color: th.MUTED, truncate: 1})
+        dpl.set_tip("依赖：\n" + deps)
+        card.add(dpl, {basis: 18, shrink: 0, align: 0})
+    }
+    if sha != "" {
+        var shl = SDL3.createLabel({text: "sha256 " + sha, font_size: 10.5,
+                                    text_color: th.DIM, truncate: 1})
+        shl.set_tip("sha256: " + sha)
+        card.add(shl, {basis: 16, shrink: 0, align: 0})
+    }
+    return card
+}
+
+func render_view(IdeApp app, PmDetailView st, Dict r) {
+    string name = jstr(r, "name")
+    if name == "" { name = st.name }
+    string latest = jstr(r, "latest_version")
+    st.titleLbl.set_text(name + (if latest != "" then "  " + latest else ""))
+    st.titleLbl.set_tip(name + " 最新版本 " + latest)
+
+    string meta = "所有者：" + jstr(r, "owner") + "  ·  许可证：" + jstr(r, "license")
+    meta = meta + "  ·  下载 " + _str(jint(r, "download_count")) + " 次"
+    int upd = jint(r, "updated_at")
+    if upd > 0 { meta = meta + "  ·  更新 " + times.format(upd, "%Y-%m-%d %H:%M") }
+    st.metaLbl.set_text(meta)
+    st.metaLbl.set_tip(meta)
+
+    string desc = jstr(r, "description")
+    string home = jstr(r, "homepage")
+    string kw = jstr(r, "keywords")
+    string full = desc
+    if home != "" { full = full + (if full != "" then "\n" else "") + "主页：" + home }
+    if kw != "" { full = full + (if full != "" then "\n" else "") + "关键词：" + kw }
+    if full == "" { full = "（没有填写描述）" }
+    st.descEdit.set_text(full)
+
+    st.versBox.reset()
+    Array vers = []
+    var vv = r.get("versions", null)
+    if vv is Array { vers = vv as Array }
+    st.sectionLbl.set_text("版本历史（" + _str(vers.len()) + "）")
+    if vers.len() == 0 {
+        st.versBox.add(SDL3.createLabel({text: "没有已发布的版本", font_size: 12.5,
+                                         text_color: th.MUTED}),
+                       {basis: 22, shrink: 0, align: 0})
+    }
+    for vers to item {
+        if item is Dict {
+            Dict v = item as Dict
+            var card = build_version_card(app, st, v)
+            st.versBox.add(card, {basis: card.get_h(), shrink: 0, align: 3})
+        }
+    }
+    st.statusLbl.set_text("已加载 · " + _str(vers.len()) + " 个版本")
+    st.statusLbl.set_text_color(th.MUTED)
+    st.statusLbl.set_tip("数据来自注册表 /api/pm/packages/" + name)
+    app.set_status("包详情：" + name + " · " + _str(vers.len()) + " 个版本")
+}
+
+func load_failed(IdeApp app, PmDetailView st, string msg) {
+    st.statusLbl.set_text("加载失败")
+    st.statusLbl.set_text_color(th.RED)
+    st.statusLbl.set_tip(msg)
+    st.versBox.reset()
+    st.sectionLbl.set_text("版本历史")
+    var el = SDL3.createLabel({text: "加载失败：" + msg, font_size: 12.5,
+                               text_color: th.RED, truncate: 1})
+    el.set_tip(msg)
+    st.versBox.add(el, {basis: 24, shrink: 0, align: 0})
+    g_logCb(app, "[包详情] " + st.name + " 加载失败：" + msg)
+    app.set_status("包详情加载失败：" + msg)
+}
+
+// 主线程轮询 worker 的结果（50ms 一拍；过期请求 / 页签已关 / 主题重建 直接放弃）
+func _poll(IdeApp app, PmDetailView st, int seq, int epoch) {
+    if epoch != g_epoch { return }
+    if st.seq != seq { return }
+    reap_workers()
+    bool open = false
+    for app.tabNames.len() to i {
+        if app.tabNames[i] == st.title { open = true; break }
+    }
+    if not open {
+        st.seq = st.seq + 1
+        st.ch = null
+        st.loading = false
+        return
+    }
+    var chv = st.ch
+    if not (chv is Channel) { return }
+    Channel ch = chv as Channel
+    var m = ch.try_receive()
+    if m == null {
+        app.win.addTimerOnce(50, func() { _poll(app, st, seq, epoch) })
+        return
+    }
+    st.ch = null
+    st.loading = false
+    app.win.addTimerOnce(120, func() { reap_workers() })
+    if not (m is Array) { load_failed(app, st, "后台返回格式错误"); return }
+    var a = m as Array
+    string tag = if a.len() >= 1 then _str(a[0]) else ""
+    if tag == "error" {
+        load_failed(app, st, if a.len() >= 2 then _str(a[1]) else "未知错误")
+        return
+    }
+    if tag == "done" and a.len() >= 2 and a[1] is Dict {
+        Dict r = a[1] as Dict
+        if jbool(r, "ok") {
+            render_view(app, st, r)
+        } else {
+            string err = jstr(r, "error")
+            if err == "" { err = "未知错误" }
+            load_failed(app, st, err)
+        }
+        return
+    }
+    load_failed(app, st, "后台返回内容不完整")
+}
+
+func begin_load(IdeApp app, PmDetailView st) {
+    reap_workers()
+    st.seq = st.seq + 1
+    int seq = st.seq
+    var ch = threads.channel(8)
+    st.ch = ch
+    st.loading = true
+    st.statusLbl.set_text("正在后台获取包信息…")
+    st.statusLbl.set_text_color(th.MUTED)
+    st.statusLbl.set_tip("请求 lenopm info " + st.name)
+    var wt = threads.start(_info_worker, ch, st.name, lenopm_exe_path())
+    g_workers.add(wt)
+    int epoch = g_epoch
+    app.win.addTimerOnce(60, func() { _poll(app, st, seq, epoch) })
+}
+
+func build_view(IdeApp app, string name, string title): PmDetailView {
+    PmDetailView st = new PmDetailView()
+    st.name = name
+    st.title = title
+
+    var page = SDL3.createVBox({pad_x: 24, pad_y: 18, spacing: 8})
+    st.page = page
+
+    var head = SDL3.createHBox({h: 32, pad_x: 0, pad_y: 0, spacing: 10})
+    var tl = SDL3.createLabel({text: name, font_size: 20.0, text_color: th.TEXT_BRIGHT,
+                               truncate: 1})
+    head.add(tl, {grow: 1, shrink: 1, align: 1})
+    var sl = SDL3.createLabel({text: "", font_size: 12.0, text_color: th.MUTED, truncate: 1})
+    head.add(sl, {basis: 200, shrink: 0, align: 1})
+    page.add(head, {basis: 32, shrink: 0, align: 3})
+
+    var ml = SDL3.createLabel({text: "", font_size: 12.5, text_color: th.MUTED, truncate: 1})
+    page.add(ml, {basis: 20, shrink: 0, align: 0})
+
+    // 描述用只读多行 Edit：长介绍可以滚动/选中复制，不会像 wrap Label 那样撑乱固定高度布局
+    var de = SDL3.createEdit({
+        multiline: true, readonly: true, wordWrap: true, font_size: 13.0,
+        bg_color: th.BG_CODE, text_color: th.TEXT, border: true,
+        border_color: th.LINE, radius: 4, placeholder: ""
+    })
+    page.add(de, {basis: 72, shrink: 0, align: 3})
+
+    var brow = SDL3.createHBox({h: 34, pad_x: 0, pad_y: 3, spacing: 8})
+    var ib = small_btn("安装最新版本", "安装 " + name + " 的最新未撤回版本", 116, true,
+                       func() { g_installCb(app, name, name) })
+    var rb = small_btn("刷新", "重新获取包信息", 68, false,
+                       func() { begin_load(app, st) })
+    brow.add(ib, {basis: 116, shrink: 0, align: 1})
+    brow.add(rb, {basis: 68, shrink: 0, align: 1})
+    page.add(brow, {basis: 34, shrink: 0, align: 3})
+
+    var sec = SDL3.createLabel({text: "版本历史", font_size: 13.5, text_color: th.TEXT_BRIGHT})
+    page.add(sec, {basis: 22, shrink: 0, align: 0})
+
+    var vsv = SDL3.createScrollView({
+        fit_w: true, bar_w: 8, bg_color: th.BG_CODE, border: false, radius: 0
+    })
+    var vbox = SDL3.createVBox({pad_x: 4, pad_y: 4, spacing: 10})
+    vsv.set_content(vbox)
+    page.add(vsv, {grow: 1, shrink: 1, align: 3})
+
+    st.titleLbl = tl
+    st.metaLbl = ml
+    st.statusLbl = sl
+    st.descEdit = de
+    st.sectionLbl = sec
+    st.versBox = vbox
+    st.installBtn = ib
+    st.refreshBtn = rb
+    return st
+}
+
+// ==================== 对外入口 ====================
+export func open(IdeApp app, string name) {
+    if name == "" { return }
+    reap_workers()
+    string title = "包详情 · " + name
+    // 已开过：切到已有页签并后台刷新
+    for app.tabNames.len() to i {
+        if app.tabNames[i] == title {
+            app.tabs.set_active(i)
+            app.activeTab = i
+            app.activeFile = title
+            if i < app.editors.len() { app.editor = app.editors[i] }
+            app.statusLeft.set_text(title)
+            int idx = find_idx(name)
+            if idx >= 0 {
+                var oldv = g_details[idx]
+                begin_load(app, oldv)
+            }
+            app.set_status("包详情：" + name)
+            return
+        }
+    }
+    PmDetailView st = build_view(app, name, title)
+    // 同名旧状态（页签被关后重新打开）：作废旧轮询再替换
+    int old = find_idx(name)
+    if old >= 0 {
+        var oldv = g_details[old]
+        oldv.seq = oldv.seq + 1
+        oldv.ch = null
+        g_details.remove(old)
+    }
+    g_details.add(st)
+    editor.add_view_page(app, title, "pmpkg://" + name, st.page)
+    if app.activeTab >= 0 { app.tabs.set_tab_icon(app.activeTab, th.icon_path("package")) }
+    app.set_status("正在获取包信息：" + name)
+    begin_load(app, st)
+}
+
+// 安装完成后刷新对应详情页（如果开着）：下载次数会变
+export func refresh_name(IdeApp app, string name) {
+    int idx = find_idx(name)
+    if idx >= 0 {
+        var st = g_details[idx]
+        begin_load(app, st)
+    }
+}
