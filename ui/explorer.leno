@@ -21,9 +21,11 @@ use SDL3.Splitter
 
 // 标题右侧的小图标按钮（工具栏同款做法）
 func toolBtn(string ico, string tip, func():void cb): Button {
-    // ⚠ 按钮和图标都要够大：22px 按钮 + 15px 图标时用户反馈"图标太小根本看不到" ⇒ 34/24
+    // ⚠ 22px 按钮 + 15px 图标时用户反馈"图标太小根本看不到" ⇒ 曾经放大到 34/24；
+    //   2026-12-20 用户反馈工具栏图标整体偏大 ⇒ 收到 28px 按钮 + 18px 图标
+    //   （比"太小"的 22/15 大一档，仍比 34/24 小一圈；纯图标按钮按 w-4/h-4 只留 2px 边距）
     var b = SDL3.createButton({
-        text: "", w: 34, h: 34, image_path: th.icon_path(ico), image_size: 24,
+        text: "", w: 28, h: 28, image_path: th.icon_path(ico), image_size: 18,
         image_tint: th.ICON_FG, bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
         border: false, shadow: false, radius: 4, tip: tip
     })
@@ -38,10 +40,11 @@ export func build_explorer(IdeApp app): VBox {
     head.add(SDL3.createLabel({text: "资源管理器", font_size: 11.5,
                                text_color: th.MUTED}), {grow: 1, shrink: 1, align: 3})
     // ★ 2026-12-06：标题右侧三个小按钮（新建文件 / 新建文件夹 / 刷新）
-    head.add(toolBtn("new_file", "新建文件", func() { act.explorer_new_file(app) }), {basis: 34, shrink: 0})
-    head.add(toolBtn("new_folder", "新建文件夹", func() { act.explorer_new_folder(app) }), {basis: 34, shrink: 0})
-    head.add(toolBtn("refresh", "刷新资源管理器", func() { act.explorer_refresh(app) }), {basis: 34, shrink: 0})
-    vb.add(head, {basis: 44, shrink: 0, align: 3})
+    //   ★ 2026-12-20：图标整体改小 —— 按钮 34→28、图标 24→18（见 toolBtn 注释）
+    head.add(toolBtn("new_file", "新建文件", func() { act.explorer_new_file(app) }), {basis: 28, shrink: 0})
+    head.add(toolBtn("new_folder", "新建文件夹", func() { act.explorer_new_folder(app) }), {basis: 28, shrink: 0})
+    head.add(toolBtn("refresh", "刷新资源管理器", func() { act.explorer_refresh(app) }), {basis: 28, shrink: 0})
+    vb.add(head, {basis: 38, shrink: 0, align: 3})
 
     app.explorer = SDL3.createTreeView({
         font_size: 12.5,
@@ -638,7 +641,7 @@ export func build_ui_list(IdeApp app): VBox {
     nb.on_click(func() { new_overlay(app) })
     head.add(nb, {basis: 72, shrink: 0, align: 3})
     var rf = toolBtn("refresh", "刷新 .ui 列表", func() { refresh_ui_list(app) })
-    head.add(rf, {basis: 30, shrink: 0, align: 3})
+    head.add(rf, {basis: 28, shrink: 0, align: 3})
     vb.add(head, {basis: 38, shrink: 0, align: 3})
 
     var tv = SDL3.createTreeView({
