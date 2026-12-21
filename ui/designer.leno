@@ -50,6 +50,9 @@ struct DNode {
     float w = 0.0
     float h = 0.0
     bool container = false
+    // 层级/自身 visible 的最终结果（父容器隐藏 ⇒ 子控件也隐藏，预览 = 运行时）
+    bool visible = true
+    int parent = -1              // 父节点在 g_nodes 里的下标（顶层 = -1）
 }
 
 Array[DNode] g_nodes = []
@@ -61,6 +64,66 @@ int g_sel = -1
 // ★ 2026-12-11：多选。g_sels 是"整组"，g_sel 是"主选中"（属性面板 / 拖柄 / 拖拽锚点）。
 //   单点时 g_sels = [g_sel]；Ctrl+点在组里增删。对齐工具条按整组算基准矩形。
 Array[int] g_sels = []
+// ★ 2026-12-21：设计态"隐藏页也能设计"——
+//   默认预览按 visible 过滤（不把几个页面叠在一起）；但当用户选中隐藏节点（右侧控件树/属性）时，
+//   临时把该隐藏分支显示出来，且若它是顶层隐藏容器（页面面板），还会把与它重叠的兄弟顶层容器
+//   一并藏掉（等价于切到那一页），这样每个页面都能在设计页里直接点/拖/改。
+int g_revealRoot = -1
+int g_isoRoot = -1
+
+func _is_descendant(int i, int root): bool {
+    if root < 0 or root >= g_nodes.len() or i < 0 or i >= g_nodes.len() { return false }
+    int cur = i
+    while cur >= 0 {
+        if cur == root { return true }
+        cur = g_nodes[cur].parent
+    }
+    return false
+}
+
+func _top_ancestor(int i): int {
+    int cur = i
+    while cur >= 0 and g_nodes[cur].parent >= 0 { cur = g_nodes[cur].parent }
+    return cur
+}
+
+func _rects_overlap(int a, int b): bool {
+    if a < 0 or b < 0 or a >= g_nodes.len() or b >= g_nodes.len() { return false }
+    return g_nodes[a].x < g_nodes[b].x + g_nodes[b].w
+       and g_nodes[a].x + g_nodes[a].w > g_nodes[b].x
+       and g_nodes[a].y < g_nodes[b].y + g_nodes[b].h
+       and g_nodes[a].y + g_nodes[a].h > g_nodes[b].y
+}
+
+// 按当前选中节点更新"临时显示分支"；返回是否发生变化（调用方据此标脏预览纹理）
+func _refresh_preview_reveal(): bool {
+    int nr = -1
+    int ni = -1
+    if g_sel >= 0 and g_sel < g_nodes.len() and not g_nodes[g_sel].visible {
+        int r = g_sel
+        while g_nodes[r].parent >= 0 and not g_nodes[g_nodes[r].parent].visible {
+            r = g_nodes[r].parent
+        }
+        nr = r
+        if g_nodes[r].depth == 0 and g_nodes[r].container { ni = r }
+    }
+    if nr == g_revealRoot and ni == g_isoRoot { return false }
+    g_revealRoot = nr
+    g_isoRoot = ni
+    return true
+}
+
+func _node_shown(int i): bool {
+    if i < 0 or i >= g_nodes.len() { return false }
+    if g_revealRoot >= 0 and _is_descendant(i, g_revealRoot) { return true }
+    if g_isoRoot >= 0 {
+        int top = _top_ancestor(i)
+        if top != g_isoRoot and g_nodes[top].container and _rects_overlap(top, g_isoRoot) {
+            return false
+        }
+    }
+    return g_nodes[i].visible
+}
 // 画布回调只给 (cx, cy, btn)，**不带修饰键** ⇒ 直接查 SDL 的全局修饰键状态
 //   （SDL3.modState()，滚轮/鼠标事件在框架里也是这么拿的）。SDL_KMOD_LCTRL=0x40 / RCTRL=0x80
 func _ctrl_down(): bool { return (SDL3.modState() & 192) != 0 }
@@ -992,6 +1055,19 @@ func _make_widget(string typ, Dict o): Widget? {
         case "ProgressBar" { return SDL3.createProgressBar(o) }
         case "ImageView"   { return SDL3.createImageView(o) }
         case "Canvas"      { return SDL3.createCanvas(o) }
+        // ★ 2026-12-21：Card 也是真控件（原来落到 null ⇒ 预览走 _draw_node 兜底框并画出 "Card" 字样，
+        //   和运行时的圆角白卡对不上；SignInHub 总览页两张卡片实测踩到）
+        case "Card"        { return SDL3.createCard(o) }
+        // ★ 2026-12-21：.ui 设计页其余控件也接上真控件（原来兜底画带类型名的框，
+        //   SignInHub 多页里的 ListBox / Toggle 预览和运行时对不上）
+        case "Toggle"      { return SDL3.createToggle(o) }
+        case "ListBox"     { return SDL3.createListBox(o) }
+        case "LinkButton"  { return SDL3.createLinkButton(o) }
+        case "SpinBox"     { return SDL3.createSpinBox(o) }
+        case "Separator"   { return SDL3.createSeparator(o) }
+        case "RingProgress"{ return SDL3.createRingProgress(o) }
+        case "GroupBox"    { return SDL3.createGroupBox(o) }
+        case "TabControl"  { return SDL3.createTabControl(o) }
         // ★ 2026-12-11：Table 进 .ui 后，设计页也要能预览（sdl_ui 已支持建 Table）
         case "Table"       { return SDL3.createTable(o) }
         default            { return null }        // 容器/未接的控件不建孤立件（几何由 _make_real 负责）
@@ -1279,6 +1355,7 @@ func _draw_real(Renderer r, float ww, float wh) {
         var rb = g_rw[i]
         if rb.w == null { continue }
         var nd = g_nodes[i]
+        if not _node_shown(i) { continue }
         rb.w.set_pos(g_ox / s + nd.x, g_oy / s + nd.y)
         rb.w.set_size(nd.w, nd.h)
         rb.w.render(r)
@@ -1520,6 +1597,7 @@ func _scene(Renderer r, bool skipReal) {
     r.setColor(th.LINE)
     r.drawRoundedRect(g_ox, g_oy, ww, wh, 6.0)
     for g_nodes.len() to i {
+        if not _node_shown(i) { continue }
         if skipReal and g_rw[i].w != null { continue }
         _draw_node(r, g_nodes[i])
     }
@@ -1559,6 +1637,7 @@ func _render_offscreen(Renderer r): bool {
         var rb = g_rw[i]
         if rb.w == null { continue }
         var nd = g_nodes[i]
+        if not _node_shown(i) { continue }
         rb.w.set_pos(nd.x, nd.y)
         rb.w.set_size(nd.w, nd.h)
         rb.w.render(r)
@@ -1693,6 +1772,7 @@ func _hit(float cx, float cy): int {
     for g_nodes.len() to i {
         int k = g_nodes.len() - 1 - i
         var n = g_nodes[k]
+        if not _node_shown(k) { continue }
         if dx >= n.x and dx <= n.x + n.w and dy >= n.y and dy <= n.y + n.h {
             return k
         }
@@ -1704,6 +1784,7 @@ func _hit(float cx, float cy): int {
 func _show_window_props(IdeApp app) {
     g_sel = -1
     g_sels = []
+    if _refresh_preview_reveal() { g_texDirty = true }
     side.refresh_widget_tree(app)
     string kind = if g_uiOverlay then "浮层" else "窗口"
     app.set_status(kind + " " + g_title + "  " + _str(_int(g_winW))
@@ -1719,12 +1800,14 @@ func _box_commit(IdeApp app) {
     int last = -1
     for g_nodes.len() to i {
         var n = g_nodes[i]
+        if not _node_shown(i) { continue }
         bool hit = n.x < x1 and n.x + n.w > x0 and n.y < y1 and n.y + n.h > y0
         if not hit { continue }
         if not _sel_in(i) { g_sels.add(i) }
         last = i
     }
     if last >= 0 { g_sel = last }
+    if _refresh_preview_reveal() { g_texDirty = true }
     if g_sel >= 0 { _show_selected(app) }
     else { side.refresh_widget_tree(app) }
     if g_sels.len() > 1 {
@@ -1737,6 +1820,7 @@ func _box_commit(IdeApp app) {
 
 func _show_selected(IdeApp app) {
     if g_sel < 0 or g_sel >= g_nodes.len() { return }
+    if _refresh_preview_reveal() { g_texDirty = true }
     var n = g_nodes[g_sel]
     if g_uiMode {
         // .ui 设计页：没有源码行可跳 ⇒ 右栏换成「窗口属性 / 控件属性」
@@ -3003,7 +3087,11 @@ func _json_props(Dict d): string {
 //   必然漂移（设计器能改的键，运行时可能根本不认 ⇒ "改了没反应"）。
 //   现在统一走 `SDL3.ui_opts`（框架那份，键表已按 SDL3.leno 的 @optkeys 放宽）⇒ 预览 = 运行时。
 func _opts_from_json(Dict d): Dict[string, any] {
-    return SDL3.ui_opts(d)
+    // ★ 2026-12-21：预览的显隐统一由设计器自己按层级算（_node_shown），
+    //   不能把 visible:false 交给真控件内部吞掉——否则选中隐藏页临时显示时真控件仍 reject。
+    Dict[string, any] o = SDL3.ui_opts(d)
+    o.remove("visible")
+    return o
 }
 
 // 布尔值（.ui 里可能是 bool，也可能被写成 "true" 字符串）
@@ -3055,7 +3143,8 @@ func _ui_attach(any parent, Widget w, Dict ad) {
     if parent is HBox => h { h.add(w, ad); return }
     if parent is VBox => v { v.add(w, ad); return }
     if parent is SDL3.AnchorBox => a { a.add(w, ad); return }
-    if parent is Panel => p { p.add(w); return }
+    // Panel 不挂真子控件：设计页逐节点按 _node_shown 决定画不画（挂进 Panel 会绕过显隐过滤
+    // 且同一控件被 Panel.render 与逐节点循环各画一遍）；运行时 Panel 才负责裁剪/隐藏子树。
 }
 
 // 任意控件的矩形：Widget 接口只有 get_w/get_h，x/y 得按具体类型取
@@ -3075,15 +3164,27 @@ func _rect_of(Widget w): Array[float] {
     eif w is SDL3.ImageView => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
     eif w is Canvas => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
     eif w is SDL3.ScrollView => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.Card => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.Toggle => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.ListBox => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.LinkButton => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.SpinBox => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.Separator => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.RingProgress => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.GroupBox => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
+    eif w is SDL3.TabControl => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
     eif w is SDL3.Table => b { return [b.get_x(), b.get_y(), b.get_w(), b.get_h()] }
     return [0.0, 0.0, w.get_w(), w.get_h()]
 }
 
-func _ui_walk(Array kids, int depth, any parent, string ptyp) {
+func _ui_walk(Array kids, int depth, any parent, string ptyp, bool parentVis, int parentIdx) {
     for kids to it {
         if not (it is Dict) { continue }
         Dict d = it as Dict
         string typ = _str(d.get("type", "Panel"))
+        // ★ 2026-12-21：预览要按 visible 过滤（父容器隐藏 ⇒ 子控件也隐藏，和运行时一致）。
+        //   原来所有控件都无条件画 ⇒ SignInHub 五个页面的控件全部叠在一起（截图实测）。
+        bool vis = parentVis and _vbool(d.get("visible", true), true)
         var nat = _default_size(typ)
         Widget? rw = _make_real(typ, _opts_from_json(d))
         float w = nat[0]
@@ -3111,16 +3212,19 @@ func _ui_walk(Array kids, int depth, any parent, string ptyp) {
 
         g_rw.add(rb)
         g_docs.add(d)
+        int myIdx = g_nodes.len()
         g_nodes.add(new DNode(line = 0, depth = depth, typ = typ,
                               name = _str(d.get("id", "")),
                               text = _str(d.get("text", "")),
                               props = _json_props(d), parentType = ptyp,
                               widx = g_rw.len() - 1,
                               x = x, y = y, w = w, h = h,
-                              container = _is_container(typ)))
+                              container = _is_container(typ),
+                              visible = vis,
+                              parent = parentIdx))
         var ck = d.get("children", null)
         if ck is Array {
-            _ui_walk(ck as Array, depth + 1, rw, typ)
+            _ui_walk(ck as Array, depth + 1, rw, typ, vis, myIdx)
         }
     }
 }
@@ -3129,6 +3233,9 @@ func _ui_walk(Array kids, int depth, any parent, string ptyp) {
 export func ui_load(string path) {
     // ★ 2026-12-11：换文件才清撤销栈/剪贴板；同文件的重载（每次改完都走这里）不能清
     bool newFile = (g_uiPath != path)
+    // ★ 2026-12-21：同文件重载（改属性/拖动写盘）保留"隐藏页单独预览"状态，否则改一下 x 就跳回默认页
+    bool hadReveal = (not newFile) and g_revealRoot >= 0
+    int savedSel = g_sel
     if g_uiMode or g_uiPath != "" {
         if newFile {
             g_dsbScrollX = 0.0
@@ -3142,6 +3249,8 @@ export func ui_load(string path) {
     g_docs = []
     g_sel = -1
     g_sels = []
+    g_revealRoot = -1
+    g_isoRoot = -1
     g_texDirty = true
     g_uiMode = true
     g_uiPath = path
@@ -3193,8 +3302,16 @@ export func ui_load(string path) {
     else { g_winBg = _hex(bgStr, #FFFFFFFF) }
     _apply_palette(g_title, g_winBg)
     var kids = g_uiDoc.get("children", null)
-    if kids is Array { _ui_walk(kids as Array, 0, null, "") }
+    if kids is Array { _ui_walk(kids as Array, 0, null, "", true, -1) }
     _relayout_all()      // 真控件建完 ⇒ 跑一次真布局再回读矩形（预览 = 运行时）
+    if hadReveal and savedSel >= 0 and savedSel < g_nodes.len() and not g_nodes[savedSel].visible {
+        int r = savedSel
+        while g_nodes[r].parent >= 0 and not g_nodes[g_nodes[r].parent].visible {
+            r = g_nodes[r].parent
+        }
+        g_revealRoot = r
+        if g_nodes[r].depth == 0 and g_nodes[r].container { g_isoRoot = r }
+    }
     g_texDirty = true
 }
 
@@ -4164,6 +4281,7 @@ export func ui_select(int idx) {
     // -1 = 窗口；-2 = 自绘标题栏；-3 = 菜单/菜单项；>=0 = 普通控件
     if idx < -3 or idx >= g_nodes.len() { return }
     g_sel = idx
+    _refresh_preview_reveal()
     g_texDirty = true
     SDL3.requestRedraw()
 }
@@ -4960,8 +5078,9 @@ func _ui_side_click(IdeApp app, Dict d): bool {
                        + "×" + _str(_int(g_winH + g_viewTop)))
     } else {
         var nd = g_nodes[idx]
+        string shownTip = if g_isoRoot == idx then "（隐藏页：单独预览，点可见区域/窗口空白回到默认页）" else ""
         app.set_status("设计：" + nd.typ + " " + nd.name
-                       + "  x=" + _str(_int(nd.x)) + ", y=" + _str(_int(nd.y)))
+                       + "  x=" + _str(_int(nd.x)) + ", y=" + _str(_int(nd.y)) + shownTip)
     }
     return true
 }
