@@ -52,6 +52,10 @@ export struct IdeApp {
     // ★ 2026-12-15：编辑区左右分屏的分隔条（单栏时 second 隐藏）
     Splitter? editorSplit = null
     bool splitEnabled = false
+    // ★ 2026-12-21：字节码分屏 —— 打开时 editorSplit 的第二个子控件换成本视图，
+    //   与"普通左右编辑分屏"互斥；关闭时换回 editor.group_wrap(1)。
+    VBox? bytecodePane = null
+    bool bytecodeOpen = false
 
     bool wantQuit = false
     bool showExplorer = true         // 视图 → 工程资源管理器（左栏上半）

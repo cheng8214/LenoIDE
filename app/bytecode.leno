@@ -1,0 +1,135 @@
+// app/bytecode.leno —— 当前 .leno 文件的字节码反汇编（2026-12-21）
+//
+// 为什么做：做指令级性能对齐 / 排查编译器产出时，光看源码看不出"这一行到底生成了什么"。
+//   Leno CLI 的 `--debug-out` 已经能导出带源码行号的反汇编，这里把它接进 IDE：
+//   生成 → 缓存（按 size+mtime）→ 解析成「源码行 ↔ 展示行」映射，供 UI 双向定位。
+//   只生成当前文件（顶层 chunk + 它自己的函数），不递归 import；只读，不改磁盘源码。
+import dirs
+import files
+import strings
+import "Sys" as Sys
+
+export struct BytecodeDoc {
+    string path = ""
+    string text = ""
+    int mtime = 0
+    int size = 0
+    int count = 0                 // 解析出的指令条数
+    Array[int] srcLines = []      // 展示行 → 源码行（1 起；-1 = 非指令行）
+    Dict rowsByLine = {}          // 源码行字符串 → 第一个展示行下标（0 起）
+    string error = ""
+}
+
+BytecodeDoc? g_cache = null
+
+func _digits(string s): bool {
+    if s.len() == 0 { return false }
+    for 0:s.len()-1 to i {
+        string c = s.slice(i, i)
+        if c < "0" or c > "9" { return false }
+    }
+    return true
+}
+
+func _leno_exe(): string {
+    string appDir = ""
+    try { appDir = dirs.dirname(_script()) } catch e { appDir = "" }
+    if appDir != "" {
+        string exe = dirs.join(appDir, if Sys.isWindows() then "leno/leno.exe" else "leno/leno")
+        if files.exists(exe) { return exe }
+    }
+    return if Sys.isWindows() then "leno.exe" else "leno"
+}
+
+func _parse(string text, string path, int mt, int sz): BytecodeDoc {
+    var doc = new BytecodeDoc()
+    doc.path = path
+    doc.text = text
+    doc.mtime = mt
+    doc.size = sz
+    Array[string] lines = text.lines()
+    for lines.len() to i {
+        // 函数段的指令行有 2 个前导空格（见 debug.c 的缩进），先去左空白再按列取。
+        string s = strings.trim_start(lines[i])
+        doc.srcLines.add(-1)
+        // 反汇编指令行格式：printf("%04d %4d ", offset, line)（见 src/debug.c）
+        //   "0000   20 OP_LOADK ..." ⇒ offset=[0..3]，line=[5..8]，指令从 10 起。
+        if s.len() < 10 { continue }
+        string off = s.slice(0, 3)
+        string lf = s.slice(5, 8).trim()
+        if not _digits(off) or not _digits(lf) { continue }
+        int ln = _int(lf)
+        doc.srcLines[i] = ln
+        doc.count = doc.count + 1
+        string key = _str(ln)
+        if doc.rowsByLine.get(key, null) == null { doc.rowsByLine[key] = i }
+    }
+    return doc
+}
+
+// 生成（force=true 强制重新 `--check --debug-out`）；失败时 BytecodeDoc.error 非空。
+export func build(string path, bool force): BytecodeDoc {
+    path = dirs.abspath(path)
+    int mt = 0
+    int sz = 0
+    try { var si = dirs.stat(path); mt = _int(si.mtime) } catch e { mt = 0 }
+    try { sz = files.size(path) } catch e { sz = 0 }
+    if not force {
+        if g_cache is BytecodeDoc => cached {
+            if cached.path == path and cached.mtime == mt and cached.size == sz and cached.error == "" {
+                return cached
+            }
+        }
+    }
+
+    string tmp = dirs.join(_tmpdir(), "lenoide_bytecode_" + _str(_pid()) + ".txt")
+    string cmd = "\"" + _leno_exe() + "\" --check --debug-out \"" + tmp + "\" \"" + path + "\""
+    var rr = _exec(cmd, 30000)
+    if rr == null {
+        var bad = new BytecodeDoc()
+        bad.path = path; bad.mtime = mt; bad.size = sz
+        bad.error = "无法启动 Leno CLI：" + cmd
+        g_cache = bad
+        return bad
+    }
+    string out = _str(rr.output)
+    if out.len() > 4000 { out = out.slice(out.len() - 4000, out.len() - 1) }
+    if rr.code != 0 {
+        var bad = new BytecodeDoc()
+        bad.path = path; bad.mtime = mt; bad.size = sz
+        bad.error = "编译失败（exit " + _str(rr.code) + "）：\n" + out
+        g_cache = bad
+        return bad
+    }
+    string text = ""
+    try { text = files.read(tmp).replace("\r\n", "\n").replace("\r", "\n") }
+    catch e {
+        var bad = new BytecodeDoc()
+        bad.path = path; bad.mtime = mt; bad.size = sz
+        bad.error = "读取反汇编失败：" + e.message + "\n" + out
+        g_cache = bad
+        return bad
+    }
+    try { files.delete(tmp) }
+    catch e2 { print("[bytecode] 临时文件删除失败: " + e2.message + "\n") }
+    var doc = _parse(text, path, mt, sz)
+    if doc.count == 0 { doc.error = "反汇编里没有指令（编译输出为空？）\n" + out }
+    g_cache = doc
+    return doc
+}
+
+// 源码行（1 起）→ 反汇编展示行（0 起）；找不到返回 -1。供 UI 定位/高亮。
+export func locate(int line1): int {
+    if g_cache is BytecodeDoc => d {
+        var v = d.rowsByLine.get(_str(line1), null)
+        if v == null { return -1 }
+        return _int(v)
+    }
+    return -1
+}
+
+// 当前缓存是否对应这个文件（UI 判断要不要重建映射）。
+export func is_current(string path): bool {
+    if g_cache is BytecodeDoc => d { return d.path == dirs.abspath(path) }
+    return false
+}

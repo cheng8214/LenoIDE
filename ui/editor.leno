@@ -86,6 +86,13 @@ export func set_split(bool v) {
     if g_crumbSplitBtns.len() > 0 { SDL3.requestRedraw() }
 }
 
+// ★ 2026-12-21：字节码视图占住 editorSplit 的第二个子控件时要能还原成普通编辑组。
+//   取组外壳（面包屑 + TabControl），app.* 投影逻辑完全不动。
+export func group_wrap(int gi): VBox {
+    if gi < 0 or gi >= g_groups.len() { return g_groups[0].wrap }
+    return g_groups[gi].wrap
+}
+
 // 把 app 的标量投影写回第 i 组（数组是引用，不必写回）
 func _save_scalars(IdeApp app, int i) {
     if i < 0 or i >= g_groups.len() { return }
@@ -686,7 +693,9 @@ export func open_file(IdeApp app, string path, string title) {
         mb.insertContextItem(ch, 1, {label: "查找引用", id: "lsp_refs", shortcut: "Shift+F12"})
         mb.insertContextSeparator(ch, 2)
         mb.insertContextItem(ch, 3, {label: "运行", id: "run_current", shortcut: "F5"})
-        mb.insertContextSeparator(ch, 4)
+        // ★ 2026-12-21：开发者工具（只对 .leno 生效，handler 里挡）—— 选中行 ↔ 字节码
+        mb.insertContextItem(ch, 4, {label: "查看选中行字节码", id: "bytecode_line"})
+        mb.insertContextSeparator(ch, 5)
     }
     e.on_context_select(func(string id) { g_onEditorCtx(app, id) })
     // ★ 2026-12-11：行号栏点击 = 切换书签（应用注入的回调）

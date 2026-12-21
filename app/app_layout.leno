@@ -18,6 +18,7 @@ import "../ui/activity_bar.leno" as activity
 import "../ui/explorer.leno" as explorer
 import "../ui/toolbox.leno" as toolbox
 import "../ui/editor.leno" as editor
+import "../ui/bytecode_view.leno" as bytecode
 import "../ui/console.leno" as console
 import "../ui/side_panel.leno" as side
 import "ai.leno" as ai
@@ -48,6 +49,8 @@ func build_editor_area(IdeApp app): SDL3.Splitter {
     })
     sp.set_first(build_center(app, 0))
     sp.set_second(build_center(app, 1))
+    // ★ 2026-12-21：字节码视图先建好但默认不挂；打开时替换第二个子控件，关闭时还原。
+    app.bytecodePane = bytecode.build(app)
     sp.set_second_visible(st.splitEnabled)   // 恢复上次分屏状态
     app.editorSplit = sp
     app.splitEnabled = st.splitEnabled
@@ -174,7 +177,10 @@ export func build(IdeApp app) {
         if id == "lsp_def" { act.goto_definition(a) }
         eif id == "lsp_refs" { act.find_references(a) }
         eif id == "run_current" { act.run(a) }
+        eif id == "bytecode_line" { act.show_bytecode(a) }
     })
+    // 点右侧字节码指令 → 左侧源码跳到对应行（0 起）
+    bytecode.on_jump(func(IdeApp a, int line0) { act.goto_source_line(a, line0) })
     // 面包屑条右上角按钮（diff 上/下跳改动 + 分屏）
     editor.on_crumb_action(func(IdeApp a, string id) {
         if id == "split" { act.toggle_split(a) }

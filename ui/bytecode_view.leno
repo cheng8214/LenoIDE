@@ -1,0 +1,164 @@
+// ui/bytecode_view.leno —— 右侧「字节码」只读分屏（2026-12-21）
+//
+// 和源码左栏双向定位：源码行 → 该行生成的指令；点指令 → 跳回源码行。
+// 数据来自 app/bytecode.leno（Leno CLI --debug-out 的反汇编文本 + 行号映射）。
+// 这里不碰 app_actions 的单组投影假设：本视图只是 editorSplit 的第二个子控件。
+import "SDL3" as SDL3
+use SDL3.(VBox, HBox, Label, Button, Edit)
+import "../app/app_ctx.leno" as ctx
+use ctx.IdeApp
+import "../app/bytecode.leno" as bc
+use bc.BytecodeDoc
+import "editor.leno" as editor
+import "theme.leno" as th
+import dirs
+import files
+
+Label? g_info = null
+Button? g_btnFilter = null
+Edit? g_list = null
+BytecodeDoc? g_doc = null
+string g_path = ""
+int g_line = 0
+bool g_onlyLine = false
+Array[int] g_rowSrc = []       // 展示行 → 源码行（1 起）
+var g_onJump = func(IdeApp app, int line0) { }
+
+export func on_jump(func(IdeApp, int):void cb) { g_onJump = cb }
+
+func _row_for(int line1): int {
+    for g_rowSrc.len() to i {
+        if g_rowSrc[i] == line1 { return i }
+    }
+    return -1
+}
+
+func _info_text(IdeApp app, BytecodeDoc d): string {
+    string tag = if g_onlyLine then "仅当前行" else "全部"
+    return dirs.basename(d.path) + " · L" + _str(g_line) + " · " +
+           _str(d.count) + " 指令 · " + tag
+}
+
+func _render(IdeApp app) {
+    if g_list is Edit => e { _render_to(app, e) }
+}
+
+func _render_to(IdeApp app, Edit e) {
+    if g_doc is BytecodeDoc => d {
+        if d.error != "" {
+            g_rowSrc = []
+            e.set_text("生成字节码失败：\n" + d.error)
+            return
+        }
+        Array[string] lines = d.text.lines()
+        Array[int] map = []
+        string text = ""
+        if g_onlyLine {
+            for d.srcLines.len() to i {
+                if d.srcLines[i] == g_line {
+                    map.add(i)
+                    text = text + lines[i] + "\n"
+                }
+            }
+            text = "源码第 " + _str(g_line) + " 行 · " + _str(map.len()) + " 条指令\n" + text
+        } else {
+            map = d.srcLines
+            text = d.text
+        }
+    g_rowSrc = map
+    e.set_text(text)
+    int row = _row_for(g_line)
+    if row < 0 { row = 0 }
+    e.set_cursor(row, 0)
+    if g_info is Label => lbl { lbl.set_text(_info_text(app, d)) }
+    if g_btnFilter is Button => b {
+        b.set_text(if g_onlyLine then "显示全部" else "只看当前行")
+    }
+    } else {
+        e.set_text("")
+        g_rowSrc = []
+    }
+}
+
+// 打开/刷新：path 为当前 .leno 文件，line1 是源码行（1 起）。
+export func show(IdeApp app, string path, int line1, bool force) {
+    if g_list is Edit => tmp {
+        var d = bc.build(path, force)
+        g_doc = d
+        g_path = d.path
+        g_line = line1
+        _render(app)
+        app.set_status(if d.error == "" then "字节码：已定位第 " + _str(line1) + " 行"
+                                      else "字节码生成失败（见右侧视图）")
+    }
+}
+
+// 源码光标移动时只挪右侧光标，不重新生成反汇编。
+export func sync_line(IdeApp app, int line1) {
+    if line1 == g_line { return }
+    g_line = line1
+    if g_info is Label => lbl {
+        if g_doc is BytecodeDoc => d { lbl.set_text(_info_text(app, d)) }
+    }
+    if g_list is Edit => e {
+        int row = _row_for(g_line)
+        if row >= 0 { e.set_cursor(row, 0) }
+    }
+}
+
+func _tick(IdeApp app) {
+    app.win.addTimerOnce(200, func() {
+        if app.bytecodeOpen and g_path != "" and editor.is_text_tab(app) {
+            string p = editor.active_path(app)
+            if p != "" and dirs.abspath(p) == g_path {
+                int ln = app.editor.get_cursor_line() + 1
+                if ln != g_line { sync_line(app, ln) }
+                // 源码保存后 mtime/size 变了 ⇒ 自动重建（bc.build 内部按 size+mtime 缓存）
+                if g_doc is BytecodeDoc => d {
+                    int mt = 0
+                    int sz = 0
+                    try { var si = dirs.stat(g_path); mt = _int(si.mtime) } catch e { mt = 0 }
+                    try { sz = files.size(g_path) } catch e2 { sz = 0 }
+                    if mt != d.mtime or sz != d.size { show(app, g_path, g_line, false) }
+                }
+            }
+        }
+        _tick(app)
+    })
+}
+
+export func build(IdeApp app): VBox {
+    var vb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    var hdr = SDL3.createHBox({pad_x: 6, pad_y: 4, spacing: 6})
+    g_info = SDL3.createLabel({text: "字节码"})
+    Button bFilter = SDL3.createButton({text: "只看当前行", w: 86, h: 24, font_size: 11.0})
+    g_btnFilter = bFilter
+    bFilter.on_click(func() {
+        g_onlyLine = not g_onlyLine
+        _render(app)
+    })
+    var bRefresh = SDL3.createButton({text: "刷新", w: 48, h: 24, font_size: 11.0})
+    bRefresh.on_click(func() {
+        if g_path != "" { show(app, g_path, g_line, true) }
+    })
+    hdr.add(g_info, {grow: 1, shrink: 1, align: 1})
+    hdr.add(bFilter, {grow: 0, shrink: 0, align: 1})
+    hdr.add(bRefresh, {grow: 0, shrink: 0, align: 1})
+
+    Edit lst = SDL3.createEdit({
+        multiline: true, readonly: true, font_size: 12.5, font_path: th.CODE_FONT,
+        bg_color: th.BG_INPUT, text_color: th.TEXT, border: false, wordWrap: false
+    })
+    g_list = lst
+    lst.on_click(func() {
+        int row = lst.get_cursor_line()
+        if row >= 0 and row < g_rowSrc.len() {
+            int src = g_rowSrc[row]
+            if src > 0 { g_onJump(app, src - 1) }
+        }
+    })
+    vb.add(hdr, {grow: 0, shrink: 0, align: 3})
+    vb.add(g_list, {grow: 1, shrink: 1, align: 3})
+    _tick(app)
+    return vb
+}

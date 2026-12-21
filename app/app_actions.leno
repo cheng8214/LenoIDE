@@ -1,7 +1,7 @@
 // app/app_actions.leno —— 菜单 / 工具栏 / 树节点的动作
 // 只改状态、不建控件。
 import "SDL3" as SDL3
-use SDL3.(HiSpan, Color, CompletionItem, MenuBar, TabControl)
+use SDL3.(HiSpan, Color, CompletionItem, MenuBar, TabControl, VBox, Splitter)
 import "FS" as fs
 use fs.Watcher
 import "Git" as git
@@ -19,6 +19,7 @@ import "project_props.leno" as props
 import "build_options.leno" as buildopts
 use buildopts.BuildOptions
 import "../ui/editor.leno" as editor
+import "../ui/bytecode_view.leno" as bytecodeview
 import "refactor.leno" as refactor
 import "input_box.leno" as inputbox
 import "new_ui.leno" as newui
@@ -540,6 +541,9 @@ export func menu(IdeApp app, string menuName, string id) {
     if id == "goto_line" { find.show_goto(app); return }
     if id == "lsp_def" { goto_definition(app); return }
     if id == "lsp_refs" { find_references(app); return }
+    // ★ 2026-12-21：选中行 → 字节码分屏（右键 / 命令面板同一入口）
+    if id == "bytecode_line" { show_bytecode(app); return }
+    if id == "bytecode_close" { close_bytecode(app); return }
     if id == "fold" {
         if not editor.is_text_tab(app) { app.set_status("当前标签不是文本文件"); return }
         app.editor.fold_line(app.editor.get_cursor_line())
@@ -3147,10 +3151,14 @@ export func lsp_list_symbols(IdeApp app) {
 // ==================== 编辑区左右分屏（2026-12-15）====================
 // 两组独立的多标签编辑区（ui/editor.leno 的 EditorGroup）。app.* 始终是"活动组"投影，
 // 切组由 editor.switch_group 完成；这里只负责开关分屏 / 显式切组 / 在另一组打开当前文件。
+// ★ 2026-12-21：字节码视图占用第二栏时与普通分屏互斥，记住打开前的分屏状态以便还原。
+bool g_bcPrevSplit = false
 
 // 开关分屏：显示/隐藏第二组。关掉时把活动组切回 0，避免 app 投影指向被隐藏的组。
 export func toggle_split(IdeApp app) {
     if app.editorSplit == null { app.set_status("编辑区分隔条未就绪"); return }
+    // 字节码视图和"普通第二编辑组"共用同一栏：点分屏按钮先关字节码，避免两个模式互相踩。
+    if app.bytecodeOpen { close_bytecode(app); return }
     bool now = not editor.is_split()
     // editor 模块侧设置标志：借 switch_group 之外加一个 setter
     editor.set_split(now)
@@ -3162,8 +3170,62 @@ export func toggle_split(IdeApp app) {
     app.set_status(if now then "已开启左右分屏（Ctrl+2 切到右栏）" else "已关闭左右分屏")
 }
 
+// ★ 2026-12-21：把当前选中行的字节码放到右栏（与普通分屏互斥）。
+//   为什么放这里而不是新开窗口：字节码要贴着源码看；借用 editorSplit 第二栏，
+//   app.* 的单组投影完全不用改，切回来也只是 set_second 换回去 ✓
+export func show_bytecode(IdeApp app) {
+    if app.editorSplit == null or app.bytecodePane == null {
+        app.set_status("字节码视图未就绪"); return
+    }
+    if not editor.is_text_tab(app) { app.set_status("只有文本文件能查看字节码"); return }
+    string path = editor.active_path(app)
+    if not is_leno_file(path) { app.set_status("只有 .leno 文件能查看字节码"); return }
+    // 左栏才是源码组：字节码模式里右栏不再有编辑器，先把投影切回组 0。
+    if editor.active_group() != 0 { editor.switch_group(app, 0) }
+    if not app.bytecodeOpen {
+        g_bcPrevSplit = editor.is_split()
+        app.bytecodeOpen = true
+        if app.editorSplit is Splitter => sp {
+            if app.bytecodePane is VBox => v { sp.set_second(v) }
+            sp.set_second_visible(true)
+        }
+        editor.set_split(true)
+        app.splitEnabled = true
+    }
+    bytecodeview.show(app, path, app.editor.get_cursor_line() + 1, false)
+    // 反汇编走 CLI 读磁盘文件：标签还没保存时要提醒，否则看到的是上一版字节码。
+    if app.activeTab >= 0 and app.activeTab < app.tabDirty.len() and app.tabDirty[app.activeTab] {
+        app.set_status("字节码基于磁盘文件：当前标签有未保存修改，请先保存")
+    }
+}
+
+// 关掉字节码栏，还原打开前的普通分屏状态。
+export func close_bytecode(IdeApp app) {
+    if not app.bytecodeOpen { return }
+    app.bytecodeOpen = false
+    if app.editorSplit is Splitter => sp {
+        sp.set_second(editor.group_wrap(1))
+        sp.set_second_visible(g_bcPrevSplit)
+    }
+    editor.set_split(g_bcPrevSplit)
+    app.splitEnabled = g_bcPrevSplit
+    if not g_bcPrevSplit and editor.active_group() != 0 { editor.switch_group(app, 0) }
+    sync_menu_checks(app)
+    app.set_status("已关闭字节码分屏")
+}
+
+// 右侧字节码行 → 左侧源码行（line0 是 0 起，直接给 set_cursor）。
+export func goto_source_line(IdeApp app, int line0) {
+    if not editor.is_text_tab(app) { return }
+    if editor.active_group() != 0 { editor.switch_group(app, 0) }
+    app.editor.set_cursor(line0, 0)
+    focus_editor(app)
+}
+
 // 切到第 gi 组（gi=1 时若还没分屏，先开）
 export func editor_goto_group(IdeApp app, int gi) {
+    // 字节码视图占了第二栏但 editor.is_split() 也为 true：先关掉它再决定要不要开普通分屏。
+    if app.bytecodeOpen { close_bytecode(app) }
     if gi == 1 and not editor.is_split() { toggle_split(app) }
     if gi < 0 or gi > 1 { return }
     editor.switch_group(app, gi)
