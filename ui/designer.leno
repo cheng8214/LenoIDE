@@ -469,6 +469,10 @@ Color g_winBg = #FFFFFFFF
 bool g_uiOverlay = false
 // ★ 2026-12-12：窗口根 titlebar:true —— 和浮层共用"顶部让位"机制，但画的是系统窗口按钮
 bool g_uiTitleBar = false
+// ★ 2026-12-23：对话框 .ui（运行时 load_ui_dialog：kind="dialog"；LenoCleaner 手写的
+//   detail/registry/settings.ui 没写 kind，靠 frame_paint 认）。和浮层/标题栏窗口同一套
+//   "顶部让位"：g_viewTop = 标题栏高、g_winH = 内容高；顶层子项挂进内容区 AnchorBox。
+bool g_uiDialog = false
 string g_tbSel = ""          // 预览里点中的标题栏部件：menu:文件 / action:id / title / sys:close
 // 绘制期缓存的真实矩形（像素）：点击直接拿它命中，保证"看到的框"和"能点的位置"完全一致
 float g_tbTitleX = 0.0
@@ -1239,6 +1243,7 @@ export func refresh(IdeApp app) {
     g_sel = -1
     g_sels = []
     g_uiOverlay = false
+    g_uiDialog = false
     g_viewTop = 0.0
     g_title = "窗口"
     g_winW = DESIGNER_WINDOW_W
@@ -1743,6 +1748,13 @@ func _draw(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     } else {
         _scene(r, false)
     }
+    // ★ 2026-12-23：同 _draw_ui —— 选区/拖柄裁在窗口卡片内（外扩 4px），不越出窗口高度
+    var sclip = SDL_Rect.malloc()
+    sclip.x = _int(g_ox - 4.0)
+    sclip.y = _int(g_oy - 4.0)
+    sclip.w = _int(ww + 8.0)
+    sclip.h = _int(wh + 8.0)
+    r.pushClipRect(sclip.to_ptr())
     if g_sel >= 0 and g_sel < g_nodes.len() { _draw_sel(r, g_nodes[g_sel]) }
     // ★ 2026-12-17：g_sel = -1（点空白选中窗口）也画一圈选择线，见 _draw_window_sel
     eif g_sel == -1 { _draw_window_sel(r, g_oy) }
@@ -1750,6 +1762,8 @@ func _draw(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     for _sel_list() to si {
         if si != g_sel and si >= 0 and si < g_nodes.len() { _draw_sel_soft(r, g_nodes[si]) }
     }
+    r.popClipRect()
+    sclip.free()
 
     if g_nodes.len() == 0 and g_font != null {
         r.drawTextCentered(g_font, "当前文件没有可预览的控件",
@@ -3177,7 +3191,7 @@ func _rect_of(Widget w): Array[float] {
     return [0.0, 0.0, w.get_w(), w.get_h()]
 }
 
-func _ui_walk(Array kids, int depth, any parent, string ptyp, bool parentVis, int parentIdx) {
+func _ui_walk(Array kids, int depth, any parent, string ptyp, bool parentVis, int parentIdx, bool bodyKid) {
     for kids to it {
         if not (it is Dict) { continue }
         Dict d = it as Dict
@@ -3207,7 +3221,15 @@ func _ui_walk(Array kids, int depth, any parent, string ptyp, bool parentVis, in
         if rw != null {
             rw.set_size(w, h)
             rw.set_pos(x, y)
-            _ui_attach(parent, rw, _ui_add_opts(d))
+            var ad = _ui_add_opts(d)
+            // 与运行时 sdl_ui._build_titlebar_children / _build_overlay_children 同口径：
+            // 内容区 AnchorBox 的顶层子项没写 left/top ⇒ 用它自己的 x/y 当锚点
+            // （写了 left/right/… 的原样生效，锚点拉伸才能算出正确矩形）。
+            if bodyKid {
+                if not ad.has("left") { ad.set("left", x) }
+                if not ad.has("top") { ad.set("top", y) }
+            }
+            _ui_attach(parent, rw, ad)
         }
 
         g_rw.add(rb)
@@ -3224,7 +3246,7 @@ func _ui_walk(Array kids, int depth, any parent, string ptyp, bool parentVis, in
                               parent = parentIdx))
         var ck = d.get("children", null)
         if ck is Array {
-            _ui_walk(ck as Array, depth + 1, rw, typ, vis, myIdx)
+            _ui_walk(ck as Array, depth + 1, rw, typ, vis, myIdx, false)
         }
     }
 }
@@ -3258,6 +3280,7 @@ export func ui_load(string path) {
     // 换文件先清掉上一份的顶部口径，避免 titlebar 状态串到普通窗口/浮层
     g_uiOverlay = false
     g_uiTitleBar = false
+    g_uiDialog = false
     g_tbSel = ""
     g_tbMenuOpen = -1
     g_tbItemSel = -1
@@ -3283,11 +3306,21 @@ export func ui_load(string path) {
     // 2026-12-12：普通窗口也能开自绘标题栏（sdl_titlebar）。设计器沿用浮层那套
     // "顶部让位"机制：g_viewTop 是标题栏高，g_winH 是内容高，两者相加才是 .ui 的 h。
     g_uiTitleBar = _str(g_uiDoc.get("titlebar", false)) == "true"
+    // ★ 2026-12-23：对话框 .ui —— 运行时 load_ui_dialog 总有一条约 titlebar_h 的标题栏
+    //   （默认 40），内容区从标题栏下面开始。设计页原来一律当普通窗口 ⇒ 不给出标题栏高度，
+    //   顶层根容器（left/top/right/bottom=0 靠内容区 AnchorBox 拉伸）只能按 .ui 里过期的
+    //   w/h 画 ⇒ 选区比窗口还高（实测 settings.ui：sroot h=650、窗口 620 ✗）。
+    g_uiDialog = false
+    if not g_uiOverlay and not g_uiTitleBar {
+        string kd = _str(g_uiDoc.get("kind", ""))
+        if kd == "dialog" { g_uiDialog = true }
+        eif _vbool(g_uiDoc.get("frame_paint", false), false) { g_uiDialog = true }
+    }
     float fullH = _vnum(g_uiDoc.get("h", null), 420.0)
     float defaultTitleH = if g_uiTitleBar then 32.0 else 40.0
     g_uiTitleH = _vnum(g_uiDoc.get("titlebar_h", null),
                        _vnum(g_uiDoc.get("title_h", null), defaultTitleH))
-    if g_uiOverlay or g_uiTitleBar {
+    if g_uiOverlay or g_uiTitleBar or g_uiDialog {
         g_viewTop = g_uiTitleH
         g_winH = fullH - g_uiTitleH
         if g_winH < 40.0 { g_winH = 40.0 }
@@ -3302,7 +3335,38 @@ export func ui_load(string path) {
     else { g_winBg = _hex(bgStr, #FFFFFFFF) }
     _apply_palette(g_title, g_winBg)
     var kids = g_uiDoc.get("children", null)
-    if kids is Array { _ui_walk(kids as Array, 0, null, "", true, -1) }
+    if kids is Array {
+        var ka = kids as Array
+        // ★ 2026-12-23：浮层 / 自绘标题栏窗口 / 对话框的顶层子项，运行时都挂在"内容区
+        //   AnchorBox"里（load_overlay / load(titlebar:true) / load_dialog）⇒ left/top/right/bottom
+        //   才生效。设计页原来把顶层子项当孤立控件、只认 .ui 里写的 w/h ⇒ 锚点拉伸的根容器
+        //   按过期尺寸画（settings.ui 的 sroot h=650 > 窗口 620 ⇒ 选区冲出窗口 ✗）。
+        //   这里照运行时建同一个 AnchorBox（g_winW × g_winH），布局数学仍由框架那份算 ✓。
+        if g_uiOverlay or g_uiTitleBar or g_uiDialog {
+            var body = SDL3.createAnchorBox({w: g_winW, h: g_winH, pad_x: 0.0, pad_y: 0.0})
+            body.set_pos(0.0, 0.0)
+            // 与 sdl_ui.load 同款：唯一顶层根布局且 x=y=0、没写 right/bottom 时自动铺满内容区
+            if ka.len() == 1 {
+                var k0 = ka[0]
+                if k0 is Dict => kd2 {
+                    string kt = _str(kd2.get("type", ""))
+                    if kt == "HBox" or kt == "VBox" or kt == "AnchorBox" {
+                        if _vnum(kd2.get("x", null), 0.0) == 0.0 and _vnum(kd2.get("y", null), 0.0) == 0.0
+                           and not kd2.has("right") and not kd2.has("bottom") {
+                            kd2.set("left", 0.0)
+                            kd2.set("top", 0.0)
+                            kd2.set("right", 0.0)
+                            kd2.set("bottom", 0.0)
+                        }
+                    }
+                }
+            }
+            _ui_walk(ka, 0, body, "", true, -1, true)
+            body.relayout()
+        } else {
+            _ui_walk(ka, 0, null, "", true, -1, false)
+        }
+    }
     _relayout_all()      // 真控件建完 ⇒ 跑一次真布局再回读矩形（预览 = 运行时）
     if hadReveal and savedSel >= 0 and savedSel < g_nodes.len() and not g_nodes[savedSel].visible {
         int r = savedSel
@@ -3642,6 +3706,21 @@ func _draw_tb_menu_popup(Renderer r) {
     }
 }
 
+// ★ 2026-12-23：对话框 .ui（load_ui_dialog）标题条预览 —— 对应运行时 dialogTitleBarEx：
+//   TitleBar 默认外观（bgHeader 底、左标题 pad 12、右上角只有 ×、底部分隔线）。
+//   设计页原来完全不画对话框标题条 ⇒ 内容贴到卡片最上沿（和运行时差一个 titlebar_h）。
+func _draw_dialog_title_preview(Renderer r, float cardY, float ww, float titleSC) {
+    r.setColor(th.BG_TITLE)
+    r.fillRect(g_ox, cardY, ww, titleSC)
+    r.setColor(th.LINE)
+    r.drawLine(g_ox, g_oy, g_ox + ww, g_oy)
+    if g_font == null { return }
+    float txtY = cardY + titleSC * 0.5 - 8.0
+    float btnW = 40.0 * g_scale
+    r.drawText(g_font, g_title, g_ox + 12.0 * g_scale, txtY, th.TEXT)
+    r.drawText(g_font, "×", g_ox + ww - btnW + btnW * 0.32, txtY, th.TEXT)
+}
+
 func _draw_titlebar_preview(Renderer r, float cardY, float ww, float titleSC) {
     Color bg = _hex(_tb_preview_str("bg_color", ""), th.BG_TITLE)
     Color fg = _hex(_tb_preview_str("text_color", ""), th.TEXT)
@@ -3865,7 +3944,7 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
                      + "    " + dirs.basename(g_uiPath)
         r.drawText(g_font, cap, g_ox, g_oy - titleSC - 17.0, th.MUTED)
     }
-    if g_uiOverlay or g_uiTitleBar {
+    if g_uiOverlay or g_uiTitleBar or g_uiDialog {
         float cardY = g_oy - titleSC
         if g_uiOverlay {
             r.setColor(#00000024)
@@ -3879,6 +3958,13 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
                 r.drawText(g_font, g_title, g_ox + 14.0, cardY + titleSC * 0.5 - 8.0, th.TEXT)
                 r.drawText(g_font, "×", g_ox + ww - 26.0, cardY + titleSC * 0.5 - 9.0, th.MUTED)
             }
+        } eif g_uiDialog {
+            // ★ 2026-12-23：对话框 .ui（load_ui_dialog）—— 按运行时 dialogTitleBarEx 画标题条：
+            //   标题栏底 + 左标题 + 右上角 ×（无最小化/最大化）+ 分隔线。
+            //   原来这里没画 ⇒ 内容顶到卡片最上沿，比运行时高出一个标题栏。
+            r.setColor(#00000012)
+            r.fillRoundedRect(g_ox + 3.0, cardY + 5.0, ww, wh + titleSC, 8.0)
+            _draw_dialog_title_preview(r, cardY, ww, titleSC)
         } else {
             r.setColor(#00000012)
             r.fillRoundedRect(g_ox + 3.0, cardY + 5.0, ww, wh + titleSC, 8.0)
@@ -3898,6 +3984,15 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     } else {
         _scene(r, false)
     }
+    // ★ 2026-12-23：选区/拖柄裁在窗口卡片范围内（外扩 4px 容纳贴边描边与拖柄）——
+    //   节点溢出窗口（内容比窗口高、或写了过期尺寸）时选择框不再画到窗口外
+    //   （用户实测"有时选区不对，超过当前画布里窗口高度了"✗）。
+    var sclip = SDL_Rect.malloc()
+    sclip.x = _int(g_ox - 4.0)
+    sclip.y = _int(g_oy - g_viewTop * g_scale - 4.0)
+    sclip.w = _int(ww + 8.0)
+    sclip.h = _int(wh + g_viewTop * g_scale + 8.0)
+    r.pushClipRect(sclip.to_ptr())
     if g_sel >= 0 and g_sel < g_nodes.len() { _draw_sel(r, g_nodes[g_sel]) }
     // ★ 2026-12-17：g_sel = -1（点空白选中窗口）也画一圈选择线，见 _draw_window_sel。
     //   卡片顶部要含标题栏：g_oy 是内容顶，标题栏高 = g_viewTop * g_scale。
@@ -3906,6 +4001,8 @@ func _draw_ui(IdeApp app, Renderer r, float ox, float oy, float cw, float ch) {
     for _sel_list() to si {
         if si != g_sel and si >= 0 and si < g_nodes.len() { _draw_sel_soft(r, g_nodes[si]) }
     }
+    r.popClipRect()
+    sclip.free()
     // ★ 2026-12-08：吸附辅助线**画在画布里面**（原来画在窗口叠加层 ⇒ 会越出画布、还会因
     //   松手回调丢失永久残留）。这里只画"刚算出来的"（300ms 内的，见 g_snapTick），
     //   并且用虚线、只跨卡片，视觉上不会再像一根乱窜的实线。
