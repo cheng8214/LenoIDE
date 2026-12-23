@@ -524,16 +524,22 @@ func _ai_worker(string url, string apiKey, string model, string systemPrompt,
     }
 }
 
-// 气泡宽度按滚动区**视口宽**（get_w）自适应，不是 get_content_w：
-// 后者首帧测到的是内容宽（会被气泡自己撑大），导致文字越界 ✗。
-// 用户没有头像可以宽一点；助手要留 26px 头像 + 6px 间距。
+// 气泡宽度按滚动区**内容宽**（fit_w 的 get_content_w）自适应：
+// 不是 get_w()（含右侧滚动条槽），也不是构造函数里的旧值。
+// ★ 2026-12-23 修「思考框没填满 + 文字溢出框」：原来用 sv.get_w() 再减固定值估算，
+//   和实际布局对不上 —— ScrollView 的 fit_w 内容宽 = get_content_w()（已扣 bar_w=8），
+//   chatBox pad_x 4*2 再占 8；助手行里还有头像 20 + spacing 6 = 26
+//   ⇒ 助手列真实可用宽 = 内容宽 - 8 - 26 = -34。原来减 76 少算 34px，
+//   外层又把 w-16 传进思考框，灰框比聊天气泡列窄了 50px（右侧一大截空白）✗
+// 用户气泡没有头像：内容宽 - 8(chatBox pad) - 24(左侧留白) = -32，与旧观感一致。
 func _bubble_width(string role): float {
     float panelW = 220.0
     if g_chatView is ScrollView => sv {
-        float w = sv.get_w()
-        if w > 120.0 { panelW = w }
+        float cw = sv.get_content_w()
+        if cw < 120.0 { cw = sv.get_w() - 8.0 }   // 首帧还没 sync：按 fit_w 口径补扣 bar_w(8)
+        if cw > 120.0 { panelW = cw }
     }
-    float w = if role == "user" then panelW - 40.0 else panelW - 76.0
+    float w = if role == "user" then panelW - 32.0 else panelW - 34.0
     if w < 120.0 { w = 120.0 }
     return w
 }
@@ -595,6 +601,9 @@ func _bubble_h(string text, float w, float fontSize): float {
 
 // 深度思考区高度：标题 22 + 展开后的限高滚动区（最高 130）。
 // 参考图：思考很长时只在框内滚动，不把整条回复顶到屏幕外。
+// w = 灰框外宽（= 助手气泡列宽）；框内文字实际可用折行宽 = w-38
+// （框 pad 6*2 + 滚动条 6 + inner pad 6*2 + 竖线 2 + 间距 6），
+// _text_h 内部还会再扣 16（w-22-16 = w-38），与 _reasoning_box 里 Label 的 basis 一致。
 func _reason_h(string reasoning, bool expanded, float w): float {
     if reasoning.trim() == "" { return 0.0 }
     if not expanded { return 30.0 }
@@ -650,22 +659,31 @@ func _reasoning_box(int idx, string reasoning, bool expanded, float w): VBox? {
     if expanded {
         float textH = _text_h(t, w - 22.0, 11.0)
         float vh = if textH > 130.0 then 130.0 else textH
+        // ★ 2026-12-23：rv / contentVb / inner 必须显式撑满宽度 ——
+        //   ScrollView 不传 w 时默认 300：窄面板会顶出灰框，宽面板右侧空一条；
+        //   inner HBox 不传 w 默认也是 300：宽面板时文字实际只按 ~280 折行，比
+        //   _text_h 按 w-38 量出的行数多 ⇒ 底部被 rv 视口裁掉（"思考文字溢出框"✗）。
+        //   口径统一：box 内宽 w-12；rv 占满 w-12（内部内容区 = w-12-bar_w(6) = w-18）；
+        //   inner 撑满内容区 w-18；文字折行宽 = w-18 - pad(12) - 竖线(2) - 间距(6) = w-38。
+        float rvW = w - 12.0
+        if rvW < 60.0 { rvW = 60.0 }
+        float contentW = rvW - 6.0
         var rv = SDL3.createScrollView({
-            h: vh, fit_w: true, bar_w: 6, bg_color: th.BG_PANEL2, border: false
+            w: rvW, h: vh, fit_w: true, bar_w: 6, bg_color: th.BG_PANEL2, border: false
         })
-        var contentVb = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
-        var inner = SDL3.createHBox({pad_x: 6, pad_y: 2, spacing: 6, h: textH + 4.0})
+        var contentVb = SDL3.createVBox({w: contentW, pad_x: 0, pad_y: 0, spacing: 0})
+        var inner = SDL3.createHBox({
+            w: contentW, pad_x: 6, pad_y: 2, spacing: 6, h: textH + 4.0
+        })
         var bar = SDL3.createVBox({w: 2, h: textH, bg_color: th.LINE})
         inner.add(bar, {basis: 2, shrink: 0, align: 3})
         inner.add(SDL3.createLabel({
             text: t, font_size: 11.0, text_color: th.MUTED, wrap: true
-        }), {basis: w - 38.0, shrink: 0, align: 0})
-        contentVb.add(inner, {basis: textH + 4.0, shrink: 0, align: 0})
+        }), {basis: w - 38.0, shrink: 0, align: 3})
+        contentVb.add(inner, {basis: textH + 4.0, shrink: 0, align: 3})
         rv.set_content(contentVb)
-        float rcw = w - 12.0
-        if rcw < 60.0 { rcw = 60.0 }
-        rv.set_content_size(rcw, textH + 8.0)
-        box.add(rv, {basis: vh, shrink: 0, align: 0})
+        rv.set_content_size(contentW, textH + 8.0)
+        box.add(rv, {basis: vh, shrink: 0, align: 3})
     }
     return box
 }
@@ -847,7 +865,9 @@ func _action_row(Dict a, float w): HBox {
 }
 
 func _ai_row_h(Dict m, float aw, bool expanded): float {
-    float w = aw - 16.0
+    // ★ 2026-12-23：aw 已是助手列的真实可用宽（见 _bubble_width），思考框/正文都按它排；
+    //   原来再 -16 会让灰框比列窄一截，且与 _reasoning_box 外的 layout 实宽脱节。
+    float w = aw
     string reasoning = _str(m.get("reasoning", ""))
     float reasonH = _reason_h(reasoning, expanded, w)
     Array[float] pm = _parts_metrics(_parts_of(m), w)
@@ -864,7 +884,7 @@ func _ai_row(int idx, Dict m, float rowH): HBox {
     string reasoning = _str(m.get("reasoning", ""))
     bool expanded = _bool(m.get("showReason", true))
     string text = _clean_md(_str(m.get("text", "")))
-    float reasonH = _reason_h(reasoning, expanded, w - 16.0)
+    float reasonH = _reason_h(reasoning, expanded, w)
     float dur = _float(m.get("duration", -1.0))
 
     var row = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 6, h: rowH})
@@ -888,8 +908,11 @@ func _ai_row(int idx, Dict m, float rowH): HBox {
                               text_color: if dur < 0.0 then th.ACCENT else th.DIM}),
             {basis: 18, shrink: 0, align: 0})
 
-    var rbox = _reasoning_box(idx, reasoning, expanded, w - 16.0)
-    if rbox is VBox => rb { col.add(rb, {basis: reasonH, shrink: 0, align: 0}) }
+    // ★ 2026-12-23：思考框/正文行按助手列实宽 w 创建并 align:3 撑满 col（col 本身由
+    //   HBox grow:1 拿到 内容宽-头像20-间距6 = w）；只给 align:0 时子控件保留构造宽，
+    //   ScrollView/HBox 默认 300 ⇒ 宽面板填不满、窄面板又溢出。
+    var rbox = _reasoning_box(idx, reasoning, expanded, w)
+    if rbox is VBox => rb { col.add(rb, {basis: reasonH, shrink: 0, align: 3}) }
 
     // 按到达顺序渲染 parts：模型逐轮输出的正文与工具动作穿插显示
     // （"下面逐一修改：" → 编辑几行 → 总结说明），不会再把最后一段总结甩到最上面。
@@ -901,13 +924,13 @@ func _ai_row(int idx, Dict m, float rowH): HBox {
             if pt != "" {
                 float textH = _part_text_h(p, w)
                 parts[i] = p
-                var lr = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 0, h: textH})
+                var lr = SDL3.createHBox({w: w, pad_x: 0, pad_y: 0, spacing: 0, h: textH})
                 lr.add(SDL3.createLabel({text: pt, font_size: 12.5, text_color: th.TEXT, wrap: true}),
-                       {basis: w, shrink: 0, align: 0})
-                col.add(lr, {basis: textH, shrink: 0, align: 0})
+                       {basis: w, shrink: 0, align: 3})
+                col.add(lr, {basis: textH, shrink: 0, align: 3})
             }
         } else {
-            col.add(_action_row(p, w), {basis: 22, shrink: 0, align: 0})
+            col.add(_action_row(p, w), {basis: 22, shrink: 0, align: 3})
         }
     }
 
