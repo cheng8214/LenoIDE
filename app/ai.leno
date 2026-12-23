@@ -1964,6 +1964,7 @@ func _sync_model() {
 func _bar_btn(string ico, string tip, func():void cb): Button {
     var b = SDL3.createButton({
         text: "", w: 22, h: 22, image_path: th.icon_path(ico), image_size: 16,
+        icon_pad: 2.0,
         image_tint: th.ICON_FG, bg_color: th.BG_INPUT, hover_color: th.BG_PANEL2,
         border: false, shadow: false, radius: 11, tip: tip
     })

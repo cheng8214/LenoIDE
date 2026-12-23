@@ -23,9 +23,11 @@ use SDL3.Splitter
 func toolBtn(string ico, string tip, func():void cb): Button {
     // ⚠ 22px 按钮 + 15px 图标时用户反馈"图标太小根本看不到" ⇒ 曾经放大到 34/24；
     //   2026-12-20 用户反馈工具栏图标整体偏大 ⇒ 收到 28px 按钮 + 18px 图标
-    //   （比"太小"的 22/15 大一档，仍比 34/24 小一圈；纯图标按钮按 w-4/h-4 只留 2px 边距）
+    //   （比"太小"的 22/15 大一档，仍比 34/24 小一圈；需要显式 icon_pad:2.0
+    //     才按 w-4/h-4 只留 2px 边距 —— 框架 2026-12-23 已把默认恢复成旧的 6px 夹取 ✓）
     var b = SDL3.createButton({
         text: "", w: 28, h: 28, image_path: th.icon_path(ico), image_size: 18,
+        icon_pad: 2.0,
         image_tint: th.ICON_FG, bg_color: th.BG_PANEL2, hover_color: th.ACCENT_SOFT,
         border: false, shadow: false, radius: 4, tip: tip
     })
