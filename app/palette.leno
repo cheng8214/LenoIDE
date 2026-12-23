@@ -260,7 +260,10 @@ func _ensure_pal(IdeApp app): PaletteBox {
         bg_color: th.BG_INPUT, text_color: th.TEXT,
         sel_color: th.ACCENT_SOFT, hover_color: th.BG_PANEL2,
         border_color: th.LINE,
-        bar_auto_hide: false
+        bar_auto_hide: false,
+        // 整行滚动：框架 ListBox 的 snap 模式（2026-12-23 修复后）按整行带裁剪/铺行，
+        // 即使父布局给的高度不是 item_h 的整数倍（430 对话框里列表得 302px）也只在上下留白、不切半行。
+        snap: true
     })
     vb.add(list, {grow: 1, shrink: 1, align: 3})
     var hint = SDL3.createLabel({text: "", font_size: 11.5, text_color: th.MUTED})
