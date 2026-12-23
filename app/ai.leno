@@ -44,7 +44,7 @@ OverlayDialog? g_changesDlg = null  // 「变更文件」列表浮层（单例�
 string g_modelShown = ""
 bool g_inputFocused = false
 int g_modelPoll = 0
-bool g_historyLoaded = false    // 启动后只从磁盘读一次历史（主题重建不覆盖内存里的对话）
+string g_aiRoot = ""    // 当前对话所属工程根（"" = 未打开工程：对话为空、不落盘）
 Channel? g_ch = null
 // ★ 2026-12-20：跨线程取消标志。注意 Leno 的 `is Atomic` 运行期判真不成立（VM 的 is 白名单
 //   没收录 OBJ_ATOMIC），所以这里用非空 Atomic 并在每次发送时换一个新句柄，不能靠 `is Atomic` 判空。
@@ -76,6 +76,30 @@ export func on_options(func(IdeApp): void cb) { g_optionsCb = cb }
 export func on_open(func(IdeApp, string): void cb) { g_openCb = cb }
 export func on_diff(func(IdeApp, string, string, string): void cb) { g_diffCb = cb }
 export func on_sdk_root(func(IdeApp): string cb) { g_sdkProvider = cb }
+
+// ★ 2026-12-23：AI 对话按工程隔离（用户要求：关闭工程时对话跟着关闭，再打开这个工程恢复它自己的对话）。
+//   app_actions 在 open_project_dir / close_project_now 里调；root="" = 工程关闭/空工作台。
+//   为什么同一 root 直接 return：切主题会重建整套 UI 并再次走 open_project_dir(root)，
+//   这时内存里的对话和可能的进行中请求必须原样保留，不能重载覆盖。
+//   换工程：先停掉进行中的请求（_stop 会把半截回复标「已停止」并保存到旧工程），
+//   再把旧对话存档，然后清空界面状态并载入新工程的专属历史。
+export func on_project_changed(IdeApp app, string root) {
+    string nr = root
+    if nr != "" { nr = dirs.abspath(nr) }
+    if nr == g_aiRoot { return }
+    if g_busy { _stop(app) }
+    if g_aiRoot != "" { _save_history() }
+    g_aiRoot = nr
+    g_history = []
+    g_lastReply = ""
+    g_images = []
+    g_chipsSig = ""
+    if g_input is Edit => inp { inp.set_text("") }
+    if g_aiRoot != "" { _load_history() }
+    _render()
+    _sync_chips(app)
+    _update_ctx_ring(app)
+}
 
 // 主题切换会销毁旧窗口：清掉控件引用，聊天记录保留（新面板 build 时会重画）。
 export func reset_for_rebuild() {
@@ -1061,16 +1085,36 @@ func _render_tail() {
     }
 }
 
-// ==================== 对话持久化（2026-12-19） ====================
-// 存 `~/.lenoide/ai_history.json`；目录跟随 settings.path()，便携模式（LENOIDE_SETTINGS）
-// 指向别处时历史也独立，不会写脏用户主目录。关掉 IDE 再打开仍能从上次接着聊。
+// ==================== 对话持久化（2026-12-23 改为按工程隔离）====================
+// 每个工程一份：`<settings.json 所在目录>/ai/<工程键>.json`。
+// 为什么不再用一个全局 ai_history.json：用户要求每个工程有自己的 AI 对话 ——
+//   全局一份会串到别的工程，工程关闭时也无从"关闭对话"。
+// 目录仍跟随 settings.path()（便携模式 LENOIDE_SETTINGS 指别处时历史也独立，不写脏用户主目录）。
+func _root_key(string root): string {
+    // 工程键：归一化工程根（小写 + 反斜杠转正斜杠）后做双 31 位散列。
+    // 不直接拿路径当文件名（Windows 路径含冒号/可能超长），归一化后大小写/斜杠写法不同也命中同一份。
+    string r = root.replace("\\", "/").to_lower()
+    Array[int] cps = strings.to_codepoints(r)
+    int h1 = 0
+    int h2 = 5381
+    for cps.len() to i {
+        int c = cps[i]
+        h1 = (h1 * 131 + c + 1) % 1000000007
+        h2 = (h2 * 131 + c + 7) % 1000000009
+    }
+    return _str(h1) + "_" + _str(h2)
+}
+
 func _history_path(): string {
-    return dirs.join(dirs.dirname(settings.path()), "ai_history.json")
+    if g_aiRoot == "" { return "" }
+    string dir = dirs.join(dirs.dirname(settings.path()), "ai")
+    return dirs.join(dir, _root_key(g_aiRoot) + ".json")
 }
 
 func _save_history() {
+    string p = _history_path()
+    if p == "" { return }   // 没有工程：对话不落盘（随工程关闭而关闭）
     try {
-        string p = _history_path()
         dirs.mkdir_p(dirs.dirname(p))
         Array[Dict] data = []
         for g_history.len() to i {
@@ -1088,7 +1132,7 @@ func _save_history() {
                 data.add(e)
             }
         }
-        files.write(p, jsons.encode({"messages": data}))
+        files.write(p, jsons.encode({"root": g_aiRoot, "messages": data}))
     } catch e {
         print("[ai] 保存对话失败: " + e.message + "\n")
     }
@@ -1096,7 +1140,7 @@ func _save_history() {
 
 func _load_history() {
     string p = _history_path()
-    if not files.exists(p) { return }
+    if p == "" or not files.exists(p) { return }
     var j = null
     try { j = jsons.decode(files.read(p)) } catch e { return }
     if not (j is Dict) { return }
@@ -1929,11 +1973,9 @@ func _bar_btn(string ico, string tip, func():void cb): Button {
 
 export func build_panel(IdeApp app): VBox {
     g_app = app
-    // 启动后读一次持久化的对话历史（主题重建时保留内存里的，不再覆盖）
-    if not g_historyLoaded {
-        g_historyLoaded = true
-        _load_history()
-    }
+    // ★ 2026-12-23：不再在 build_panel 里从全局文件载入历史 —— 对话按工程隔离，
+    //   启动时是空工作台（对话为空）；打开/切换工程由 app_actions 调 on_project_changed
+    //   载入该项目自己的历史。切主题重建 UI 时 g_history 留在内存里，直接由下方 _render() 重画。
     var page = SDL3.createVBox({pad_x: 10, pad_y: 8, spacing: 6})
 
     var head = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 4})

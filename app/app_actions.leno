@@ -14,6 +14,7 @@ use ctx.IdeApp
 import "new_project.leno" as newproj
 use newproj.NewProjectDialog
 import "about.leno" as about
+import "ai.leno" as ai
 import "confirm.leno" as confirm
 import "project_props.leno" as props
 import "build_options.leno" as buildopts
@@ -176,6 +177,7 @@ func close_project_now(IdeApp app) {
     editor.close_all_groups(app)     // 分屏时两组标签都清掉（否则第二组残留旧工程文件）
     g_projectRoot = ""
     g_project = null
+    ai.on_project_changed(app, "")   // ★ 2026-12-23：工程关闭 ⇒ 它自己的 AI 对话一起关闭（旧对话已按工程存档）
     g_editMode = 0
     app.projectName = ""
     app.title.set_title(ctx.window_title(app))
@@ -198,6 +200,7 @@ export func open_project_dir(IdeApp app, string dir, bool openEntry = true) {
     g_editMode = 0                   // 切工程：行内编辑状态作废（set_items 会静默结束编辑）
     string root = dirs.abspath(dir)
     g_projectRoot = root
+    ai.on_project_changed(app, root)   // ★ 2026-12-23：切到该工程专属 AI 对话（同工程主题重建时内部直接跳过）
     g_lastDir = dirs.dirname(root)   // ★ 2026-12-08：记**父目录** —— 下次新建/打开工程从同级开始
     var info = proj.load(root)       // ★ 2026-12-06：读 leno.toml（名字/版本/入口/依赖）
     g_project = info
