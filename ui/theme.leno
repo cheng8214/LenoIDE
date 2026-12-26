@@ -1,4 +1,5 @@
 import dirs
+import files
 // ui/theme.leno —— LenoIDE 主题调色板（浅色 / 深色，唯一事实来源）
 //
 // ★ 2026-12-15：颜色从 export const 改成 export var，加 set_dark()/is_dark()。
@@ -38,7 +39,21 @@ export const FS_TITLE    = 14.0
 //   按 fallback 字体自己的 ascent 定位，雅黑 16 vs Consolas 12）。已在框架层修复并重编
 //   SDL3_ttf.dll（见 LenoMoudleSrc/LenoSDL3/src/sdl3_ttf/src/SDL_ttf.c 的 CollectGlyphs），
 //   实测中英基线正常，故这里从 msyh.ttc 切回等宽字体。
-export const CODE_FONT   = "C:\\Windows\\Fonts\\consola.ttf"
+// 代码字体：按平台挑选等宽字体。原来写死 Windows 的 consola.ttf ⇒ Linux/macOS 上取不到
+//   该路径，Edit 字体加载失败直接不渲染文字（编辑器空白）。取不到时返回 ""，Edit 回退自动字体。
+func _pick_code_font(): string {
+    if _os() == "windows" { return "C:\\Windows\\Fonts\\consola.ttf" }
+    Array[string] cands = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc"
+    ]
+    for cands to p { if files.exists(p) { return p } }
+    return ""
+}
+export var CODE_FONT = _pick_code_font()
 
 // 图标资源：全部用 LenoIDE 自己的图标（tools/gen_icons.py 生成），不依赖任何其它工程
 // ★ 2026-12-18（打包审计）：图标目录原来写死 D:\CLeno\LenoIDE\assets\icons\，
