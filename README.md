@@ -318,7 +318,9 @@ LenoIDE 不是通用编辑器，"打开文件夹"太松：工程该带的信息�
 - **运行工程**：`运行 → 运行工程` 打开入口文件并运行（自动保存当前文件）；`运行当前文件` 仍是 F5。
 - **打包**：`构建 → 打包 / 发布`（工具栏 build 图标 / 命令面板）先弹「打包选项」浮层，
   可选输出目录（默认工程 `dist/`）、单文件（`--onefile`）、控制台（自动 / 强制显示 /
-  无控制台）、目标平台（`--target=`，仅编译期裁剪）与图标（写回 `resource.toml [pack] icon`）；
+  无控制台）、打包目标（`--pack-target=`：Windows x64 / Linux x64，交叉打包内置
+  `leno/leno_vm_linux_x64`）、编译期 target 条件（`--target=`，留空跟随打包目标）与图标
+  （写回 `resource.toml [pack] icon`）；
   浮层里有命令预览，确认后输出实时进终端。单文件/图标会写回 `resource.toml [pack]`——
   编译器里 `onefile = true` 会强制单文件，光靠命令行不给 `--onefile` 关不掉。
   打包用的 leno 默认为当前解释器，LenoIDE 自身打包后可用环境变量 `LENO_EXE` 指定编译用的 `leno.exe`。
@@ -638,7 +640,7 @@ Consolas + 雅黑 fallback 会让汉字下沉且发虚，Noto Sans SC VF 也发�
 
 - 新建工程向导（Windows / Linux 目标选项）
 - 工程模型 v2：模块图 / 依赖检查
-- 调试（DAP）接线；打包补 Linux 目标
+- 调试（DAP）接线；打包目标补 macOS（Windows x64 / Linux x64 已支持）
 - 控件树 v2（属性编辑、内联控件、跨文件）；可视化设计器
 - AI 面板接入
 - 完整清单见 [docs/ROADMAP.md](docs/ROADMAP.md)
