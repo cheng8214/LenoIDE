@@ -155,7 +155,7 @@ func build_cmds() {
     // ★ 2026-12-21：开发者工具 —— 选中行 ↔ 字节码双向定位（右侧分屏）
     g_cmds.add({"label": "查看选中行字节码（分屏）", "key": "", "menu": "运行", "id": "bytecode_line"})
     g_cmds.add({"label": "关闭字节码分屏", "key": "", "menu": "运行", "id": "bytecode_close"})
-    g_cmds.add({"label": "打包 / 发布（Windows 单文件）", "key": "", "menu": "构建", "id": "build"})
+    g_cmds.add({"label": "打包 / 发布（Windows / Linux 单文件）", "key": "", "menu": "构建", "id": "build"})
     // 包管理（lenopm）
     g_cmds.add({"label": "包：打开包管理面板", "key": "Ctrl+Shift+M", "menu": "包", "id": "pm_open"})
     g_cmds.add({"label": "包：搜索包…", "key": "", "menu": "包", "id": "pm_search"})

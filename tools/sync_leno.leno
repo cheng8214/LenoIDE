@@ -135,6 +135,12 @@ main() {
                    "leno/" + name,
                    if gHasDist then dirs.join(gDistRoot, "leno/" + name) else "")
     }
+    // ★ 2026-12-26：Linux x64 VM（交叉打包用；可选：仓库 build/leno_vm 即 Linux ELF）
+    //   存成显式名字 leno_vm_linux_x64，避免与 Windows leno_vm.exe 混淆。
+    queue_file(dirs.join(buildDir, "leno_vm"),
+               dirs.join(gIdeRoot, "leno/leno_vm_linux_x64"),
+               "leno/leno_vm_linux_x64",
+               if gHasDist then dirs.join(gDistRoot, "leno/leno_vm_linux_x64") else "")
 
     // 2) LSP
     //    ⚠ build_lsp.bat 在旧 leno_lsp.exe 被占用（如 IDE 正在跑）时会把新产物留在

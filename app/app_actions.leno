@@ -1435,6 +1435,14 @@ func build_with_options(IdeApp app, ProjectInfo info, BuildOptions opts) {
     if appName == "" { appName = dirs.basename(info.root) }
     string entryFile = dirs.basename(ep)
     string stem = entryFile.replace(".leno", "")
+    // ★ 2026-12-26：打包目标（Windows / Linux x64；其它平台由编译器 --pack-target 预留）
+    string packTarget = opts.pack_target
+    if packTarget == "" {
+        packTarget = if _os() == "linux" then "linux-x64" else "windows-x64"
+    }
+    bool targetWin = packTarget == "windows-x64"
+    string binExt = ""
+    if targetWin { binExt = ".exe" }
     // 参数顺序与 buildopts.command_line 的预览一致；-o=xxx 整体加引号（支持带空格的目录）
     string flags = "-p \"-o=" + outDir + "\""
     if opts.onefile { flags = flags + " --onefile" }
@@ -1443,6 +1451,7 @@ func build_with_options(IdeApp app, ProjectInfo info, BuildOptions opts) {
     } eif opts.console == 2 {
         flags = flags + " --no-console"
     }
+    if packTarget != "" { flags = flags + " \"--pack-target=" + packTarget + "\"" }
     if opts.target != "" { flags = flags + " \"--target=" + opts.target + "\"" }
 
     g_runSeq = g_runSeq + 1
@@ -1453,9 +1462,9 @@ func build_with_options(IdeApp app, ProjectInfo info, BuildOptions opts) {
 
     int h = 0
     if is_win() {
-        // 打包器产出 <stem>.exe；同时复制一份工程名 exe，免得用户照工程名去找 dist\X.exe 以为没打出来
-        string exeFrom = outDir + "\\" + stem + ".exe"
-        string exeTo = outDir + "\\" + appName + ".exe"
+        // 打包器产出 <stem><ext>（Windows=.exe，Linux 无扩展名）；同时复制一份工程名文件
+        string exeFrom = outDir + "\\" + stem + binExt
+        string exeTo = outDir + "\\" + appName + binExt
         // 先存 RC：中间的 echo 会把 %ERRORLEVEL% 覆盖掉
         string bat = "@echo off\r\n"
                    + "cd /d \"" + info.root + "\"\r\n"
@@ -1468,9 +1477,9 @@ func build_with_options(IdeApp app, ProjectInfo info, BuildOptions opts) {
         files.write(g_runBat, bat)
         h = _spawn_pipe("cmd.exe", "/c \"\"" + g_runBat + "\"\"")
     } else {
-        // POSIX：打包器产出 <out>/<stem>（无扩展名）；同样复制一份工程名
-        string outBin = dirs.join(outDir, stem)
-        string appBin = dirs.join(outDir, appName)
+        // POSIX：打包器产出 <out>/<stem><ext>；同样复制一份工程名文件
+        string outBin = dirs.join(outDir, stem + binExt)
+        string appBin = dirs.join(outDir, appName + binExt)
         string sh = "#!/bin/sh\n"
                   + "cd \"" + info.root + "\" 2>/dev/null\n"
                   + "\"" + lenoExe + "\" " + flags + " \"" + info.entry + "\" 2>&1\n"

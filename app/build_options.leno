@@ -17,8 +17,25 @@ export struct BuildOptions {
     string out_dir = "dist"
     bool onefile = true
     int console = 0            // 0=自动（脚本 _console 决定） 1=强制控制台 2=无控制台
+    string pack_target = ""    // ★ 2026-12-26：打包目标（windows-x64 / linux-x64；空=本机）
     string target = ""         // 可选：windows / linux-arm64 …，仅编译期条件裁剪
     string icon = ""           // 可选：写入 resource.toml [pack] icon
+}
+
+// 打包目标列表（★ 2026-12-26 预留扩展：编译器 --pack-target 已支持 macos/arm64 等，
+// 提供对应 VM 后只需在这里加一项即可）
+func pack_target_values(): Array[string] {
+    return ["windows-x64", "linux-x64"]
+}
+
+func pack_target_labels(): Array[string] {
+    return ["Windows x64", "Linux x64"]
+}
+
+func default_pack_target_index(): int {
+    // 默认选中宿主平台对应的目标
+    if _os() == "linux" { return 1 }
+    return 0
 }
 
 export struct BuildOptionsDialog {
@@ -27,6 +44,8 @@ export struct BuildOptionsDialog {
     Edit edOut
     CheckBox chkOnefile
     Array[RadioButton] consoles
+    Array[RadioButton] targetRadios
+    int targetChoice = 0
     Edit edTarget
     Edit edIcon
     Label lblPreview
@@ -53,6 +72,7 @@ export func command_line(BuildOptions o, string entry): string {
     } eif o.console == 2 {
         s = s + " --no-console"
     }
+    if o.pack_target != "" { s = s + " \"--pack-target=" + o.pack_target + "\"" }
     if o.target != "" { s = s + " \"--target=" + o.target + "\"" }
     return s + " \"" + entry + "\""
 }
@@ -63,9 +83,13 @@ func collect(BuildOptionsDialog d): BuildOptions {
     while dir.len() > 1 and (dir.ends_with("\\") or dir.ends_with("/")) {
         dir = dir.slice(0, dir.len() - 2)
     }
+    var tvals = pack_target_values()
+    string pt = ""
+    if d.targetChoice >= 0 and d.targetChoice < tvals.len() { pt = tvals[d.targetChoice] }
     return new BuildOptions(out_dir = dir,
                             onefile = d.chkOnefile.is_checked(),
                             console = d.consoleMode,
+                            pack_target = pt,
                             target = d.edTarget.get_text().trim(),
                             icon = d.edIcon.get_text().trim())
 }
@@ -78,12 +102,12 @@ export func show_build(IdeApp app, ProjectInfo info, func(BuildOptions):void onB
     string entry = info.entry
     if g_buildOpts == null {
         var d = SDL3.createOverlayDialog({
-            w: 560, h: 510, title: "打包选项",
+            w: 560, h: 570, title: "打包选项",
             bg_color: th.BG_PANEL, border_color: th.LINE,
             text_color: th.TEXT, title_size: 15.0,
             close_hover_color: th.RED, dismiss_on_scrim: false
         })
-        var vb = SDL3.createVBox({x: 0, y: 0, w: 560, h: 470,
+        var vb = SDL3.createVBox({x: 0, y: 0, w: 560, h: 530,
                                   pad_x: 24, pad_y: 10, spacing: 5})
 
         var head = SDL3.createLabel({text: "", font_size: 12.5, text_color: th.MUTED})
@@ -94,11 +118,35 @@ export func show_build(IdeApp app, ProjectInfo info, func(BuildOptions):void onB
                                      border_color: th.LINE, placeholder: "dist"})
         edit_row(vb, "输出目录（相对工程根目录）", edOut)
 
+        vb.add(SDL3.createLabel({text: "打包目标", font_size: 12.0,
+                                 text_color: th.MUTED}), {basis: 18, shrink: 0, align: 0})
+        var tRow = SDL3.createHBox({pad_x: 0, pad_y: 0, spacing: 14})
+        Array[RadioButton] trs = []
+        var tlabels = pack_target_labels()
+        for tlabels.len() to i {
+            var trb = SDL3.createRadioButton({
+                text: tlabels[i], group: "lenoide_pack_target", checked: i == 0,
+                font_size: 13.0, text_color: th.TEXT,
+                checked_color: th.ACCENT_SOLID, box: 16, gap: 8
+            })
+            int tidx = i
+            trb.on_change(func(bool v) {
+                if not v { return }
+                if g_buildOpts is BuildOptionsDialog => q {
+                    q.targetChoice = tidx
+                    refresh_preview(q, entry)
+                }
+            })
+            trs.add(trb)
+            tRow.add(trb, {basis: 150, shrink: 0, align: 0})
+        }
+        vb.add(tRow, {basis: 26, shrink: 0, align: 0})
+
         var edTarget = SDL3.createEdit({text: "", h: 30, font_size: 13.0,
                                         bg_color: th.BG_INPUT, text_color: th.TEXT,
                                         border_color: th.LINE,
-                                        placeholder: "留空 = 本机"})
-        edit_row(vb, "目标平台（可选：windows / linux-arm64 …，仅编译期裁剪）", edTarget)
+                                        placeholder: "留空 = 跟随打包目标"})
+        edit_row(vb, "编译期 target（可选；留空 = 跟随打包目标）", edTarget)
 
         var edIcon = SDL3.createEdit({text: "", h: 30, font_size: 13.0,
                                       bg_color: th.BG_INPUT, text_color: th.TEXT,
@@ -107,7 +155,7 @@ export func show_build(IdeApp app, ProjectInfo info, func(BuildOptions):void onB
         edit_row(vb, "图标文件（可选，写入 resource.toml [pack] icon）", edIcon)
 
         var chkOne = SDL3.createCheckBox({
-            text: "单文件 exe（--onefile：内嵌原生库与 .ui 等资源）",
+            text: "单文件（--onefile：内嵌原生库与 .ui 等资源）",
             font_size: 13.0, text_color: th.TEXT, checked: true
         })
         vb.add(chkOne, {basis: 24, shrink: 0, align: 0})
@@ -156,6 +204,7 @@ export func show_build(IdeApp app, ProjectInfo info, func(BuildOptions):void onB
 
         var p = new BuildOptionsDialog(dlg = d, head = head, edOut = edOut,
                                        chkOnefile = chkOne, consoles = radios,
+                                       targetRadios = trs,
                                        edTarget = edTarget, edIcon = edIcon,
                                        lblPreview = preview)
         g_buildOpts = p
@@ -199,6 +248,10 @@ export func show_build(IdeApp app, ProjectInfo info, func(BuildOptions):void onB
         p.chkOnefile.set_checked(pack.onefile)
         p.consoleMode = 0
         for p.consoles.len() to i { p.consoles[i].set_checked(i == 0) }
+        p.targetChoice = default_pack_target_index()
+        for p.targetRadios.len() to i {
+            p.targetRadios[i].set_checked(i == p.targetChoice)
+        }
         p.onBuild = onBuild
         p.head.set_text("工程：" + info.name + "    入口：" + info.entry)
         refresh_preview(p, entry)
