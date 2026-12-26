@@ -108,7 +108,7 @@ func _info_worker(Channel ch, string name, string exe) {
     try {
         ExecResult? rr = _exec(cmd, 30000)
         if rr == null {
-            ch.send(["error", "无法启动 lenopm.exe"])
+            ch.send(["error", "无法启动 " + dirs.basename(exe)])
             return
         }
         string out = rr.output

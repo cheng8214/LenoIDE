@@ -134,7 +134,7 @@ func show_err(IdeApp app, string msg): void {
 func run_pm(Array[string] args, string cwd, int timeout_ms): Dict {
     string exe = lenopm_exe_path()
     if not files.exists(exe) {
-        return {ok: false, error: "找不到 " + exe + "（需与 leno.exe 放在同一工具链目录）"}
+        return {ok: false, error: "找不到 " + exe + "（需与 Leno 编译器放在同一工具链目录）"}
     }
     string cmd = "\"" + exe + "\""
     for args to a {
@@ -146,7 +146,7 @@ func run_pm(Array[string] args, string cwd, int timeout_ms): Dict {
         else { cmd = "cd \"" + cwd + "\" && " + cmd }
     }
     ExecResult? rr = _exec(cmd, timeout_ms)
-    if rr == null { return {ok: false, error: "无法启动 lenopm.exe"} }
+    if rr == null { return {ok: false, error: "无法启动 " + dirs.basename(exe)} }
     string out = rr.output
     int code = rr.code
     // 单文件首次运行可能先在 stderr 打一行解包提示；只截取最外层 JSON 对象

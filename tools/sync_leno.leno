@@ -1,22 +1,27 @@
 // tools/sync_leno.leno —— 把 Leno 仓库最新工具链/模块同步到 LenoIDE
 //
-// 用法（在 LenoIDE 目录）：
-//   leno\leno.exe tools/sync_leno.leno               列出差异并复制
-//   leno\leno.exe tools/sync_leno.leno --dry-run     只列差异，不复制（-n 同义）
-//   leno\leno.exe tools/sync_leno.leno --leno=D:\CLeno\Leno   指定 Leno 仓库位置
+// 用法（在 LenoIDE 目录，宿主平台自适应）：
+//   leno/leno tools/sync_leno.leno               列出差异并复制
+//   leno/leno tools/sync_leno.leno --dry-run     只列差异，不复制（-n 同义）
+//   leno/leno tools/sync_leno.leno --leno=D:\CLeno\Leno   指定 Leno 仓库位置
+//   leno/leno tools/sync_leno.leno --lenopm=<文件>        指定 lenopm 可执行文件
 //
-// 同步内容（自包含 IDE 结构：leno.exe / VM / leno_module 同在 leno/ 根）：
-//   Leno/build/leno.exe, leno_vm.exe, leno_vm_gui.exe -> LenoIDE/leno/
-//   Leno/leno_lsp/build/leno_lsp.exe                  -> LenoIDE/lsp/win64/leno_lsp.exe
-//   Leno/build/leno_module（只取运行需要部分）         -> LenoIDE/leno/leno_module/
+// 同步内容（自包含 IDE 结构：编译器 / VM / leno_module 同在 leno/ 根）：
+//   宿主平台产物：Windows = leno.exe / leno_vm.exe / leno_vm_gui.exe
+//                 Linux   = leno（无扩展名）/ leno_vm
+//   另一平台产物也一并同步（交叉打包用）：Windows 侧多带 leno_vm_linux_x64，
+//                 Linux 侧多带 leno.exe / leno_vm.exe / leno_vm_gui.exe
+//   LSP：Windows = lsp/win64/leno_lsp.exe；Linux = lsp/linux/leno_lsp
+//   lenopm：<Leno 父目录>/lenopm/dist/lenopm[.exe]（存在才同步）
+//   Leno/build/leno_module（只取运行需要部分）→ LenoIDE/leno/leno_module/
 //   LenoIDE/dist/leno 存在时，同时同步一份到 dist/
 //
 // 模块精简规则（与打包审计一致）：
 //   保留 lib/**/*.leno、leno.toml、原生库 *.dll/*.so、LICENSE*
 //   跳过 test/ examples/ docs/ bench/ src/、编译缓存、文档、示例音视频、run_all_tests.leno
 //
-// 注意：同步完 VM 后，发布版 dist/ide.exe 内嵌的还是旧 VM，需要重新打包：
-//   D:\CLeno\Leno\build\leno.exe -p ide.leno
+// 注意：同步完 VM 后，发布版 dist/ide 内嵌的还是旧 VM，需要重新打包：
+//   leno/leno -p ide.leno
 import dirs
 import files
 import strings
@@ -32,11 +37,13 @@ string gIdeRoot = ""
 string gLenoRepo = ""
 string gDistRoot = ""
 bool gHasDist = false
+string gLenopmFile = ""      // --lenopm=<文件>：显式指定 lenopm 可执行文件（默认找同级 lenopm 项目）
 
 func print_usage() {
     print("sync_leno.leno —— 把 Leno 最新工具链/模块同步到 LenoIDE\n")
     print("  [--dry-run|-n]       只列差异，不复制\n")
     print("  [--leno=<仓库目录>]  指定 Leno 仓库路径（默认：LenoIDE 的同级 Leno 目录）\n")
+    print("  [--lenopm=<文件>]    指定 lenopm 可执行文件（默认：同级 lenopm/dist/lenopm[.exe]）\n")
 }
 
 func module_keep(string rel): bool {
@@ -94,6 +101,30 @@ func queue_file(string src, string dst, string show, string distDst) {
 func copy_one(string src, string dst) {
     dirs.mkdir_p(dirs.dirname(dst))
     files.copy(src, dst)
+    // ★ 2026-12-26：`files.copy` 不带权限位 ⇒ POSIX 上新拷出来的 leno / leno_vm / lenopm /
+    //   leno_lsp 全是 644（不可执行，直接报「权限不够」）⇒ 拷完按名字补 +x。
+    //   ⚠ leno_vm_linux_x64 也要补：Linux 侧编译器打包时**优先**找它（显式名），
+    //     644 会让 `-p` 报 "Permission denied"（实测，2026-12-26）
+    if _os() != "windows" {
+        string base = dirs.basename(dst)
+        if base == "leno" or base == "leno_vm" or base == "lenopm" or base == "leno_lsp"
+           or base == "leno_vm_linux_x64" {
+            _exec("chmod +x \"" + dst + "\"", 5000)
+        }
+    }
+}
+
+// 工具链产物：源 build/<srcName> → LenoIDE/leno/<dstName>（dist 存在时镜像一份）
+func queue_tool(string srcDir, string srcName, string dstName) {
+    queue_file(dirs.join(srcDir, srcName), dirs.join(gIdeRoot, "leno/" + dstName),
+               "leno/" + dstName,
+               if gHasDist then dirs.join(gDistRoot, "leno/" + dstName) else "")
+}
+
+// 可选产物：源不存在就静默跳过（不打印"[缺源文件]"）
+func queue_tool_opt(string srcDir, string srcName, string dstName) {
+    if not files.exists(dirs.join(srcDir, srcName)) { return }
+    queue_tool(srcDir, srcName, dstName)
 }
 
 main() {
@@ -103,6 +134,7 @@ main() {
         if a == "--dry-run" or a == "-n" { gDry = true }
         eif a == "--help" or a == "-h" { print_usage(); return }
         eif strings.starts_with(a, "--leno=") { gLenoRepo = a.slice(7, a.len() - 1) }
+        eif strings.starts_with(a, "--lenopm=") { gLenopmFile = a.slice(9, a.len() - 1) }
         else { print("未知参数: " + a + "\n"); print_usage(); return }
     }
 
@@ -128,30 +160,55 @@ main() {
     print("  LenoIDE: " + gIdeRoot + "\n")
 
     // 1) 解释器与 VM：固定放 IDE 的 leno/ 根（与 leno_module 同级）
-    Array[string] exeNames = ["leno.exe", "leno_vm.exe", "leno_vm_gui.exe"]
-    for exeNames to nm {
-        string name = nm
-        queue_file(dirs.join(buildDir, name), dirs.join(gIdeRoot, "leno/" + name),
-                   "leno/" + name,
-                   if gHasDist then dirs.join(gDistRoot, "leno/" + name) else "")
+    //    ★ 2026-12-26：按**宿主平台**取当前这份的名字（Windows: leno.exe / 其它: leno），
+    //      另一平台的产物也一起同步 —— 交叉打包要用：
+    //        · Windows 上打 Linux 包 ⇒ 需要 build/leno_vm（存成显式名 leno_vm_linux_x64）
+    //        · Linux 上打 Windows 包 ⇒ 需要 leno_vm.exe（编译器按目标平台名去找）
+    bool hostWin = _os() == "windows"
+    if hostWin {
+        queue_tool(buildDir, "leno.exe", "leno.exe")
+        queue_tool(buildDir, "leno_vm.exe", "leno_vm.exe")
+        queue_tool(buildDir, "leno_vm_gui.exe", "leno_vm_gui.exe")
+        queue_tool(buildDir, "leno_vm", "leno_vm_linux_x64")
+    } else {
+        queue_tool(buildDir, "leno", "leno")
+        queue_tool(buildDir, "leno_vm", "leno_vm")
+        // Windows 三件套（仓库里本来就有）：Linux 上打 Windows 包时编译器按这些名字找
+        queue_tool_opt(buildDir, "leno.exe", "leno.exe")
+        queue_tool_opt(buildDir, "leno_vm.exe", "leno_vm.exe")
+        queue_tool_opt(buildDir, "leno_vm_gui.exe", "leno_vm_gui.exe")
     }
-    // ★ 2026-12-26：Linux x64 VM（交叉打包用；可选：仓库 build/leno_vm 即 Linux ELF）
-    //   存成显式名字 leno_vm_linux_x64，避免与 Windows leno_vm.exe 混淆。
-    queue_file(dirs.join(buildDir, "leno_vm"),
-               dirs.join(gIdeRoot, "leno/leno_vm_linux_x64"),
-               "leno/leno_vm_linux_x64",
-               if gHasDist then dirs.join(gDistRoot, "leno/leno_vm_linux_x64") else "")
 
-    // 2) LSP
-    //    ⚠ build_lsp.bat 在旧 leno_lsp.exe 被占用（如 IDE 正在跑）时会把新产物留在
-    //      build/leno_lsp_new.exe（改名失败但不报错）⇒ 优先取它，避免把旧版推回去 ✗
-    string lspSrc = dirs.join(gLenoRepo, "leno_lsp/build/leno_lsp_new.exe")
-    if not files.exists(lspSrc) { lspSrc = dirs.join(gLenoRepo, "leno_lsp/build/leno_lsp.exe") }
-    queue_file(lspSrc, dirs.join(gIdeRoot, "lsp/win64/leno_lsp.exe"),
-               "lsp/win64/leno_lsp.exe",
-               if gHasDist then dirs.join(gDistRoot, "lsp/win64/leno_lsp.exe") else "")
+    // 2) LSP（按平台选目录：lsp/win64/leno_lsp.exe 或 lsp/linux/leno_lsp）
+    string lspBuild = dirs.join(gLenoRepo, "leno_lsp/build")
+    string lspSrc = ""
+    string lspRel = ""
+    if hostWin {
+        // ⚠ build_lsp.bat 在旧 leno_lsp.exe 被占用（如 IDE 正在跑）时会把新产物留在
+        //   build/leno_lsp_new.exe（改名失败但不报错）⇒ 优先取它，避免把旧版推回去 ✗
+        lspSrc = dirs.join(lspBuild, "leno_lsp_new.exe")
+        if not files.exists(lspSrc) { lspSrc = dirs.join(lspBuild, "leno_lsp.exe") }
+        lspRel = "lsp/win64/leno_lsp.exe"
+    } else {
+        lspSrc = dirs.join(lspBuild, "leno_lsp")
+        lspRel = "lsp/linux/leno_lsp"
+    }
+    queue_file(lspSrc, dirs.join(gIdeRoot, lspRel), lspRel,
+               if gHasDist then dirs.join(gDistRoot, lspRel) else "")
 
-    // 3) 模块：按精简规则取 Leno/build/leno_module 的最新文件
+    // 3) 包管理器 lenopm（独立项目：<Leno 父目录>/lenopm/dist/lenopm[.exe]）
+    string pmName = if hostWin then "lenopm.exe" else "lenopm"
+    string pmSrc = gLenopmFile
+    if pmSrc == "" {
+        pmSrc = dirs.join(dirs.dirname(gLenoRepo), "lenopm")
+        pmSrc = dirs.join(pmSrc, "dist/" + pmName)
+    }
+    if files.exists(pmSrc) {
+        queue_file(pmSrc, dirs.join(gIdeRoot, "leno/" + pmName), "leno/" + pmName,
+                   if gHasDist then dirs.join(gDistRoot, "leno/" + pmName) else "")
+    }
+
+    // 4) 模块：按精简规则取 Leno/build/leno_module 的最新文件
     Array[string] modRels = []
     collect_files(modSrc, "", modRels)
     int skipped = 0
@@ -186,6 +243,6 @@ main() {
         }
     }
     print("\n已复制 " + _str(copied) + " 个文件到 LenoIDE" + (if gHasDist then "，并同步到 dist/" else "") + "。\n")
-    print("提示：leno_vm_gui.exe / 模块 / LSP 有更新时，发布版请重新打包：\n")
-    print("      D:\\CLeno\\Leno\\build\\leno.exe -p ide.leno\n")
+    print("提示：编译器 / VM / 模块 / LSP 有更新时，发布版请重新打包：\n")
+    print("      " + dirs.join(gIdeRoot, "leno/" + (if hostWin then "leno.exe" else "leno")) + " -p ide.leno\n")
 }

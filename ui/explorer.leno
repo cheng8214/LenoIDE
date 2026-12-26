@@ -17,6 +17,7 @@ import "../app/workspace.leno" as ws
 import "scm_panel.leno" as scm
 import strings
 import jsons
+import "Sys" as Sys
 use SDL3.Splitter
 
 // 标题右侧的小图标按钮（工具栏同款做法）
@@ -581,8 +582,8 @@ func ui_list_context_action(IdeApp app, string id) {
     if id == "ui_ctx_design" { act.open_path(app, p); return }
     if id == "ui_ctx_code" { act.open_ui_code(app, p); return }
     if id == "ui_ctx_reveal" {
-        if _os() == "windows" { _exec("explorer /select,\"" + p + "\"", 2000) }
-        else { _exec("open \"" + p + "\"", 2000) }
+        // 同 app_actions 的 ctx_reveal：按平台交给 LenoSys（Linux 上没有 macOS 的 `open`）
+        Sys.revealInFolder(p)
         app.set_status("已在文件资源管理器中显示")
         return
     }

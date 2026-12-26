@@ -43,6 +43,7 @@ import dirs
 import files
 import strings
 import times
+import "Sys" as Sys
 import "../data/project.leno" as proj
 use proj.ProjectInfo
 
@@ -2568,8 +2569,11 @@ export func explorer_context_action(IdeApp app, string id) {
         return
     }
     if id == "ctx_reveal" {
-        if _os() == "windows" { _exec("explorer /select,\"" + p + "\"", 2000) }
-        else { _exec("open \"" + p + "\"", 2000) }
+        // 交给 LenoSys 按平台分派：Windows = `explorer /select`（能选中该文件），
+        //   Linux = `xdg-open` 打开父目录（精确选中要 D-Bus FileManager1，不强求）。
+        //   ★ 2026-12-26：原来 else 分支写死 macOS 的 `open` —— Linux 上没有这个命令，
+        //     点了右键菜单什么都不会发生（也不会报错）✗
+        Sys.revealInFolder(p)
         app.set_status("已在文件资源管理器中显示")
         return
     }
