@@ -78,10 +78,16 @@ func collect_files(string root, string rel, Array[string] rels) {
 
 func files_equal(string a, string b): bool {
     if not files.exists(a) or not files.exists(b) { return false }
-    if files.size(a) != files.size(b) { return false }
-    string sa = files.read(a)
-    string sb = files.read(b)
-    return sa == sb
+    int sa = files.size(a)
+    if sa != files.size(b) { return false }
+    // ★ 2026-12-27：大文件一律按"不同"处理（强制重拷）。
+    //   实测踩到：用旧编译器跑本工具时，2 MB 的 leno 二进制明明内容不同却被判成相等
+    //   （files.read 对大二进制的文本比较不可靠）⇒ 工具链没更新、还"全部一致 ✓"，
+    //   极难发现。工具链里的大文件只有编译器/VM/LSP/lenopm，重拷成本远小于静默漏更。
+    if sa >= 65536 { return false }
+    string ta = files.read(a)
+    string tb = files.read(b)
+    return ta == tb
 }
 
 func queue_file(string src, string dst, string show, string distDst) {
