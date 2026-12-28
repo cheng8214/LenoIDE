@@ -1436,10 +1436,16 @@ func build_with_options(IdeApp app, ProjectInfo info, BuildOptions opts) {
     if appName == "" { appName = dirs.basename(info.root) }
     string entryFile = dirs.basename(ep)
     string stem = entryFile.replace(".leno", "")
-    // ★ 2026-12-26：打包目标（Windows / Linux x64；其它平台由编译器 --pack-target 预留）
+    // ★ 2026-12-28：打包目标（Windows x64 / Linux x64 / macOS arm64）
     string packTarget = opts.pack_target
     if packTarget == "" {
-        packTarget = if _os() == "linux" then "linux-x64" else "windows-x64"
+        if _os() == "linux" {
+            packTarget = "linux-x64"
+        } eif _os() == "macos" {
+            packTarget = "macos-arm64"
+        } else {
+            packTarget = "windows-x64"
+        }
     }
     bool targetWin = packTarget == "windows-x64"
     string binExt = ""

@@ -318,8 +318,8 @@ LenoIDE 不是通用编辑器，"打开文件夹"太松：工程该带的信息�
 - **运行工程**：`运行 → 运行工程` 打开入口文件并运行（自动保存当前文件）；`运行当前文件` 仍是 F5。
 - **打包**：`构建 → 打包 / 发布`（工具栏 build 图标 / 命令面板）先弹「打包选项」浮层，
   可选输出目录（默认工程 `dist/`）、单文件（`--onefile`）、控制台（自动 / 强制显示 /
-  无控制台）、打包目标（`--pack-target=`：Windows x64 / Linux x64，交叉打包内置
-  `leno/leno_vm_linux_x64`）、编译期 target 条件（`--target=`，留空跟随打包目标）与图标
+  无控制台）、打包目标（`--pack-target=`：Windows x64 / Linux x64 / macOS arm64，交叉打包内置
+  `leno/leno_vm_linux_x64` / `leno/leno_vm_macos_arm64`）、编译期 target 条件（`--target=`，留空跟随打包目标）与图标
   （写回 `resource.toml [pack] icon`）；
   浮层里有命令预览，确认后输出实时进终端。单文件/图标会写回 `resource.toml [pack]`——
   编译器里 `onefile = true` 会强制单文件，光靠命令行不给 `--onefile` 关不掉。

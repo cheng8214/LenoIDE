@@ -22,19 +22,19 @@ export struct BuildOptions {
     string icon = ""           // 可选：写入 resource.toml [pack] icon
 }
 
-// 打包目标列表（★ 2026-12-26 预留扩展：编译器 --pack-target 已支持 macos/arm64 等，
-// 提供对应 VM 后只需在这里加一项即可）
+// 打包目标列表（编译器 --pack-target 支持 windows/linux/macos；macOS 仅有 arm64 VM）
 func pack_target_values(): Array[string] {
-    return ["windows-x64", "linux-x64"]
+    return ["windows-x64", "linux-x64", "macos-arm64"]
 }
 
 func pack_target_labels(): Array[string] {
-    return ["Windows x64", "Linux x64"]
+    return ["Windows x64", "Linux x64", "macOS arm64"]
 }
 
 func default_pack_target_index(): int {
     // 默认选中宿主平台对应的目标
     if _os() == "linux" { return 1 }
+    if _os() == "macos" { return 2 }
     return 0
 }
 

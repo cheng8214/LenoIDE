@@ -114,7 +114,7 @@ func copy_one(string src, string dst) {
     if _os() != "windows" {
         string base = dirs.basename(dst)
         if base == "leno" or base == "leno_vm" or base == "lenopm" or base == "leno_lsp"
-           or base == "leno_vm_linux_x64" {
+           or base == "leno_vm_linux_x64" or base == "leno_vm_macos_arm64" {
             _exec("chmod +x \"" + dst + "\"", 5000)
         }
     }
@@ -176,9 +176,12 @@ main() {
         queue_tool(buildDir, "leno_vm.exe", "leno_vm.exe")
         queue_tool(buildDir, "leno_vm_gui.exe", "leno_vm_gui.exe")
         queue_tool(buildDir, "leno_vm", "leno_vm_linux_x64")
+        // macOS 交叉打包用 VM（GitHub Actions macos-latest arm64 构建产物）
+        queue_tool_opt(buildDir, "leno_vm_macos_arm64", "leno_vm_macos_arm64")
     } else {
         queue_tool(buildDir, "leno", "leno")
         queue_tool(buildDir, "leno_vm", "leno_vm")
+        queue_tool_opt(buildDir, "leno_vm_macos_arm64", "leno_vm_macos_arm64")
         // Windows 三件套（仓库里本来就有）：Linux 上打 Windows 包时编译器按这些名字找
         queue_tool_opt(buildDir, "leno.exe", "leno.exe")
         queue_tool_opt(buildDir, "leno_vm.exe", "leno_vm.exe")
